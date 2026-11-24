@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zagkit visual system — capability lab</title>
+<style>
+  html,body{background:transparent}
+  body{margin:0;font-family:var(--font-sans);color:var(--foreground);-webkit-font-smoothing:antialiased}
+  .lead{font-size:13.5px;line-height:1.55;color:var(--muted-foreground);margin:0 0 14px;max-width:64ch}
+  .lead b{color:var(--foreground);font-weight:600}
+  img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid var(--border);background:var(--card)}
+  .cap{font-size:11.5px;line-height:1.45;color:var(--muted-foreground);margin:6px 0 16px}
+  .cap b{color:var(--foreground);font-weight:600}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .grid .cap{margin:6px 0 0}
+  h2{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted-foreground);
+    font-weight:600;margin:18px 0 8px}
+  @media (max-width:620px){ .grid{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+
+<p class="lead">
+  The visual bar Zagkit is aiming at, running as real GPU code — one key light, a depth-buffer
+  shadow map with PCF, hemisphere ambient from <b>color.ambient.cool</b> and
+  <b>color.ambient.warm</b>, fresnel glass with two-sided normals, ACES tone mapping and additive
+  emissive glow. Hand-written GLSL: no three.js, no framework, nothing from a CDN, because your
+  own DEPENDENCIES.md forbids a foreign renderer. Every colour is a Zagkit token.
+</p>
+
+<img src="shots-lab/hero.jpg" alt="Photonic scene, dark scheme, key light at 40 degrees">
+<p class="cap">
+  <b>The scene.</b> Analytic two-layer shadows on the substrate, contact occlusion at each footprint,
+  fresnel glass on the chamber, emissive lenses on the emitters, cyan waveguide runs, procedural
+  grid on the receiver. Under it: one 1024² shadow map, one 45° camera, and ray/AABB picking — the
+  same three jobs your renderer will have to do in Zag.
+</p>
+
+<h2>One light, and it is actually one light</h2>
+<div class="grid">
+  <div>
+    <img src="shots-lab/moved.jpg" alt="Same scene with the key light at 215 degrees">
+    <p class="cap"><b>Key light moved to 215°.</b> Shadows sweep to the opposite side, the lit faces
+    of the emitters swap, the specular thread across the tile travels. Nothing is faked per-object:
+    there is one <code>uLightDir</code> and one shadow map.</p>
+  </div>
+  <div>
+    <img src="shots-lab/light.jpg" alt="The same scene in the light scheme">
+    <p class="cap"><b>Light scheme.</b> Same geometry and shaders, <code>visual_theme_light()</code>
+    tokens for albedo and ambient. The model does not get hand-retouched per theme.</p>
+  </div>
+</div>
+
+<h2>Elevation without lying about it</h2>
+<div class="grid">
+  <div>
+    <img src="shots-lab/elevl.jpg" alt="Elevation tiers in the light scheme">
+    <p class="cap"><b>base → panel → raised → overlay, light scheme.</b> The two-layer shadow pair
+    grows with elevation and the top-edge highlight strengthens. This is the tier system your
+    material contract describes, not four arbitrary blurs.</p>
+  </div>
+  <div>
+    <img src="shots-lab/glass.jpg" alt="Liquid glass over live content">
+    <p class="cap"><b>Liquid glass over live content.</b> Real backdrop blur, warm tint, specular
+    sheen and edge lensing — showing only what a transient overlay is allowed to be.</p>
+  </div>
+</div>
+
+<h2>Substitutions, not renderer branches</h2>
+<div class="grid">
+  <div>
+    <img src="shots-lab/trans.jpg" alt="Reduced transparency fallback">
+    <p class="cap"><b>Reduced transparency.</b> The glass tier demotes to an opaque raised surface and
+    the panel reports its own fallback token. No blur is executed; the substitution is inspectable
+    rather than invisible.</p>
+  </div>
+  <div>
+    <img src="shots-lab/spring.jpg" alt="Spring motion tracks">
+    <p class="cap"><b>Springs, three temperaments.</b> Interruptible and velocity-preserving; reduced
+    motion snaps instead of travelling. Motion here explains a state change rather than decorating it.</p>
+  </div>
+</div>
+
+</body>
+</html>

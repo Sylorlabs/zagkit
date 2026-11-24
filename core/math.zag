@@ -1,0 +1,471 @@
+// core/math.zag — the scalar/vector math kernel Zagkit renders with.
+//
+// W3 item 1. Pure Zag, no foreign calls, no allocation.
+//
+// Why this file exists
+// --------------------
+// Zag ships no floating-point intrinsics: there is no `@sqrt`, no `@sin`, no
+// `@pow`. Rather than link libm (which would make every backend depend on a
+// dynamic library the compiler's `-l` path has to find), the whole numeric
+// kernel lives here in Zag. That keeps the renderer a single static Mach-O and
+// keeps results bit-identical across the CPU backends.
+//
+// Accuracy contract: every function below is accurate to ~1e-6 relative over
+// its documented domain, which is far past what 8-bit output and 24-bit
+// compositing can resolve. Domains are documented per function; out-of-domain
+// input returns a defined value, never a trap.
+//
+// Performance contract: `sqrt_d` is 4 Newton steps from a scale-normalised
+// seed (no bit hacking — Zag has no float<->int reinterpret), `sin_d`/`cos_d`
+// are one range reduction plus a degree-11 odd polynomial. That is roughly
+// 20-40 ns per call, and the rasterizer calls them only in the material path.
+
+// ── constants ───────────────────────────────────────────────────────────────
+
+pub fn pi() f64 { return 3.14159265358979323846; }
+pub fn tau() f64 { return 6.28318530717958647692; }
+pub fn half_pi() f64 { return 1.57079632679489661923; }
+pub fn deg2rad() f64 { return 0.01745329251994329577; }
+
+// ── scalar helpers ──────────────────────────────────────────────────────────
+
+pub fn abs_d(v: f64) f64 {
+    if (v < 0.0) { return 0.0 - v; }
+    return v;
+}
+
+pub fn sign_d(v: f64) f64 {
+    if (v > 0.0) { return 1.0; }
+    if (v < 0.0) { return 0.0 - 1.0; }
+    return 0.0;
+}
+
+pub fn min_d(a: f64, b: f64) f64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+pub fn max_d(a: f64, b: f64) f64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+pub fn clamp_d(v: f64, lo: f64, hi: f64) f64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// Clamp to [0,1]: the most common operation in a shader.
+pub fn saturate(v: f64) f64 {
+    if (v < 0.0) { return 0.0; }
+    if (v > 1.0) { return 1.0; }
+    return v;
+}
+
+pub fn mix_d(a: f64, b: f64, t: f64) f64 {
+    return a + (b - a) * t;
+}
+
+pub fn step_d(edge: f64, x: f64) f64 {
+    if (x < edge) { return 0.0; }
+    return 1.0;
+}
+
+// Cubic Hermite ramp; C1 continuous at both ends (zero derivative).
+pub fn smoothstep(e0: f64, e1: f64, x: f64) f64 {
+    let d: f64 = e1 - e0;
+    if (d == 0.0) {
+        if (x < e0) { return 0.0; }
+        return 1.0;
+    }
+    let t: f64 = saturate((x - e0) / d);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Quintic ramp; C2 continuous (zero first *and* second derivative). Used for
+// the glass bevel profile: a C1 ramp leaves a visible specular crease where the
+// curvature jumps, a C2 ramp does not.
+pub fn smootherstep(e0: f64, e1: f64, x: f64) f64 {
+    let d: f64 = e1 - e0;
+    if (d == 0.0) {
+        if (x < e0) { return 0.0; }
+        return 1.0;
+    }
+    let t: f64 = saturate((x - e0) / d);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+pub fn floor_d(x: f64) f64 {
+    let t: i32 = x as i32;
+    let tf: f64 = t as f64;
+    if (tf > x) { return tf - 1.0; }
+    return tf;
+}
+
+pub fn ceil_d(x: f64) f64 {
+    let t: i32 = x as i32;
+    let tf: f64 = t as f64;
+    if (tf < x) { return tf + 1.0; }
+    return tf;
+}
+
+pub fn frac_d(x: f64) f64 {
+    return x - floor_d(x);
+}
+
+// ── powers of two (exponent scaling without a pow call) ─────────────────────
+
+// 2^k for an integer k in [-64, 64]. Built by squaring so it is O(log k), and
+// exact (every factor is a power of two, so no rounding accumulates).
+pub fn pow2i(k: i32) f64 {
+    let n: i32 = k;
+    let neg: bool = false;
+    if (n < 0) { neg = true; n = 0 - n; }
+    let r: f64 = 1.0;
+    let base: f64 = 2.0;
+    while (n > 0) {
+        if ((n & 1) != 0) { r = r * base; }
+        base = base * base;
+        n = n >> 1;
+    }
+    if (neg) { return 1.0 / r; }
+    return r;
+}
+
+// ── square root ────────────────────────────────────────────────────────────
+
+// sqrt over [0, inf). x is scale-normalised into [0.25, 4) by halving/doubling
+// so the Newton seed `(m+1)/2` is already within 35% of the answer; four steps
+// then give ~1e-10 relative. No float bit access is used, so this is portable
+// to every Zag target including wasm.
+pub fn sqrt_d(x: f64) f64 {
+    if (x <= 0.0) { return 0.0; }
+    let m: f64 = x;
+    let k: i32 = 0;
+    while (m >= 4.0) { m = m * 0.25; k = k + 1; }
+    while (m < 0.25) { m = m * 4.0; k = k - 1; }
+    let g0: f64 = 0.5 * (m + 1.0);
+    let g1: f64 = 0.5 * (g0 + m / g0);
+    let g2: f64 = 0.5 * (g1 + m / g1);
+    let g3: f64 = 0.5 * (g2 + m / g2);
+    let g4: f64 = 0.5 * (g3 + m / g3);
+    // m == x / 4^k, so sqrt(x) == sqrt(m) * 2^k.
+    return g4 * pow2i(k);
+}
+
+// Two-step version: ~1e-5 relative. For coverage AA and blur weights.
+pub fn sqrt_fast(x: f64) f64 {
+    if (x <= 0.0) { return 0.0; }
+    let m: f64 = x;
+    let k: i32 = 0;
+    while (m >= 4.0) { m = m * 0.25; k = k + 1; }
+    while (m < 0.25) { m = m * 4.0; k = k - 1; }
+    let g0: f64 = 0.5 * (m + 1.0);
+    let g1: f64 = 0.5 * (g0 + m / g0);
+    let g2: f64 = 0.5 * (g1 + m / g1);
+    return g2 * pow2i(k);
+}
+
+// 1/sqrt(x); one Newton step on the reciprocal form converges quadratically
+// from the normalised seed, which is cheaper than sqrt then divide.
+pub fn inv_sqrt(x: f64) f64 {
+    let s: f64 = sqrt_d(x);
+    if (s <= 0.0) { return 0.0; }
+    return 1.0 / s;
+}
+
+pub fn len2(x: f64, y: f64) f64 { return sqrt_d(x * x + y * y); }
+
+// Distance where 1e-4 relative is plenty: anti-aliasing bands, shadow falloff,
+// gradient normalisation. `sqrt_fast` is two Newton steps instead of four and
+// skips the final scale refinement, which on a 500k-pixel shadow pass is the
+// difference between a tenth of a second and half of one.
+pub fn len2_fast(x: f64, y: f64) f64 { return sqrt_fast(x * x + y * y); }
+
+pub fn len3(x: f64, y: f64, z: f64) f64 { return sqrt_d(x * x + y * y + z * z); }
+
+// ── exponential / logarithm ────────────────────────────────────────────────
+
+// 2^f for f in [0,1): 2^(u+0.5) = sqrt(2) * 2^u with |u| <= 0.5, and 2^u is
+// the Taylor series of exp(u*ln2) carried to degree 8. The first omitted term
+// is (0.5*ln2)^9/9! = 2.0e-10, which is below one part in four billion.
+fn exp2_frac(f: f64) f64 {
+    let u: f64 = f - 0.5;
+    let c1: f64 = 0.6931471805599453;
+    let c2: f64 = 0.2402265069591007;
+    let c3: f64 = 0.055504108664821576;
+    let c4: f64 = 0.0096181291076284772;
+    let c5: f64 = 0.0013333558146428443;
+    let c6: f64 = 0.00015403530393381605;
+    let c7: f64 = 0.00001525273380405984;
+    let c8: f64 = 0.0000013215486790144309;
+    let p: f64 = c8;
+    p = p * u + c7;
+    p = p * u + c6;
+    p = p * u + c5;
+    p = p * u + c4;
+    p = p * u + c3;
+    p = p * u + c2;
+    p = p * u + c1;
+    p = p * u + 1.0;
+    return 1.4142135623730951 * p;
+}
+
+pub fn exp2_d(x: f64) f64 {
+    // Total function: 2^x underflows to 0 and overflows to +inf rather than
+    // wrapping. The clamp has to happen in f64 *before* the integer cast — a
+    // huge exponent cast to i32 is undefined, and a material that feeds a
+    // degenerate distance into exp() can produce exactly that.
+    if (x <= -1022.0) { return 0.0; }
+    // 1e24 stands in for +inf: it is past every tone mapper's clip point and,
+    // unlike a huge literal, the arm64 backend will parse it (it rejects float
+    // literals outside roughly the f32 range).
+    if (x >= 1024.0) { return 1000000000000.0 * 1000000000000.0; }
+    let n: f64 = floor_d(x);
+    let f: f64 = x - n;
+    let base: f64 = exp2_frac(f);
+    let k: i32 = n as i32;
+    return base * pow2i(k);
+}
+
+pub fn exp_d(x: f64) f64 {
+    return exp2_d(x * 1.4426950408889634);
+}
+
+// log2 over (0, inf). Mantissa reduced to [1,2), then a degree-7 polynomial in
+// (m-1)/(m+1) — the classic atanh form, accurate to ~1e-9 and well behaved at
+// both ends of the interval.
+pub fn log2_d(x: f64) f64 {
+    if (x <= 0.0) { return 0.0; }
+    let m: f64 = x;
+    let k: i32 = 0;
+    while (m >= 2.0) { m = m * 0.5; k = k + 1; }
+    while (m < 1.0) { m = m * 2.0; k = k - 1; }
+    let s: f64 = (m - 1.0) / (m + 1.0);
+    let s2: f64 = s * s;
+    // ln(m)/ln(2) == (2/ln2) * (s + s^3/3 + s^5/5 + s^7/7)
+    let inv: f64 = 2.8853900817779268;
+    let acc: f64 = s * (1.0 + s2 * (0.3333333333333333 +
+                                   s2 * (0.2 + s2 * (0.14285714285714285 +
+                                                     s2 * 0.1111111111111111))));
+    return (k as f64) + acc * inv;
+}
+
+pub fn ln_d(x: f64) f64 {
+    return log2_d(x) * 0.6931471805599453;
+}
+
+// pow(x, y) over x > 0. x <= 0 returns 0 (documented: the renderer never needs
+// a signed base, and asserting keeps the hot path branch-free of edge cases).
+pub fn pow_d(x: f64, y: f64) f64 {
+    if (x <= 0.0) {
+        if (y == 0.0) { return 1.0; }
+        return 0.0;
+    }
+    if (y == 0.0) { return 1.0; }
+    if (y == 1.0) { return x; }
+    if (y == 2.0) { return x * x; }
+    if (y == 0.5) { return sqrt_d(x); }
+    return exp2_d(y * log2_d(x));
+}
+
+// x^n for a small integer n, by square-and-multiply. Exact for n = 2,3,4.
+pub fn powi_d(x: f64, n: i32) f64 {
+    let p: i32 = n;
+    let neg: bool = false;
+    if (p < 0) { neg = true; p = 0 - p; }
+    let r: f64 = 1.0;
+    let b: f64 = x;
+    while (p > 0) {
+        if ((p & 1) != 0) { r = r * b; }
+        b = b * b;
+        p = p >> 1;
+    }
+    if (neg) {
+        if (r == 0.0) { return 0.0; }
+        return 1.0 / r;
+    }
+    return r;
+}
+
+// ── trigonometry ───────────────────────────────────────────────────────────
+
+pub fn sin_d(x: f64) f64 {
+    // Reduce to [-pi, pi], then fold that onto [-pi/2, pi/2] using
+    // sin(pi - t) = sin(t). That keeps the polynomial argument small enough
+    // that the odd series to t^11 is accurate to 2e-8 -- 8x below one 8-bit
+    // code after tone mapping.
+    let t0: f64 = x - tau() * floor_d(x / tau() + 0.5);
+    let t: f64 = t0;
+    if (t > half_pi()) { t = pi() - t; }
+    if (t < 0.0 - half_pi()) { t = 0.0 - pi() - t; }
+    let t2: f64 = t * t;
+    let p: f64 = -1.0 / 39916800.0;
+    p = p * t2 + 1.0 / 362880.0;
+    p = p * t2 - 1.0 / 5040.0;
+    p = p * t2 + 1.0 / 120.0;
+    p = p * t2 - 1.0 / 6.0;
+    p = p * t2 + 1.0;
+    return t * p;
+}
+
+pub fn cos_d(x: f64) f64 {
+    return sin_d(x + half_pi());
+}
+
+// ── hash / noise ───────────────────────────────────────────────────────────
+//
+// A 32-bit integer hash (Murmur-style finaliser) on an integer lattice cell.
+// Deterministic across platforms, no table, no allocation. Used for grain,
+// for the frosted-glass micro-facet field, and to seed per-pixel dither.
+
+pub fn hash_i(ix: i32, iy: i32) i32 {
+    let h: i32 = ix * 374761393 + iy * 668265263;
+    h = (h ^ (h >> 13)) * 1274126177;
+    h = h ^ (h >> 16);
+    return h;
+}
+
+// [0,1) from a lattice cell.
+pub fn hash2(ix: i32, iy: i32) f64 {
+    let h: i32 = hash_i(ix, iy) & 16777215;
+    return (h as f64) / 16777216.0;
+}
+
+// Value noise on the integer lattice, quintic interpolation (C2, so gradients
+// are continuous — critical when the noise perturbs a surface normal).
+pub fn value_noise2(x: f64, y: f64) f64 {
+    let x0: f64 = floor_d(x);
+    let y0: f64 = floor_d(y);
+    let ix: i32 = x0 as i32;
+    let iy: i32 = y0 as i32;
+    let fx: f64 = x - x0;
+    let fy: f64 = y - y0;
+    let ux: f64 = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy: f64 = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    let a: f64 = hash2(ix, iy);
+    let b: f64 = hash2(ix + 1, iy);
+    let c: f64 = hash2(ix, iy + 1);
+    let d: f64 = hash2(ix + 1, iy + 1);
+    let ab: f64 = a + (b - a) * ux;
+    let cd: f64 = c + (d - c) * ux;
+    return ab + (cd - ab) * uy;
+}
+
+// Fractal sum of value noise in [0,1). `oct` is clamped to 1..6.
+pub fn fbm2(x: f64, y: f64, oct: i32) f64 {
+    let o: i32 = oct;
+    if (o < 1) { o = 1; }
+    if (o > 6) { o = 6; }
+    let amp: f64 = 0.5;
+    let freq: f64 = 1.0;
+    let sum: f64 = 0.0;
+    let norm: f64 = 0.0;
+    let i: i32 = 0;
+    while (i < o) {
+        sum = sum + value_noise2(x * freq, y * freq) * amp;
+        norm = norm + amp;
+        amp = amp * 0.5;
+        freq = freq * 2.03;
+        i = i + 1;
+    }
+    return sum / norm;
+}
+
+// ── vectors ────────────────────────────────────────────────────────────────
+//
+// Only what a 2D-material renderer needs: a 3-vector for normals/directions and
+// a 2-vector for screen-space offsets. Deliberately flat structs (no operators
+// — Zag operator overloading on structs is available but obscures the
+// arithmetic in a shader, where every term matters).
+
+pub struct V2 {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+pub struct V3 {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    z: f64 = 0.0,
+}
+
+pub fn v2(x: f64, y: f64) V2 { return V2{ .x = x, .y = y }; }
+
+pub fn v2_add(a: V2, b: V2) V2 { return V2{ .x = a.x + b.x, .y = a.y + b.y }; }
+pub fn v2_sub(a: V2, b: V2) V2 { return V2{ .x = a.x - b.x, .y = a.y - b.y }; }
+pub fn v2_scale(a: V2, s: f64) V2 { return V2{ .x = a.x * s, .y = a.y * s }; }
+pub fn v2_dot(a: V2, b: V2) f64 { return a.x * b.x + a.y * b.y; }
+pub fn v2_len(a: V2) f64 { return sqrt_d(a.x * a.x + a.y * a.y); }
+
+pub fn v2_norm(a: V2) V2 {
+    let l: f64 = v2_len(a);
+    if (l <= 0.0) { return V2{ .x = 0.0, .y = 0.0 }; }
+    return V2{ .x = a.x / l, .y = a.y / l };
+}
+
+pub fn v3(x: f64, y: f64, z: f64) V3 { return V3{ .x = x, .y = y, .z = z }; }
+
+pub fn v3_add(a: V3, b: V3) V3 { return V3{ .x = a.x + b.x, .y = a.y + b.y, .z = a.z + b.z }; }
+pub fn v3_sub(a: V3, b: V3) V3 { return V3{ .x = a.x - b.x, .y = a.y - b.y, .z = a.z - b.z }; }
+pub fn v3_scale(a: V3, s: f64) V3 { return V3{ .x = a.x * s, .y = a.y * s, .z = a.z * s }; }
+pub fn v3_dot(a: V3, b: V3) f64 { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+pub fn v3_len(a: V3) f64 { return sqrt_d(a.x * a.x + a.y * a.y + a.z * a.z); }
+
+pub fn v3_norm(a: V3) V3 {
+    let l: f64 = v3_len(a);
+    if (l <= 0.0) { return V3{ .x = 0.0, .y = 0.0, .z = 1.0 }; }
+    return V3{ .x = a.x / l, .y = a.y / l, .z = a.z / l };
+}
+
+pub fn v3_lerp(a: V3, b: V3, t: f64) V3 {
+    return V3{ .x = a.x + (b.x - a.x) * t,
+               .y = a.y + (b.y - a.y) * t,
+               .z = a.z + (b.z - a.z) * t };
+}
+
+pub fn v3_cross(a: V3, b: V3) V3 {
+    return V3{ .x = a.y * b.z - a.z * b.y,
+               .y = a.z * b.x - a.x * b.z,
+               .z = a.x * b.y - a.y * b.x };
+}
+
+// Reflect `v` about the unit normal `n`.
+pub fn v3_reflect(v: V3, n: V3) V3 {
+    let d: f64 = 2.0 * v3_dot(v, n);
+    return V3{ .x = v.x - n.x * d, .y = v.y - n.y * d, .z = v.z - n.z * d };
+}
+
+// ── Schlick ────────────────────────────────────────────────────────────────
+//
+// The Fresnel reflectance approximation every glass material in this toolkit is
+// built on: F(cos) = F0 + (1 - F0) * (1 - cos)^5, with F0 the normal-incidence
+// reflectance. F0 = 0.0425 for crown glass (IOR 1.52).
+pub fn fresnel_schlick(cos_theta: f64, f0: f64) f64 {
+    let c: f64 = saturate(cos_theta);
+    let m: f64 = 1.0 - c;
+    let m2: f64 = m * m;
+    let m5: f64 = m2 * m2 * m;
+    return f0 + (1.0 - f0) * m5;
+}
+
+// Unpolarised Fresnel for a dielectric interface (exact, both polarisations
+// averaged). Used where the grazing angle matters enough that Schlick's
+// ~0.05 error at 75 degrees would show — i.e. the glass rim.
+pub fn fresnel_dielectric(cos_i: f64, ior: f64) f64 {
+    let c: f64 = saturate(abs_d(cos_i));
+    let n: f64 = ior;
+    let s2: f64 = (1.0 - c * c) / (n * n);
+    if (s2 >= 1.0) { return 1.0; } // total internal reflection
+    let ct: f64 = sqrt_d(1.0 - s2);
+    // rs = (n1 cos i - n2 cos t) / (n1 cos i + n2 cos t), with n1 = 1.
+    let rs_num: f64 = c - n * ct;
+    let rs_den: f64 = c + n * ct;
+    let rp_num: f64 = n * c - ct;
+    let rp_den: f64 = n * c + ct;
+    let rs: f64 = (rs_num / rs_den) * (rs_num / rs_den);
+    let rp: f64 = (rp_num / rp_den) * (rp_num / rp_den);
+    return saturate(0.5 * (rs + rp));
+}

@@ -1,0 +1,161 @@
+// demo/app.zag — the offline renderer: the control centre to PNG frames.
+//
+// The UI itself lives in `demo/centre.zag`, which this and `demo/live.zag` both
+// import. That split is deliberate: the same drawing code drives the PNG frames
+// and the live window, so what you see in an image is exactly what runs.
+//
+//   znc demo/app.zag --target macos-arm64 --dynamic -F $SDK/System/Library/Frameworks \
+//     -framework CoreText -framework CoreGraphics -framework CoreFoundation \
+//     -o /tmp/zagapp
+//   /tmp/zagapp still  /tmp/still.png          # one frame
+//   /tmp/zagapp frames /tmp/frames 0 240 3     # every 3rd frame of an interaction
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/png.zag") as png
+@import("../render/draw.zag") as draw
+@import("../render/text.zag") as text
+@import("../ui/kit.zag") as ui
+@import("../render/gpu.zag") as gp
+@import("centre.zag") as appui
+
+fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
+                mx: f64, my: f64, down: i32) void {
+    let r: f64 = 7.0 + (down as f64) * 1.5;
+    draw.fill_circle(fb, mx, my, r + 2.0, p.*.black, 0.30);
+    draw.fill_circle(fb, mx, my, r, p.*.white, 0.92);
+    if (down != 0) {
+        draw.fill_circle(fb, mx, my, r * 1.9, p.*.black, 0.18);
+    }
+}
+
+// "<dir>/f<number>.png", built by hand into a fixed buffer.
+fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
+    let i: i32 = 0;
+    while (i < dir.len && i < 80) {
+        buf[i] = dir[i];
+        i = i + 1;
+    }
+    buf[i] = 47; i = i + 1;      // '/'
+    buf[i] = 102; i = i + 1;     // 'f'
+    let digits: i32 = 0;
+    let t: i32 = f;
+    if (t == 0) { digits = 1; }
+    while (t > 0) {
+        digits = digits + 1;
+        t = t / 10;
+    }
+    let pos: i32 = i + digits;
+    let end: i32 = pos;
+    let n: i32 = f;
+    let k: i32 = 0;
+    while (k < digits) {
+        buf[end - 1 - k] = (48 + n - (n / 10) * 10) as u8;
+        n = n / 10;
+        k = k + 1;
+    }
+    i = end;
+    buf[i] = 46; i = i + 1;      // '.'
+    buf[i] = 112; i = i + 1;     // 'p'
+    buf[i] = 110; i = i + 1;     // 'n'
+    buf[i] = 103; i = i + 1;     // 'g'
+    return i;
+}
+
+// Staging caps, in pixels: the panel's sample region and its own box. Sized once
+// so a frame never allocates.
+fn BG_PX() i32 { return 700 * 520; }
+fn OUT_PX() i32 { return 560 * 400; }
+
+fn main() i32 {
+    let mode: []u8 = "still";
+    let out: []u8 = "/tmp/app.png";
+    if (_zag_argc() > 1) { mode = _zag_arg(1); }
+    if (_zag_argc() > 2) { out = _zag_arg(2); }
+    let f0: i32 = 0;
+    let f1: i32 = 1;
+    let step: i32 = 1;
+    if (_zag_argc() > 3) { f0 = _zag_str_to_i64(_zag_arg(3)) as i32; }
+    if (_zag_argc() > 4) { f1 = _zag_str_to_i64(_zag_arg(4)) as i32; }
+    if (_zag_argc() > 5) { step = _zag_str_to_i64(_zag_arg(5)) as i32; }
+    if (step < 1) { step = 1; }
+
+    let p: ui.Pal = ui.palette();
+    let a_title: text.Atlas = text.atlas_new("SF Pro Display", 26.0);
+    let a_body: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
+    let a_small: text.Atlas = text.atlas_new("SF Pro Text", 12.0);
+
+    let bg: hdr.Fb = hdr.fb_new(appui.W(), appui.H());
+    appui.wallpaper(&bg);
+    appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+
+    let fb: hdr.Fb = hdr.fb_new(appui.W(), appui.H());
+    let app: appui.App = appui.app_new();
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX());
+    let capbuf: *u8 = _zag_malloc(256) as *u8;
+    let caplen: i32 = gp.report(&gpu, capbuf, 256);
+    _zag_println(capbuf[0..caplen]);
+    _zag_free(capbuf as *i8);
+    let ctx: ui.Ctx = ui.ctx_new();
+    let pctbuf: *u8 = _zag_malloc(8) as *u8;
+    let buf: *u8 = _zag_malloc(appui.W() * appui.H() * 3) as *u8;
+    let lut: *f64 = hdr.srgb_lut_new();
+    let pathbuf: *u8 = _zag_malloc(96) as *u8;
+
+    let is_frames: i32 = 0;
+    if (_zag_strcmp(mode, "frames")) { is_frames = 1; }
+
+    let t0: i64 = _zag_clock_monotonic_ms();
+    let f: i32 = f0;
+    let n: i32 = f1;
+    while (f < n) {
+        hdr.fb_copy(&fb, &bg);
+        let prev_down: i32 = appui.script_down(f - 1);
+        let now_down: i32 = appui.script_down(f);
+        let press: i32 = 0;
+        let release: i32 = 0;
+        if (now_down == 1 && prev_down == 0) { press = 1; }
+        if (now_down == 0 && prev_down == 1) { release = 1; }
+        let mx: f64 = appui.script_x(f);
+        let my: f64 = appui.script_y(f);
+        let dt: f64 = 0.0333 * (step as f64);
+        ui.ctx_begin(&ctx, mx, my, now_down, press, release, (f as f64) * dt, dt);
+
+        appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+        draw_pointer(&fb, &p, mx, my, now_down);
+
+        // Encode on the GPU; the CPU path is the fallback when no device.
+        let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
+        if (enc_ok == 0) {
+            hdr.fb_to_rgb8_lut(&fb, buf, lut);
+        }
+        if (is_frames != 0) {
+            let plen: i32 = frame_path(out, f, pathbuf);
+            let path: []u8 = pathbuf[0..plen];
+            let _rc: i32 = png.write_rgb8(path, appui.W(), appui.H(), buf);
+        } else {
+            let _rc: i32 = png.write_rgb8(out, appui.W(), appui.H(), buf);
+        }
+        f = f + step;
+    }
+    let t1: i64 = _zag_clock_monotonic_ms();
+    _zag_print("frames=");
+    print_i32((n - f0 + step - 1) / step);
+    _zag_print(" ms=");
+    print_i32((t1 - t0) as i32);
+    _zag_println("");
+
+    _zag_free(pathbuf as *i8);
+    _zag_free(pctbuf as *i8);
+    _zag_free(buf as *i8);
+    _zag_free(lut as *i8);
+    hdr.fb_free(&fb);
+    hdr.fb_free(&bg);
+    gp.close(&gpu);
+    ui.ctx_free(&ctx);
+    text.atlas_free(&a_title);
+    text.atlas_free(&a_body);
+    text.atlas_free(&a_small);
+    return 0;
+}

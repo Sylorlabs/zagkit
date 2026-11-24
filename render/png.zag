@@ -1,0 +1,191 @@
+// render/png.zag — a dependency-free PNG writer.
+//
+// W3 item 2. Pure Zag; no zlib, no libpng, no foreign call.
+//
+// Why hand-rolled: the toolkit has to be able to *show* you a frame from a
+// headless render (CI, a screenshot fixture, this repo's own demos) without
+// dragging in a compression library. PNG's IDAT stream accepts DEFLATE
+// "stored" blocks, which need no entropy coder at all, so the only pieces
+// required are CRC-32 (for chunks), Adler-32 (for the zlib wrapper) and a
+// big-endian u32 writer. The result is larger on disk than a compressed PNG
+// (roughly 3 bytes per pixel) and byte-exact correct; `render/png.zag` trades
+// file size for zero dependencies deliberately.
+//
+// Format: 8-bit RGB, colour type 2, no interlace, filter type 0 per scanline.
+// That is the widest-supported non-alpha PNG and matches the HDR compositor's
+// opaque output.
+
+@import("std:rt")
+
+// std:rt declares `_zag_write_file` with no parameter lifetime contract, which
+// edition 2027 rejects the moment a buffer reaches it. Re-declaring the same
+// symbol here with explicit borrow contracts is the sanctioned fix: the
+// declaration is byte-identical apart from the contracts, so no second symbol
+// is emitted and the compiler's cross-declaration conflict check is satisfied.
+extern fn _zag_write_file(path: @borrows []u8, content: @borrows []u8) i32 @io;
+
+const SIG_0: u8 = 137;
+
+
+// ── checksums ──────────────────────────────────────────────────────────────
+//
+// CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) over a byte range of the
+// output buffer. Bit-wise rather than table-driven: the table would have to be
+// built per call (no module-level mutable state in Zag), and the streaming cost
+// is invisible next to the memory copy that produces the scanlines.
+
+fn crc32_range(buf: @borrows *u8, from: i32, to: i32) i64 {
+    let crc: i64 = 4294967295;
+    let i: i32 = from;
+    while (i < to) {
+        crc = crc ^ (buf[i] as i64);
+        let b: i32 = 0;
+        while (b < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+fn put_u32_be(buf: @borrows_mut *u8, at: i32, v: i64) void {
+    buf[at] = ((v >> 24) & 255) as u8;
+    buf[at + 1] = ((v >> 16) & 255) as u8;
+    buf[at + 2] = ((v >> 8) & 255) as u8;
+    buf[at + 3] = (v & 255) as u8;
+}
+
+// ── chunk assembly ─────────────────────────────────────────────────────────
+//
+// Every helper works on ONE buffer plus integer offsets. No slice or pointer
+// alias ever crosses a call, which keeps the edition-2027 ownership checker
+// happy and keeps the whole encode a single allocation.
+
+fn tag_code_name(code: i32) i64 {
+    // 0 IHDR, 1 IDAT, 2 IEND, encoded as the 32-bit big-endian tag value.
+    if (code == 0) { return 1229472850; }
+    if (code == 1) { return 1229209940; }
+    return 1229278788;
+}
+
+// Seals a chunk whose payload already sits at at+8: length, tag, then the CRC
+// over tag++payload. Returns the offset one past the chunk.
+fn chunk_seal(buf: @borrows_mut *u8, at: i32, code: i32, payload_len: i32) i32 {
+    put_u32_be(buf, at, payload_len as i64);
+    put_u32_be(buf, at + 4, tag_code_name(code));
+    let crc: i64 = crc32_range(buf, at + 4, at + 8 + payload_len);
+    put_u32_be(buf, at + 8 + payload_len, (crc ^ 4294967295) & 4294967295);
+    return at + 12 + payload_len;
+}
+
+pub fn zlib_stored_len(raw_len: i32) i32 {
+    let blocks: i32 = 1;
+    if (raw_len > 0) { blocks = (raw_len + 65534) / 65535; }
+    return 2 + blocks * 5 + raw_len + 4;
+}
+
+// zlib header (78 01), stored blocks of at most 65535 bytes copied from `src`,
+// then the Adler-32 of that same range. Returns the offset past the stream.
+fn zlib_stored_write(buf: @borrows_mut *u8, at: i32, src: i32, raw_len: i32) i32 {
+    let o: i32 = at;
+    buf[o] = 120;
+    buf[o + 1] = 1;
+    o = o + 2;
+    let done: i32 = 0;
+    while (done < raw_len) {
+        let remain: i32 = raw_len - done;
+        let n_used: i32 = 65535;
+        if (remain < 65535) { n_used = remain; }
+        let last: i32 = 0;
+        if (done + n_used >= raw_len) { last = 1; }
+        buf[o] = last as u8; // BFINAL | BTYPE=00 (stored)
+        buf[o + 1] = (n_used & 255) as u8;
+        buf[o + 2] = ((n_used >> 8) & 255) as u8;
+        let nlen: i32 = (n_used ^ 65535) & 65535;
+        buf[o + 3] = (nlen & 255) as u8;
+        buf[o + 4] = ((nlen >> 8) & 255) as u8;
+        let i: i32 = 0;
+        while (i < n_used) {
+            buf[o + 5 + i] = buf[src + done + i];
+            i = i + 1;
+        }
+        o = o + 5 + n_used;
+        done = done + n_used;
+    }
+    let a: i64 = 1;
+    let b: i64 = 0;
+    let i: i32 = 0;
+    while (i < raw_len) {
+        a = a + (buf[src + i] as i64);
+        if (a >= 65521) { a = a - 65521; }
+        b = b + a;
+        if (b >= 65521) { b = b - 65521; }
+        i = i + 1;
+    }
+    put_u32_be(buf, o, (b << 16) | a);
+    return o + 4;
+}
+
+// ── public entry ───────────────────────────────────────────────────────────
+
+// Encode `w`x`h` 8-bit RGB pixels (row-major, no padding) as a PNG file.
+// Arena layout: [ encoded file | scanlines ], one allocation, one release.
+// Returns 0 on success, -1 on a bad size or a failed write.
+pub fn write_rgb8(path: @borrows []u8, w: i32, h: i32, rgb: @borrows *u8) i32 {
+    if (w <= 0 || h <= 0) { return 0 - 1; }
+
+    let stride: i32 = w * 3;
+    let raw_len: i32 = h * (1 + stride);
+    let z_len: i32 = zlib_stored_len(raw_len);
+    // 8 signature + 25 IHDR + (12 + z_len) IDAT + 12 IEND
+    let total: i32 = 8 + 25 + 12 + z_len + 12;
+
+    let mem: *u8 = _zag_malloc(total + raw_len) as *u8;
+    let scan: i32 = total;
+
+    let y: i32 = 0;
+    while (y < h) {
+        let row: i32 = scan + y * (1 + stride);
+        mem[row] = 0; // filter: none
+        let i: i32 = 0;
+        while (i < stride) {
+            mem[row + 1 + i] = rgb[y * stride + i];
+            i = i + 1;
+        }
+        y = y + 1;
+    }
+
+    mem[0] = SIG_0;
+    mem[1] = 80;
+    mem[2] = 78;
+    mem[3] = 71;
+    mem[4] = 13;
+    mem[5] = 10;
+    mem[6] = 26;
+    mem[7] = 10;
+
+    // IHDR payload at 16..29
+    put_u32_be(mem, 16, w as i64);
+    put_u32_be(mem, 20, h as i64);
+    mem[24] = 8;  // bit depth
+    mem[25] = 2;  // colour type: truecolour
+    mem[26] = 0;  // deflate
+    mem[27] = 0;  // adaptive filtering
+    mem[28] = 0;  // no interlace
+    let after_ihdr: i32 = chunk_seal(mem, 8, 0, 13);
+
+    let z_end: i32 = zlib_stored_write(mem, after_ihdr + 8, scan, raw_len);
+    let idat_len: i32 = z_end - (after_ihdr + 8);
+    let after_idat: i32 = chunk_seal(mem, after_ihdr, 1, idat_len);
+    let after_iend: i32 = chunk_seal(mem, after_idat, 2, 0);
+
+    let rc: i32 = _zag_write_file(path, mem[0..after_iend]);
+    _zag_free(mem as *i8);
+    if (rc != 0) { return 0 - 1; }
+    return 0;
+}

@@ -1,0 +1,529 @@
+// ui/kit.zag — the widget layer: interaction, state and chrome.
+//
+// W3 item 9. This is the "UI end" of the toolkit: retained *state* + immediate
+// *draw*, which is the shape that keeps a UI honest about interaction.
+//
+// WHY IMMEDIATE MODE ON A RETAINED RENDERER
+// -----------------------------------------
+// The renderer retains nothing (every frame is a function of state), so the
+// widget model is immediate too: each frame builds the widget list, reads input,
+// animates and paints. What persists is exactly what must persist — per-widget
+// springs and the last frame's rectangles. No tree to diff, no invalidation to
+// get wrong, and a widget's appearance is one readable function of its state.
+//
+// HIT TESTING
+// -----------
+// A click needs to know what was under the pointer when the button went down,
+// which in immediate mode means *last* frame's rectangles. `ctx_begin` latches
+// the pointer edges, resolves hover against the previous frame's table, and each
+// widget then asks `slot()` for its flags. The one-frame lag is 16 ms and
+// invisible; in exchange, a widget can never be clicked through a layout it did
+// not have.
+//
+// IDS ARE SLOT INDICES, and each interactive widget owns a small run of them
+// (the switch on a row animates its knob and its track separately). Allocate ids
+// in steps of 3 and keep them under `max_widgets()`.
+//
+// VISUAL LANGUAGE
+// ---------------
+// Real glass is reserved for what earns it: the hero panel, dock tiles, control
+// knobs. Anything whose job is legibility — a row wash, a slider track, a
+// segment capsule — is a flat translucent fill with one specular edge. That is
+// the design rule: refract what is big, light what is small.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/sdf.zag") as sdf
+@import("../render/glass.zag") as glass
+@import("../render/text.zag") as text
+@import("anim.zag") as anim
+
+pub fn max_widgets() i32 { return 48; }
+
+fn lin(c: f64) f64 {
+    return m.pow_d(m.saturate(c), 2.2);
+}
+
+// ── palette ────────────────────────────────────────────────────────────────
+//
+// A palette *value* rather than a set of functions: a widget asks for
+// `p.*.text` (a field read) instead of calling into the palette, which keeps
+// widget calls single-level and reads better at the call site.
+
+pub struct Pal {
+    text: m.V3,
+    dim: m.V3,
+    faint: m.V3,
+    accent: m.V3,
+    warn: m.V3,
+    danger: m.V3,
+    white: m.V3,
+    black: m.V3,
+}
+
+pub fn palette() Pal {
+    return Pal{
+        .text = m.v3(lin(0.97), lin(0.98), lin(1.0)),
+        .dim = m.v3(lin(0.64), lin(0.70), lin(0.82)),
+        .faint = m.v3(lin(0.40), lin(0.46), lin(0.58)),
+        .accent = m.v3(lin(0.38), lin(0.92), lin(0.88)),
+        .warn = m.v3(lin(1.0), lin(0.74), lin(0.34)),
+        .danger = m.v3(lin(1.0), lin(0.44), lin(0.42)),
+        .white = m.v3(1.0, 1.0, 1.0),
+        .black = m.v3(0.0, 0.0, 0.0),
+    };
+}
+
+// ── context ────────────────────────────────────────────────────────────────
+
+// The interaction context owns its per-widget tables. It deliberately holds no
+// pointer to the framebuffer or the atlases: a borrow stored in a long-lived
+// aggregate is exactly what edition 2027's checker forbids, so the surface and
+// the type come in as explicit parameters instead. That also makes it obvious
+// at each call site what a widget paints into.
+@resource
+pub struct Ctx {
+    // Last frame's id per slot, encoded as four little-endian bytes. It is NOT
+    // an *i32: typed element stores use an 8-byte stride on this backend, so an
+    // i32 slot array would write and read different addresses and hit testing
+    // would chase garbage. See docs/w4/README.md.
+    ids: @owned(_zag_free) *u8,    // 4 bytes per slot, 0 = empty
+    rects: @owned(_zag_free) *f64, // last frame's rect per slot: x, y, w, h
+    sv: @owned(_zag_free) *f64,    // spring value per slot
+    svel: @owned(_zag_free) *f64,  // spring velocity per slot
+    mx: f64,
+    my: f64,
+    down: i32,
+    press: i32,
+    release: i32,
+    hover: i32,
+    active: i32,
+    clicked: i32,
+    drag: i32,
+    time: f64,
+    dt: f64,
+}
+
+fn put_lane(b: @borrows_mut *u8, index: i32, v: i32) void {
+    let o: i32 = index * 4;
+    b[o] = (v & 255) as u8;
+    b[o + 1] = ((v >> 8) & 255) as u8;
+    b[o + 2] = ((v >> 16) & 255) as u8;
+    b[o + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn get_lane(b: @borrows *u8, index: i32) i32 {
+    let o: i32 = index * 4;
+    let b0: i32 = b[o] as i32;
+    let b1: i32 = b[o + 1] as i32;
+    let b2: i32 = b[o + 2] as i32;
+    let b3: i32 = b[o + 3] as i32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+pub fn ctx_new() Ctx {
+    let ids: *u8 = _zag_malloc(max_widgets() * 4) as *u8;
+    let rects: *f64 = _zag_malloc(max_widgets() * 32) as *f64;
+    let sv: *f64 = _zag_malloc(max_widgets() * 8) as *f64;
+    let svel: *f64 = _zag_malloc(max_widgets() * 8) as *f64;
+    // Inlined: `_zag_malloc` results cannot be handed to another function until
+    // they are owned by something the checker can name.
+    let zi: i32 = 0;
+    while (zi < max_widgets() * 4) {
+        ids[zi] = 0;
+        rects[zi] = 0.0;
+        zi = zi + 1;
+    }
+    let zs: i32 = 0;
+    while (zs < max_widgets()) {
+        sv[zs] = 0.0;
+        svel[zs] = 0.0;
+        zs = zs + 1;
+    }
+    return Ctx{
+        .ids = ids,
+        .rects = rects,
+        .sv = sv,
+        .svel = svel,
+        .mx = 0.0, .my = 0.0, .down = 0, .press = 0, .release = 0,
+        .hover = 0, .active = 0, .clicked = 0, .drag = 0,
+        .time = 0.0, .dt = 0.0166667,
+    };
+}
+
+// Zero every table. `_zag_malloc` returns uninitialised memory, and an id that
+// is garbage at startup sends hit testing to a wild slot.
+fn zero_tables(ids: *u8, rects: *f64, sv: *f64, svel: *f64) void {
+    let i: i32 = 0;
+    while (i < max_widgets() * 4) {
+        ids[i] = 0;
+        i = i + 1;
+    }
+    let j: i32 = 0;
+    while (j < max_widgets() * 4) {
+        rects[j] = 0.0;
+        j = j + 1;
+    }
+    let k: i32 = 0;
+    while (k < max_widgets()) {
+        sv[k] = 0.0;
+        svel[k] = 0.0;
+        k = k + 1;
+    }
+}
+
+pub fn ctx_free(c: @consumes *Ctx) void {
+    _zag_free(c.*.ids as *i8);
+    _zag_free(c.*.rects as *i8);
+    _zag_free(c.*.sv as *i8);
+    _zag_free(c.*.svel as *i8);
+}
+
+pub fn ctx_begin(c: @borrows_mut *Ctx, mx: f64, my: f64, down: i32,
+                 press: i32, release: i32, time: f64, dt: f64) void {
+    c.*.mx = mx;
+    c.*.my = my;
+    c.*.down = down;
+    c.*.press = press;
+    c.*.release = release;
+    c.*.clicked = 0;
+    c.*.time = time;
+    c.*.dt = dt;
+
+    let hot: i32 = 0;
+    let i: i32 = 1;
+    while (i < max_widgets()) {
+        let id: i32 = get_lane(c.*.ids, i);
+        // Bounds-checked: a stale or corrupted id must never be able to send
+        // hit testing outside the rect table.
+        if (id > 0 && id < max_widgets()) {
+            let b: i32 = id * 4;
+            let x: f64 = c.*.rects[b];
+            let y: f64 = c.*.rects[b + 1];
+            let w: f64 = c.*.rects[b + 2];
+            let h: f64 = c.*.rects[b + 3];
+            if (mx >= x && mx < x + w && my >= y && my < y + h) { hot = id; }
+        }
+        i = i + 1;
+    }
+    c.*.hover = hot;
+    if (press != 0 && hot != 0) {
+        c.*.active = hot;
+        c.*.drag = hot;
+    }
+    if (release != 0) {
+        if (hot != 0 && hot == c.*.active) { c.*.clicked = hot; }
+        c.*.active = 0;
+        c.*.drag = 0;
+    }
+}
+
+// Register this frame's rect for `id`; returns bit 0 hovered, bit 1 active,
+// bit 2 clicked this frame.
+pub fn slot(c: @borrows_mut *Ctx, id: i32, x: f64, y: f64, w: f64, h: f64) i32 {
+    if (id > 0 && id < max_widgets()) {
+        put_lane(c.*.ids, id, id);
+        let b: i32 = id * 4;
+        c.*.rects[b] = x;
+        c.*.rects[b + 1] = y;
+        c.*.rects[b + 2] = w;
+        c.*.rects[b + 3] = h;
+    }
+    let flags: i32 = 0;
+    if (c.*.hover == id) { flags = flags | 1; }
+    if (c.*.active == id) { flags = flags | 2; }
+    if (c.*.clicked == id) { flags = flags | 4; }
+    return flags;
+}
+
+// Step slot `id`'s spring toward `target`, return its current value. Widgets ask
+// for the state they want (1 while hovered) and paint from the returned amount,
+// which is why hover, press and selection all animate without extra code.
+pub fn pulse(c: @borrows_mut *Ctx, id: i32, target: f64) f64 {
+    if (id <= 0 || id >= max_widgets()) { return target; }
+    let s: anim.Spring = anim.Spring{ .v = c.*.sv[id], .vel = c.*.svel[id] };
+    let n: anim.Spring = anim.spring_to(s, target, c.*.dt, 240.0, 26.0);
+    c.*.sv[id] = n.v;
+    c.*.svel[id] = n.vel;
+    return n.v;
+}
+
+// ── chrome ────────────────────────────────────────────────────────────────
+
+// Translucent pill: one specular edge on top, a shade on the bottom. The "lit,
+// not refracted" half of the visual language.
+pub fn frost(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, x: f64, y: f64, w: f64, h: f64,
+             radius: f64, tint: m.V3, top: f64, rim: f64) void {
+    let face: m.V3 = m.v3(tint.x * top, tint.y * top, tint.z * top);
+    let hi: m.V3 = m.v3(face.x * 1.5, face.y * 1.5, face.z * 1.5);
+    let ry: f64 = m.min_d(radius, h * 0.5);
+    draw.vgrad_box(fb, x, y, w, h, ry, hi, face, 0.94, 1.0);
+    if (rim > 0.0) {
+        draw.fill_box(fb, x + ry * 0.7, y + 1.0, w - ry * 1.4, 1.0, 0.5, p.*.white, 0.45 * rim);
+        draw.fill_box(fb, x + ry * 0.7, y + h - 2.0, w - ry * 1.4, 1.0, 0.5, p.*.black, 0.20 * rim);
+    }
+}
+
+pub fn label(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, y: f64,
+             s: @borrows []u8, col: m.V3, alpha: f64) void {
+    let _p: f64 = text.draw(fb, a, x, y, s, col, alpha);
+}
+
+pub fn label_center(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, w: f64,
+                    y: f64, s: @borrows []u8, col: m.V3, alpha: f64) void {
+    text.draw_centered(fb, a, x, w, y, s, col, alpha);
+}
+
+pub fn label_right(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, w: f64,
+                   y: f64, s: @borrows []u8, col: m.V3, alpha: f64) void {
+    text.draw_right(fb, a, x, w, y, s, col, alpha);
+}
+
+// A soft coloured glow under a control — the coloured counterpart of a shadow.
+fn glow_box(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64,
+            col: m.V3, strength: f64) void {
+    let reach: f64 = 24.0;
+    let x0: i32 = m.floor_d(x - reach) as i32;
+    let x1: i32 = m.ceil_d(x + w + reach) as i32;
+    let y0: i32 = m.floor_d(y - reach) as i32;
+    let y1: i32 = m.ceil_d(y + h + reach) as i32;
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let sd0: sdf.Sd = sdf.round_box(cx, cy, w * 0.5, h * 0.5, radius, fx, fy);
+            let d: f64 = m.max_d(sd0.d, 0.0);
+            let t: f64 = m.saturate(1.0 - d / reach);
+            let a: f64 = strength * t * t * t;
+            if (a > 0.002) {
+                hdr.fb_add(fb, px, py, col, a);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// ── surfaces ──────────────────────────────────────────────────────────────
+
+// The hero surface: true glass.
+pub fn glass_panel(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                   bevel: f64, thickness: f64, blur: f64, warm: f64) void {
+    let g: glass.Glass = glass.glass_default(x, y, w, h);
+    g.bevel = bevel;
+    g.thickness = thickness;
+    g.blur = blur;
+    g.tint = m.v3(0.86 + warm * 0.10, 0.94, 1.0 - warm * 0.06);
+    glass.shadow(g, fb, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+    glass.paint(g, fb);
+}
+
+// An opaque card: a window, a list container. The `_direct` form paints into a
+// framebuffer with no interaction context, which is what a cached background
+// needs (a static window should be baked once, not rebuilt every frame).
+pub fn card_direct(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                   radius: f64) void {
+    let g: glass.Glass = glass.glass_default(x, y, w, h);
+    g.expn = 3.4;
+    glass.shadow(g, fb, 0.0, 30.0, 66.0, 0.55, 16.0, 0.36);
+    draw.vgrad_box(fb, x, y, w, h, radius,
+                   m.v3(lin(0.20), lin(0.22), lin(0.30)),
+                   m.v3(lin(0.11), lin(0.12), lin(0.17)), 1.0, 1.25);
+}
+
+pub fn card(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64) void {
+    card_direct(fb, x, y, w, h, radius);
+}
+
+// A small true-glass tile: dock icons, badges.
+pub fn glass_tile(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                  round: f64, bevel: f64) void {
+    let g: glass.Glass = glass.glass_default(x, y, w, h);
+    g.expn = round;
+    g.bevel = bevel;
+    g.thickness = m.min_d(w, h) * 0.42;
+    g.blur = 2.0;
+    g.dispersion = 0.03;
+    g.rim = 0.9;
+    glass.shadow(g, fb, 0.0, 8.0, 16.0, 0.34, 4.0, 0.24);
+    glass.paint(g, fb);
+}
+
+// ── controls ──────────────────────────────────────────────────────────────
+
+// A labelled row with a glass switch. Returns 1 when the row was clicked.
+pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                  a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
+                  title: @borrows []u8, on: i32) i32 {
+    let f: i32 = slot(c, id, x, y, w, h);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
+    let pressed: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
+    let sw_on: f64 = pulse(c, id + 2, on as f64);
+
+    if (hot > 0.002) {
+        draw.fill_box(fb, x, y, w, h, 14.0, p.*.white, 0.10 * hot);
+    }
+    let ty: f64 = y + h * 0.5 + 5.0;
+    label(c, fb, a, x + 18.0, ty, title, p.*.text, 0.92);
+
+    let sw: f64 = 46.0;
+    let sh: f64 = 27.0;
+    let sx: f64 = x + w - sw - 16.0;
+    let sy: f64 = y + (h - sh) * 0.5;
+    let tr: f64 = m.mix_d(lin(0.22), lin(0.20), sw_on);
+    let tg: f64 = m.mix_d(lin(0.24), lin(0.86), sw_on);
+    let tb: f64 = m.mix_d(lin(0.30), lin(0.80), sw_on);
+    let track: m.V3 = m.v3(tr, tg, tb);
+    draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, track, 0.92);
+    draw.fill_box(fb, sx + 1.0, sy + 1.0, sw - 2.0, 1.0, 0.5, p.*.white, 0.22);
+
+    let kx: f64 = m.mix_d(sx + 2.0, sx + sw - sh + 2.0, sw_on);
+    let ksz: f64 = sh - 4.0 + pressed * 3.0;
+    let ky: f64 = sy + (sh - ksz) * 0.5;
+    let kg: glass.Glass = glass.glass_default(kx, ky, ksz, ksz);
+    kg.expn = 2.0;
+    kg.bevel = 4.5;
+    kg.thickness = 5.0;
+    kg.blur = 1.0;
+    kg.rim = 0.7;
+    kg.dispersion = 0.02;
+    glass.paint(kg, fb);
+    draw.fill_circle(fb, kx + ksz * 0.5, ky + ksz * 0.5, ksz * 0.28, p.*.white, 0.50);
+
+    if ((f & 4) != 0) { return 1; }
+    return 0;
+}
+
+// Label, track, glass knob. Dragging anywhere in the row sets `val`.
+pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                  a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
+                  title: @borrows []u8, val: @borrows_mut *f64, pct: @borrows []u8) void {
+    let f: i32 = slot(c, id, x, y, w, h);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
+    let act: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
+
+    let ty: f64 = y + 20.0;
+    label(c, fb, a, x + 18.0, ty, title, p.*.text, 0.92);
+    label_right(c, fb, a, x, w - 18.0, ty, pct, p.*.dim, 0.85);
+
+    let tx: f64 = x + 18.0;
+    let tw: f64 = w - 36.0;
+    let th: f64 = 6.0;
+    let tyy: f64 = y + 32.0;
+    draw.fill_box(fb, tx, tyy, tw, th, th * 0.5, p.*.white, 0.13);
+    let v: f64 = m.saturate(val.*);
+    draw.fill_box(fb, tx, tyy, tw * v, th, th * 0.5, p.*.accent, 0.85);
+
+    if (c.*.drag == id && c.*.down != 0) {
+        let nv: f64 = m.saturate((c.*.mx - tx) / tw);
+        val.* = nv;
+    }
+
+    let kr: f64 = 11.0 + act * 3.0 + hot * 1.0;
+    let kx: f64 = tx + tw * v - kr;
+    let ky: f64 = tyy + th * 0.5 - kr;
+    let kg: glass.Glass = glass.glass_default(kx, ky, kr * 2.0, kr * 2.0);
+    kg.expn = 2.0;
+    kg.bevel = 6.0;
+    kg.thickness = 6.5;
+    kg.blur = 1.0;
+    kg.rim = 0.85;
+    glass.paint(kg, fb);
+}
+
+// Three-way segmented control with a sliding glass selection pill.
+pub fn segmented3(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                  a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
+                  l0: @borrows []u8, l1: @borrows []u8, l2: @borrows []u8, sel: @borrows_mut *i32) i32 {
+    let f: i32 = slot(c, id, x, y, w, h);
+    let cur: f64 = pulse(c, id + 1, sel.* as f64);
+    let base: m.V3 = m.v3(lin(0.30), lin(0.32), lin(0.40));
+    frost(c, fb, p, x, y, w, h, h * 0.5, base, 0.55, 0.30);
+
+    let seg: f64 = w / 3.0;
+    let px: f64 = x + seg * cur;
+    let kg: glass.Glass = glass.glass_default(px + 3.0, y + 3.0, seg - 6.0, h - 6.0);
+    kg.expn = 2.4;
+    kg.bevel = 8.0;
+    kg.thickness = 8.0;
+    kg.blur = 2.0;
+    kg.rim = 0.85;
+    kg.dispersion = 0.025;
+    glass.paint(kg, fb);
+
+    let by: f64 = y + h * 0.5 + 5.0;
+    let i: i32 = 0;
+    while (i < 3) {
+        let cx: f64 = x + seg * (i as f64);
+        let d: f64 = m.abs_d((i as f64) - cur);
+        let al: f64 = 0.52 + (1.0 - d) * 0.42;
+        // Selecting a segment's string by branching on the call, rather than
+        // rebinding a slice variable: rebinding a borrowed slice is a write
+        // through a shared borrow in edition 2027.
+        if (i == 0) {
+            label_center(c, fb, a, cx, seg, by, l0, p.*.text, al);
+        } else if (i == 1) {
+            label_center(c, fb, a, cx, seg, by, l1, p.*.text, al);
+        } else {
+            label_center(c, fb, a, cx, seg, by, l2, p.*.text, al);
+        }
+        i = i + 1;
+    }
+
+    let changed: i32 = 0;
+    if ((f & 4) != 0) {
+        let s: i32 = ((c.*.mx - x) / seg) as i32;
+        let sc: i32 = s;
+        if (sc < 0) { sc = 0; }
+        if (sc > 2) { sc = 2; }
+        if (sc != sel.*) { changed = 1; }
+        sel.* = sc;
+    }
+    return changed;
+}
+
+// A filled action button: lifts on hover, sinks on press.
+pub fn button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+              a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
+              title: @borrows []u8, accent: m.V3) i32 {
+    let f: i32 = slot(c, id, x, y, w, h);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
+    let prs: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
+    let lift: f64 = hot * 1.5 - prs * 2.0;
+    let yy: f64 = y + lift;
+
+    glow_box(c, fb, x - 4.0, y + 4.0, w + 8.0, h, h * 0.5, accent, 0.10 + hot * 0.10);
+    let tint: m.V3 = m.v3(accent.x * (0.55 + hot * 0.2), accent.y * (0.55 + hot * 0.2),
+                          accent.z * (0.55 + hot * 0.2));
+    frost(c, fb, p, x, yy, w, h, h * 0.5, tint, 0.85 + prs * 0.10, 0.45);
+    label_center(c, fb, a, x, w, yy + h * 0.5 + 5.0, title, p.*.black, 0.92);
+    if ((f & 4) != 0) { return 1; }
+    return 0;
+}
+
+// A list row: hover wash, status dot, title, subtitle, chevron.
+pub fn list_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
+                title: @borrows []u8, sub: @borrows []u8, dot: m.V3) i32 {
+    let f: i32 = slot(c, id, x, y, w, h);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
+    let prs: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
+    let wash: f64 = 0.05 + hot * 0.10 + prs * 0.06;
+    draw.fill_box(fb, x + 6.0, y, w - 12.0, h, 12.0, p.*.white, wash);
+    draw.fill_circle(fb, x + 26.0, y + h * 0.5, 5.0 + hot * 1.2, dot, 0.9);
+    label(c, fb, a, x + 44.0, y + h * 0.5 - 1.0, title, p.*.text, 0.90);
+    label(c, fb, a, x + 44.0, y + h * 0.5 + 15.0, sub, p.*.dim, 0.52);
+    let cxp: f64 = x + w - 30.0 + hot * 3.0;
+    let cyp: f64 = y + h * 0.5;
+    let ca: f64 = 0.26 + hot * 0.36;
+    draw.fill_box(fb, cxp, cyp - 5.0, 1.6, 4.2, 0.8, p.*.white, ca);
+    draw.fill_box(fb, cxp, cyp + 0.8, 1.6, 4.2, 0.8, p.*.white, ca);
+    if ((f & 4) != 0) { return 1; }
+    return 0;
+}

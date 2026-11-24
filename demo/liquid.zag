@@ -1,0 +1,464 @@
+// demo/liquid.zag — the liquid-glass showcase.
+//
+//   znc demo/liquid.zag --no-zagd --no-analyze -o /tmp/liquid
+//   /tmp/liquid hero    /tmp/hero.png
+//   /tmp/liquid compare /tmp/compare.png
+//
+// `hero` is the full composition: a content-rich dark workspace with two glass
+// surfaces (a large panel and a dial) laid over it. `compare` puts the same
+// material beside the CSS recipe (blur + white border) over identical content,
+// so the difference is a straight A/B rather than a claim.
+//
+// Everything is authored in sRGB through `rgb()` and composited in linear HDR.
+// The high-frequency content — text bars, chart, ring artwork — is deliberate:
+// a lens over a smooth gradient is invisible, which is why most "glass" demos
+// show nothing.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/png.zag") as png
+@import("../render/sdf.zag") as sdf
+@import("../render/draw.zag") as draw
+@import("../render/glass.zag") as glass
+
+// ── colour ─────────────────────────────────────────────────────────────────
+
+fn lin(c: f64) f64 {
+    return m.pow_d(m.saturate(c), 2.2);
+}
+
+fn mb(r: f64, g: f64, b: f64) m.V3 {
+    return m.v3(lin(r), lin(g), lin(b));
+}
+
+fn rgb(r: f64, g: f64, b: f64) m.V3 {
+    return m.v3(lin(r), lin(g), lin(b));
+}
+
+fn box_d(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, px: f64, py: f64) f64 {
+    let rr: f64 = m.clamp_d(r, 0.0, m.min_d(hw, hh));
+    let qx: f64 = m.abs_d(px - cx) - (hw - rr);
+    let qy: f64 = m.abs_d(py - cy) - (hh - rr);
+    let mx: f64 = m.max_d(qx, 0.0);
+    let my: f64 = m.max_d(qy, 0.0);
+    return m.len2(mx, my) + m.min_d(m.max_d(qx, qy), 0.0) - rr;
+}
+
+// ── backdrop ───────────────────────────────────────────────────────────────
+
+fn backdrop(fb: @borrows_mut *hdr.Fb, w: i32, h: i32) void {
+    draw.vgrad_box(fb, 0.0, 0.0, w as f64, h as f64, 0.0,
+                   rgb(0.075, 0.090, 0.150), rgb(0.014, 0.016, 0.034), 1.0, 2.2);
+    draw.glow(fb, 210.0, 60.0, 900.0, rgb(1.0, 0.60, 0.28), 0.22, 2.8);
+    draw.glow(fb, 1320.0, 880.0, 900.0, rgb(0.18, 0.80, 0.95), 0.20, 2.6);
+    draw.glow(fb, 700.0, 480.0, 700.0, rgb(0.55, 0.35, 1.0), 0.10, 3.0);
+
+    // Soft diagonal bands across the whole frame: structure at a low enough
+    // contrast to sit under the UI, high enough frequency to be readable
+    // through the glass.
+    let py: i32 = 0;
+    while (py < h) {
+        let px: i32 = 0;
+        while (px < w) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let t: f64 = (fx * 0.86 + fy * 0.5) / 132.0;
+            let f: f64 = t - m.floor_d(t);
+            let band: f64 = m.smoothstep(0.0, 0.16, f) * (1.0 - m.smoothstep(0.5, 0.66, f));
+            let a: f64 = band * 0.045;
+            if (a > 0.001) {
+                let c: m.V3 = m.v3(lin(0.35), lin(0.55), lin(0.85));
+                hdr.fb_blend(fb, px, py, c, a);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+
+    // Grain, so the large gradients do not band after tone mapping.
+    let y: i32 = 0;
+    while (y < h) {
+        let x: i32 = 0;
+        while (x < w) {
+            let n: f64 = m.hash2(x, y) - 0.5;
+            let g: f64 = n * 0.0045;
+            let c: m.V3 = m.v3(g, g, g);
+            hdr.fb_add(fb, x, y, c, 1.0);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// Concentric ring artwork: hard arcs, the best possible target for showing what
+// a lens does to a circular edge.
+fn ring_art(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, rmax: f64, card: f64) void {
+    let x0: i32 = m.floor_d(cx - rmax) as i32;
+    let x1: i32 = m.ceil_d(cx + rmax) as i32;
+    let y0: i32 = m.floor_d(cy - rmax) as i32;
+    let y1: i32 = m.ceil_d(cy + rmax) as i32;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = m.len2(fx - cx, fy - cy);
+            let box: f64 = box_d(cx, cy + card * 0.0, card, card, card * 0.55, fx, fy);
+            if (d < rmax && box < 0.0) {
+                let band: f64 = m.frac_d(d / 22.0);
+                let on: f64 = m.smoothstep(0.30, 0.36, band) * (1.0 - m.smoothstep(0.80, 0.86, band));
+                let hue: f64 = m.frac_d(d / 260.0);
+                let cr: f64 = lin(0.16) + lin(0.62) * on * (0.4 + 0.6 * hue);
+                let cg: f64 = lin(0.32) + on * lin(0.52) * 0.7;
+                let cb: f64 = lin(0.44) + on * lin(0.60) * (0.8 - 0.4 * hue);
+                let a: f64 = 0.40 + 0.35 * on;
+                let c: m.V3 = m.v3(cr, cg, cb);
+                hdr.fb_blend(fb, px, py, c, a);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// ── content ────────────────────────────────────────────────────────────────
+
+fn text_bar(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, a: f64) void {
+    let c: m.V3 = rgb(0.80, 0.86, 0.98);
+    draw.fill_box(fb, x, y, w, h, h * 0.5, c, a);
+}
+
+fn heading(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, s: f64) void {
+    let c: m.V3 = rgb(0.97, 0.98, 1.0);
+    let t: f64 = 0.95;
+    let hgt: f64 = 26.0 * s;
+    draw.fill_box(fb, x, y, 20.0 * s, hgt, 4.0 * s, c, t);
+    draw.fill_box(fb, x + 27.0 * s, y, 15.0 * s, hgt, 4.0 * s, c, t);
+    draw.fill_box(fb, x + 48.0 * s, y, 19.0 * s, hgt, 4.0 * s, c, t);
+    draw.fill_box(fb, x + 73.0 * s, y, 11.0 * s, hgt, 4.0 * s, c, t);
+    draw.fill_box(fb, x + 90.0 * s, y, 23.0 * s, hgt, 4.0 * s, c, t);
+    draw.fill_box(fb, x + 119.0 * s, y, 16.0 * s, hgt, 4.0 * s, c, t);
+}
+
+// Soft drop shadow from the distance field: one pass, no stacking.
+fn soft_shadow(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+               dx: f64, dy: f64, r: f64, a: f64) void {
+    let g: glass.Glass = glass.glass_default(x, y, w, h);
+    g.expn = 3.2;
+    glass.shadow(g, fb, dx, dy, r, a, r * 0.28, a * 0.75);
+}
+
+fn window_card(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64) void {
+    soft_shadow(fb, x, y, w, h, 0.0, 26.0, 62.0, 0.55);
+    draw.vgrad_box(fb, x, y, w, h, 28.0, rgb(0.215, 0.230, 0.310), rgb(0.115, 0.122, 0.180), 1.0, 1.25);
+    // header
+    draw.fill_box(fb, x, y, w, 52.0, 28.0, rgb(0.235, 0.250, 0.330), 0.65);
+    draw.fill_box(fb, x, y + 38.0, w, 14.0, 0.0, rgb(0.235, 0.250, 0.330), 0.65);
+    draw.fill_circle(fb, x + 26.0, y + 26.0, 6.0, rgb(1.0, 0.42, 0.42), 0.95);
+    draw.fill_circle(fb, x + 47.0, y + 26.0, 6.0, rgb(1.0, 0.80, 0.32), 0.95);
+    draw.fill_circle(fb, x + 68.0, y + 26.0, 6.0, rgb(0.32, 0.90, 0.50), 0.95);
+    draw.fill_box(fb, x + 92.0, y + 18.0, w - 124.0, 16.0, 8.0, rgb(0.42, 0.48, 0.64), 0.55);
+
+    heading(fb, x + 34.0, y + 78.0, 1.0);
+    text_bar(fb, x + 34.0, y + 120.0, w - 96.0, 10.0, 0.46);
+    text_bar(fb, x + 34.0, y + 140.0, w - 190.0, 10.0, 0.38);
+    text_bar(fb, x + 34.0, y + 160.0, w - 300.0, 10.0, 0.30);
+
+    // ── chart ──
+    let cx0: f64 = x + 34.0;
+    let cx1: f64 = x + w - 34.0;
+    let cy0: f64 = y + 196.0;
+    let cy1: f64 = y + 336.0;
+    let gx: i32 = 0;
+    while (gx < 5) {
+        let gy: f64 = cy0 + (cy1 - cy0) * 0.25 * (gx as f64);
+        draw.fill_box(fb, cx0, gy, cx1 - cx0, 1.0, 0.5, rgb(0.60, 0.70, 0.95), 0.14);
+        gx = gx + 1;
+    }
+    // Area under the primary series, coloured by depth.
+    let px: i32 = m.floor_d(cx0) as i32;
+    let px1: i32 = m.ceil_d(cx1) as i32;
+    while (px < px1) {
+        let t: f64 = ((px as f64) - cx0) / (cx1 - cx0);
+        let vt: f64 = 0.52 + 0.28 * m.sin_d(t * 6.4 + 0.4) + 0.15 * m.sin_d(t * 14.0 + 2.0) + 0.09 * m.sin_d(t * 2.6);
+        let vy: f64 = cy1 - (cy1 - cy0) * m.saturate(vt);
+        let py: i32 = m.floor_d(vy) as i32;
+        while (py < m.ceil_d(cy1) as i32) {
+            let f: f64 = ((py as f64) - vy) / m.max_d(cy1 - vy, 1.0);
+            let cr: f64 = m.mix_d(lin(0.30), lin(0.06), f);
+            let cg: f64 = m.mix_d(lin(1.00), lin(0.16), f);
+            let cb: f64 = m.mix_d(lin(0.86), lin(0.30), f);
+            let c: m.V3 = m.v3(cr, cg, cb);
+            hdr.fb_blend(fb, px, py, c, 0.92);
+            py = py + 1;
+        }
+        px = px + 1;
+    }
+    // Secondary series (amber), then the primary curve on top.
+    let seg: i32 = 0;
+    let segs: i32 = 90;
+    let ax: f64 = cx0;
+    let ay: f64 = cy1 - (cy1 - cy0) * 0.55;
+    while (seg < segs) {
+        let t1: f64 = ((seg + 1) as f64) / (segs as f64);
+        let v1: f64 = 0.30 + 0.16 * m.sin_d(t1 * 9.0 + 1.2) + 0.10 * m.sin_d(t1 * 3.4 + 0.7);
+        let by: f64 = cy1 - (cy1 - cy0) * m.saturate(v1);
+        let bx: f64 = cx0 + (cx1 - cx0) * t1;
+        draw.capsule(fb, ax, ay, bx, by, 1.5, rgb(1.0, 0.72, 0.28), 0.85);
+        ax = bx;
+        ay = by;
+        seg = seg + 1;
+    }
+    seg = 0;
+    let ax2: f64 = cx0;
+    let ay2: f64 = cy1 - (cy1 - cy0) * 0.52;
+    while (seg < segs) {
+        let t1: f64 = ((seg + 1) as f64) / (segs as f64);
+        let v1: f64 = 0.52 + 0.28 * m.sin_d(t1 * 6.4 + 0.4) + 0.15 * m.sin_d(t1 * 14.0 + 2.0) + 0.09 * m.sin_d(t1 * 2.6);
+        let by: f64 = cy1 - (cy1 - cy0) * m.saturate(v1);
+        let bx: f64 = cx0 + (cx1 - cx0) * t1;
+        draw.capsule(fb, ax2, ay2, bx, by, 2.0, rgb(0.72, 1.0, 0.96), 1.0);
+        ax2 = bx;
+        ay2 = by;
+        seg = seg + 1;
+    }
+
+    // Media strip: saturated gradient + shapes. This is the content the
+    // panel's lower half refracts, and it is what makes the lens read at a
+    // glance — colour plus hard edges.
+    draw.hgrad_box(fb, x + 30.0, cy1 + 22.0, w - 60.0, 120.0, 18.0,
+                   rgb(0.95, 0.35, 0.45), rgb(0.30, 0.75, 0.95), 0.95);
+    draw.fill_circle(fb, x + 120.0, cy1 + 82.0, 34.0, rgb(1.0, 0.95, 0.55), 0.95);
+    draw.fill_box(fb, x + 186.0, cy1 + 52.0, 210.0, 16.0, 8.0, rgb(1.0, 1.0, 1.0), 0.80);
+    draw.fill_box(fb, x + 186.0, cy1 + 80.0, 150.0, 12.0, 6.0, rgb(1.0, 1.0, 1.0), 0.55);
+    draw.fill_box(fb, x + 186.0, cy1 + 104.0, 96.0, 11.0, 5.5, rgb(1.0, 1.0, 1.0), 0.40);
+
+    // stat blocks
+    let k: i32 = 0;
+    while (k < 3) {
+        let bw: f64 = (w - 68.0) / 3.0 - 12.0;
+        let bx: f64 = x + 34.0 + (k as f64) * ((w - 68.0) / 3.0);
+        draw.fill_box(fb, bx, cy1 + 158.0, bw, 74.0, 14.0, rgb(0.38, 0.46, 0.66), 0.62);
+        draw.fill_box(fb, bx + 16.0, cy1 + 174.0, bw * 0.34, 17.0, 8.0, rgb(1.0, 1.0, 1.0), 0.95);
+        draw.fill_box(fb, bx + 16.0, cy1 + 198.0, bw * 0.62, 8.0, 4.0, rgb(0.80, 0.88, 1.0), 0.60);
+        k = k + 1;
+    }
+}
+
+// ── shots ──────────────────────────────────────────────────────────────────
+
+fn shot_hero(fb: @borrows_mut *hdr.Fb, w: i32, h: i32) void {
+    backdrop(fb, w, h);
+    ring_art(fb, 1150.0, 268.0, 232.0, 232.0);
+    draw.fill_circle(fb, 1190.0, 690.0, 96.0, rgb(1.0, 0.44, 0.32), 1.0);
+    draw.fill_circle(fb, 1258.0, 748.0, 62.0, rgb(1.0, 0.88, 0.42), 0.95);
+    draw.fill_circle(fb, 1104.0, 762.0, 42.0, rgb(0.38, 0.56, 1.0), 0.95);
+    window_card(fb, 72.0, 96.0, 720.0, 660.0);
+
+    // A lit shelf for the pills to float over: glass over darkness shows
+    // nothing, so the shelf is content first, glass second.
+    draw.hgrad_box(fb, 96.0, 744.0, 620.0, 62.0, 20.0, rgb(0.30, 0.62, 0.72), rgb(0.46, 0.30, 0.76), 0.80);
+    
+
+    // Floating pills, in glass.
+    let i: i32 = 0;
+    while (i < 3) {
+        let px: f64 = 132.0 + (i as f64) * 168.0;
+        let g: glass.Glass = glass.glass_default(px, 751.0, 140.0, 48.0);
+        g.expn = 2.0;
+        g.bevel = 13.0;
+        g.thickness = 15.0;
+        g.blur = 5.0;
+        g.rim_w = 1.2;
+        glass.shadow(g, fb, 0.0, 9.0, 16.0, 0.34, 5.0, 0.26);
+        glass.paint(g, fb);
+        draw.fill_box(fb, px + 26.0, 769.0, 28.0, 8.0, 4.0, rgb(1.0, 1.0, 1.0), 0.72);
+        draw.fill_box(fb, px + 64.0, 769.0, 44.0, 8.0, 4.0, rgb(1.0, 1.0, 1.0), 0.42);
+        i = i + 1;
+    }
+
+    // The hero panel: spans the chart, the copy and the card's right edge, so
+    // the refraction has every kind of content to bend at once.
+    let g: glass.Glass = glass.glass_default(148.0, 318.0, 676.0, 420.0);
+    g.bevel = 26.0;
+    g.thickness = 36.0;
+    g.blur = 5.0;
+    g.rim = 1.35;
+    g.dispersion = 0.026;
+    glass.shadow(g, fb, 0.0, 24.0, 52.0, 0.48, 13.0, 0.34);
+    glass.paint(g, fb);
+
+    // A vertical dock: four small glass tiles over the ring artwork. Small
+    // surfaces are where a lens model earns its keep — the rings behind each
+    // tile compress, curl and fringe at 88px, where a blur filter would just
+    // smear them.
+    let t: i32 = 0;
+    while (t < 4) {
+        let ty: f64 = 116.0 + (t as f64) * 122.0;
+        let tg: glass.Glass = glass.glass_default(1298.0, ty, 92.0, 92.0);
+        tg.expn = 4.2;
+        tg.bevel = 15.0;
+        tg.thickness = 16.0;
+        tg.blur = 3.0;
+        tg.rim = 0.9;
+        tg.dispersion = 0.03;
+        glass.shadow(tg, fb, 0.0, 8.0, 18.0, 0.26, 5.0, 0.22);
+        glass.paint(tg, fb);
+        // the tile's own icon, painted on the glass
+        let hue: f64 = (t as f64) * 0.24;
+        draw.fill_box(fb, 1298.0 + 22.0, ty + 22.0, 48.0, 48.0, 15.0,
+                      mb(m.mix_d(0.35, 0.95, hue), m.mix_d(0.85, 0.55, hue), m.mix_d(0.95, 0.35, hue)), 0.88);
+        t = t + 1;
+    }
+
+    // The dial, over the ring artwork and the discs.
+    let d: glass.Glass = glass.glass_default(1064.0, 640.0, 250.0, 250.0);
+    d.expn = 2.0;
+    d.bevel = 32.0;
+    d.thickness = 46.0;
+    d.blur = 10.0;
+    d.dispersion = 0.032;
+    d.rim = 1.7;
+    glass.shadow(d, fb, 0.0, 28.0, 56.0, 0.46, 15.0, 0.32);
+    glass.paint(d, fb);
+    draw.fill_circle(fb, 1189.0, 765.0, 30.0, rgb(1.0, 1.0, 1.0), 0.45);
+    draw.fill_circle(fb, 1189.0, 765.0, 22.0, rgb(0.10, 0.12, 0.18), 0.45);
+
+    // Vignette: keeps the eye on the middle of the frame.
+    let py: i32 = 0;
+    while (py < h) {
+        let px: i32 = 0;
+        while (px < w) {
+            let fx: f64 = ((px as f64) - (w as f64) * 0.5) / (w as f64 * 0.5);
+            let fy: f64 = ((py as f64) - (h as f64) * 0.5) / (h as f64 * 0.5);
+            let r: f64 = m.len2(fx * 0.85, fy);
+            let v: f64 = m.smoothstep(0.62, 1.18, r) * 0.34;
+            if (v > 0.002) {
+                hdr.fb_blend(fb, px, py, m.v3(0.0, 0.0, 0.0), v);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// ── the fake, for the A/B ──────────────────────────────────────────────────
+
+// Exactly what the web ships: backdrop blur, a translucent white wash, a 1px
+// white border. No refraction, no Fresnel, no absorption, no dispersion.
+fn fake_glass(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+              radius: f64, blur: f64) void {
+    let reach: f64 = blur * 4.0 + 4.0;
+    hdr.fb_snap(fb, m.floor_d(x - reach) as i32, m.floor_d(y - reach) as i32,
+                m.ceil_d(x + w + reach) as i32, m.ceil_d(y + h + reach) as i32);
+    hdr.fb_blur(fb, blur);
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    let py: i32 = m.floor_d(y) as i32;
+    let py1: i32 = m.ceil_d(y + h) as i32;
+    let px0: i32 = m.floor_d(x) as i32;
+    let px1: i32 = m.ceil_d(x + w) as i32;
+    while (py < py1) {
+        let px: i32 = px0;
+        while (px < px1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = box_d(cx, cy, w * 0.5, h * 0.5, radius, fx, fy);
+            let cov: f64 = m.saturate(0.5 - d);
+            if (cov > 0.0) {
+                let b: m.V3 = hdr.snap_sample(fb, fx, fy);
+                let wash: f64 = 0.12;
+                let c: m.V3 = m.v3(b.x * (1.0 - wash) + lin(0.92) * wash,
+                                   b.y * (1.0 - wash) + lin(0.95) * wash,
+                                   b.z * (1.0 - wash) + lin(1.0) * wash);
+                hdr.fb_blend(fb, px, py, c, cov);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    // 1px white border along the outline
+    let by0: i32 = m.floor_d(y - 2.0) as i32;
+    let by1: i32 = m.ceil_d(y + h + 2.0) as i32;
+    let bx0: i32 = m.floor_d(x - 2.0) as i32;
+    let bx1: i32 = m.ceil_d(x + w + 2.0) as i32;
+    let yy: i32 = by0;
+    while (yy < by1) {
+        let xx: i32 = bx0;
+        while (xx < bx1) {
+            let fx: f64 = (xx as f64) + 0.5;
+            let fy: f64 = (yy as f64) + 0.5;
+            let d: f64 = box_d(cx, cy, w * 0.5, h * 0.5, radius, fx, fy);
+            let ring: f64 = m.saturate(1.0 - m.abs_d(d));
+            let a: f64 = ring * 0.42;
+            if (a > 0.002) {
+                let c: m.V3 = m.v3(lin(0.98), lin(0.98), lin(1.0));
+                hdr.fb_blend(fb, xx, yy, c, a);
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+fn shot_compare(fb: @borrows_mut *hdr.Fb, w: i32, h: i32) void {
+    backdrop(fb, w, h);
+    ring_art(fb, 380.0, 360.0, 300.0, 300.0);
+    ring_art(fb, 1070.0, 360.0, 300.0, 300.0);
+    draw.fill_circle(fb, 250.0, 600.0, 84.0, rgb(1.0, 0.44, 0.32), 1.0);
+    draw.fill_circle(fb, 1140.0, 600.0, 84.0, rgb(1.0, 0.44, 0.32), 1.0);
+    text_bar(fb, 140.0, 440.0, 340.0, 12.0, 0.55);
+    text_bar(fb, 830.0, 440.0, 340.0, 12.0, 0.55);
+
+    fake_glass(fb, 120.0, 168.0, 480.0, 380.0, 34.0, 18.0);
+    let g: glass.Glass = glass.glass_default(840.0, 168.0, 480.0, 380.0);
+    g.bevel = 18.0;
+    g.thickness = 36.0;
+    g.blur = 5.0;
+    glass.shadow(g, fb, 0.0, 22.0, 48.0, 0.46, 12.0, 0.32);
+    glass.paint(g, fb);
+
+    draw.fill_box(fb, 120.0, 588.0, 240.0, 12.0, 6.0, rgb(1.0, 0.52, 0.42), 0.9);
+    draw.fill_box(fb, 840.0, 588.0, 300.0, 12.0, 6.0, rgb(0.42, 1.0, 0.86), 0.9);
+    draw.fill_box(fb, 120.0, 616.0, 330.0, 8.0, 4.0, rgb(0.80, 0.85, 0.98), 0.35);
+    draw.fill_box(fb, 840.0, 616.0, 360.0, 8.0, 4.0, rgb(0.80, 0.85, 0.98), 0.35);
+}
+
+fn main() i32 {
+    let w: i32 = 1440;
+    let h: i32 = 900;
+    let shot: []u8 = "hero";
+    let path: []u8 = "/tmp/hero.png";
+    if (_zag_argc() > 1) { shot = _zag_arg(1); }
+    if (_zag_argc() > 2) { path = _zag_arg(2); }
+
+    let t0: i64 = _zag_clock_monotonic_ms();
+    let fb: hdr.Fb = hdr.fb_new(w, h);
+    let t1: i64 = _zag_clock_monotonic_ms();
+
+    if (_zag_strcmp(shot, "compare")) {
+        shot_compare(&fb, w, h);
+    } else {
+        shot_hero(&fb, w, h);
+    }
+    let t2: i64 = _zag_clock_monotonic_ms();
+
+    let bytes: i32 = w * h * 3;
+    let buf: *u8 = _zag_malloc(bytes) as *u8;
+    hdr.fb_to_rgb8(&fb, buf);
+    let t3: i64 = _zag_clock_monotonic_ms();
+    let rc: i32 = png.write_rgb8(path, w, h, buf);
+    let t4: i64 = _zag_clock_monotonic_ms();
+
+    _zag_print("alloc ms="); _zag_println(_zag_i64_to_str(t1 - t0));
+    _zag_print("render ms="); _zag_println(_zag_i64_to_str(t2 - t1));
+    _zag_print("encode ms="); _zag_println(_zag_i64_to_str(t3 - t2));
+    _zag_print("png ms="); _zag_println(_zag_i64_to_str(t4 - t3));
+    print_i32(rc);
+
+    _zag_free(buf as *i8);
+    hdr.fb_free(&fb);
+    return 0;
+}

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zagkit — liquid glass with real refraction</title>
+<style>
+  html,body{background:transparent}
+  body{margin:0;font-family:var(--font-sans);color:var(--foreground);-webkit-font-smoothing:antialiased}
+  .lead{font-size:13.5px;line-height:1.55;color:var(--muted-foreground);margin:0 0 14px;max-width:64ch}
+  .lead b{color:var(--foreground);font-weight:600}
+  img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid var(--border);background:var(--card)}
+  .cap{font-size:11.5px;line-height:1.45;color:var(--muted-foreground);margin:6px 0 16px}
+  .cap b{color:var(--foreground);font-weight:600}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .grid .cap{margin:6px 0 0}
+  @media (max-width:620px){ .grid{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+<p class="lead">
+  Apple's Liquid Glass is not <code>backdrop-filter</code>. The rim bends the backdrop, magnifies it, splits it
+  into colour and flexes under the gesture. That is a lens, and it needs a backdrop capture plus a refractive
+  normal — which is exactly why the effect budget in <code>visual-system-v2.md</code> exists.
+</p>
+
+<img src="shots-glass/glass.jpg" alt="Liquid glass panel refracting the content behind it">
+<p class="cap">
+  <b>The lens.</b> A rounded-rect SDF gives the bevel normal; the normal displaces the captured backdrop inward,
+  and R/G/B displace by slightly different amounts (dispersion). Bevel specular and the inner shadow come from
+  one light. Body stays clear, tint concentrates at the rim — that is what reads as thickness.
+</p>
+
+<div class="grid">
+  <div>
+    <img src="shots-glass/bright.jpg" alt="Glass over a bright backdrop">
+    <p class="cap"><b>Over bright content.</b> The tint solver computes what it needs to hold 4.5:1 for white
+    text: here 0.93, which is over the 0.60 budget. The result is honest — this is a surface that must demote
+    to solid, not a surface that stays glass and becomes unreadable.</p>
+  </div>
+  <div>
+    <img src="shots-glass/noadapt.jpg" alt="Without adaptive tint">
+    <p class="cap"><b>Solver off.</b> Identical geometry, identical glass — but the tint is pinned at 0.34 no
+    matter what sits behind it. That is precisely the failure mode Liquid Glass shipped with on iOS 26: whether
+    the label is readable depends on the wallpaper. Here the dependence is measured instead of discovered.</p>
+  </div>
+</div>
+
+<div class="grid">
+  <div>
+    <img src="shots-glass/solid.jpg" alt="Reduced transparency fallback">
+    <p class="cap"><b>Reduced transparency.</b> No capture, no blur, no lens — one opaque raised surface and a
+    recorded fallback. Pass count drops from 4 to 1 in the readout.</p>
+  </div>
+  <div>
+    <p class="cap" style="margin-top:0">
+      <b>What it costs, per frame.</b> One backdrop capture at canvas resolution, two half-resolution blur
+      passes, one composite, one label quad — four draws and two textures for a single live glass layer. That
+      is affordable for a menu. It is not affordable for every card, which is why the tier rules matter more
+      than the shader.
+      <br><br>
+      <b>What Zagkit still needs to own it.</b> A backdrop-capture seam in the render IR, a bounded blur plan
+      (already described in <code>effect_plan.zag</code>), a refractive material with declared two-sided
+      normals, and the tint solver as a token-level rule rather than shader-local taste.
+    </p>
+  </div>
+</div>
+</body>
+</html>

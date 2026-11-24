@@ -1,0 +1,360 @@
+// core/event.zag — the ONE host-independent input event vocabulary.
+//
+// W2 item 4. Pure Zag. No host types, no platform headers, no allocation.
+//
+// Why this file exists
+// --------------------
+// Zenith's `window_x11.zig:122` and `window_glx.zig:128` converged, byte for
+// byte, on one `Event` union + `poll()` + `present()`. That is the discovered
+// host seam (`zag-poc/docs/ios-recon/W0-07-zenith-extraction.md` §3), and it is
+// the only shape a Zagkit backend is allowed to speak. This file widens that
+// union to the mobile/touch target (pointer ids, scroll, text input, focus) but
+// keeps the rule:
+//
+//   * a host backend produces `Event` values, never host structs;
+//   * a widget handler consumes `Event` values, never host events;
+//   * nothing below `core/loop.zag` ever sees an `XEvent`, `NSEvent`, or
+//     `UITouch`.
+//
+// A host that cannot express one of these members must not invent a private
+// member. It must pick the closest canonical member and document the loss.
+//
+// Conventions fixed here (all hosts must obey)
+// --------------------------------------------
+//   * Pointer coordinates are logical points (f64), origin top-left, +y down.
+//     Retina/backing scale never appears in an event; `ResizeEvent.scale`
+//     reports it once and the renderer applies it.
+//   * `button`: 1 primary, 2 secondary, 3 middle (X11/Metal convention).
+//     `buttons` is a bitmask of *held* buttons: bit 0 = primary.
+//   * `mods` is a bitmask; use `mod_shift()`/`mod_control()`/`mod_alt()`/
+//     `mod_super()` to test it. `super` is Command on macOS, Meta on X11.
+//   * `keycode` is NOT a hardware code. It is the canonical, layout-independent
+//     key id defined in the "canonical key ids" block below: printable keys are
+//     their Unicode scalar value (lowercase, unshifted), specials are the
+//     `key_*()` ids. Hosts must translate (X11 KeySym → id, Cocoa keyCode → id,
+//     UIKit `UIKey` → id).
+//   * `text_input.text` is borrowed from the host and is valid only until the
+//     next `poll()`. Consumers that retain text must copy it. There is no UTF-8
+//     validation here; `text_input` is already-committed IME/dead-key text.
+//   * `tick` is synthesised by `core/loop.zag` exactly once per frame. A host
+//     must NOT produce it (a second tick per frame double-steps animations).
+//
+// No async, no threads, no allocation: an `Event` is a value, `InputState` is a
+// value, and folding an event into the state is a pure store.
+
+// ── event tags (stable integers, used for logging/tests, never for dispatch) ─
+
+fn tag_none() i32 { return 0; }
+fn tag_close() i32 { return 1; }
+fn tag_tick() i32 { return 2; }
+fn tag_pointer_down() i32 { return 3; }
+fn tag_pointer_up() i32 { return 4; }
+fn tag_pointer_move() i32 { return 5; }
+fn tag_scroll() i32 { return 6; }
+fn tag_key_down() i32 { return 7; }
+fn tag_key_up() i32 { return 8; }
+fn tag_text_input() i32 { return 9; }
+fn tag_resize() i32 { return 10; }
+fn tag_focus_gained() i32 { return 11; }
+fn tag_focus_lost() i32 { return 12; }
+
+fn tag_count() i32 { return 13; }
+
+// Short stable name, for fixture output and logging only.
+fn tag_name(tag: i32) []u8 {
+    if (tag == 0) { return "none"; }
+    if (tag == 1) { return "close"; }
+    if (tag == 2) { return "tick"; }
+    if (tag == 3) { return "pointer_down"; }
+    if (tag == 4) { return "pointer_up"; }
+    if (tag == 5) { return "pointer_move"; }
+    if (tag == 6) { return "scroll"; }
+    if (tag == 7) { return "key_down"; }
+    if (tag == 8) { return "key_up"; }
+    if (tag == 9) { return "text_input"; }
+    if (tag == 10) { return "resize"; }
+    if (tag == 11) { return "focus_gained"; }
+    if (tag == 12) { return "focus_lost"; }
+    return "unknown";
+}
+
+// ── modifier bits ───────────────────────────────────────────────────────────
+
+fn mod_shift() i32 { return 1; }
+fn mod_control() i32 { return 2; }
+fn mod_alt() i32 { return 4; }
+fn mod_super() i32 { return 8; }
+fn mod_caps_lock() i32 { return 16; }
+fn mod_all() i32 { return 31; }
+
+fn mods_has(mods: i32, bit: i32) i32 {
+    if ((mods & bit) != 0) { return 1; }
+    return 0;
+}
+
+// ── pointer buttons ─────────────────────────────────────────────────────────
+
+fn button_none() i32 { return 0; }
+fn button_primary() i32 { return 1; }
+fn button_secondary() i32 { return 2; }
+fn button_middle() i32 { return 3; }
+
+// Held-button bit for a button id (1..31). 0 for button_none.
+fn button_bit(button: i32) i32 {
+    if (button <= 0 || button > 31) { return 0; }
+    return 1 << (button - 1);
+}
+
+// ── scroll units ────────────────────────────────────────────────────────────
+
+fn scroll_unit_pixels() i32 { return 0; }
+fn scroll_unit_lines() i32 { return 1; }
+fn scroll_unit_pages() i32 { return 2; }
+
+// ── canonical key ids ───────────────────────────────────────────────────────
+//
+// Printable keys: the Unicode scalar of the unshifted key (a=97..z=122, 0=48,
+// space=32, punctuation=ASCII). Specials below start at 0x0100 so they can
+// never collide with a printable scalar.
+
+fn key_unknown() i32 { return 0; }
+fn key_escape() i32 { return 256; }
+fn key_return() i32 { return 257; }
+fn key_tab() i32 { return 258; }
+fn key_backspace() i32 { return 259; }
+fn key_delete() i32 { return 260; }
+fn key_insert() i32 { return 261; }
+fn key_left() i32 { return 262; }
+fn key_right() i32 { return 263; }
+fn key_up() i32 { return 264; }
+fn key_down() i32 { return 265; }
+fn key_home() i32 { return 266; }
+fn key_end() i32 { return 267; }
+fn key_page_up() i32 { return 268; }
+fn key_page_down() i32 { return 269; }
+fn key_enter() i32 { return 270; }     // numeric keypad enter
+fn key_f1() i32 { return 280; }
+
+// ── payloads ────────────────────────────────────────────────────────────────
+
+// One pointer sample. `x`/`y` are the new position; `dx`/`dy` are the delta
+// since the previous pointer sample (0 on down/up). `pointer_id` is 0 for a
+// mouse and 1..N for concurrent touches; it is what lets a widget track the
+// finger that started its drag while a second finger scrolls elsewhere.
+struct PointerEvent {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    button: i32,      // button whose state changed (down/up); 0 for move
+    buttons: i32,     // bitmask of held buttons AFTER this event
+    mods: i32,
+    pointer_id: i32,
+}
+
+struct ScrollEvent {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,          // positive = content moves down (natural-scroll already applied)
+    unit: i32,        // scroll_unit_*()
+    mods: i32,
+    pointer_id: i32,
+}
+
+struct KeyEvent {
+    keycode: i32,     // canonical key id, NOT a hardware scan code
+    mods: i32,
+    repeat: i32,      // 1 when this is an auto-repeat, else 0
+}
+
+struct TextInputEvent {
+    text: []u8,       // borrowed until next poll(); already-committed text
+    mods: i32,
+}
+
+struct ResizeEvent {
+    width: i32,       // logical points
+    height: i32,
+    scale: f64,       // backing pixels per point (1.0, 2.0, 3.0 ...)
+}
+
+struct TickEvent {
+    now_ns: i64,      // host monotonic clock
+    frame: i64,       // loop frame counter, 0-based
+    dt_ns: i64,       // ns since previous tick (0 on the first frame)
+}
+
+// ── the event union ─────────────────────────────────────────────────────────
+//
+// Exactly one of these is produced per input occurrence. `none` exists so a
+// host can return a zeroed slot without lying about a real event; dispatch
+// drops it.
+
+union Event {
+    none: i32,
+    close: i32,
+    tick: TickEvent,
+    pointer_down: PointerEvent,
+    pointer_up: PointerEvent,
+    pointer_move: PointerEvent,
+    scroll: ScrollEvent,
+    key_down: KeyEvent,
+    key_up: KeyEvent,
+    text_input: TextInputEvent,
+    resize: ResizeEvent,
+    focus_gained: i32,
+    focus_lost: i32,
+}
+
+// ── queries ─────────────────────────────────────────────────────────────────
+
+fn event_tag(e: Event) i32 {
+    let t: i32 = tag_none();
+    switch (e) {
+        .none => { t = tag_none(); }
+        .close => { t = tag_close(); }
+        .tick => { t = tag_tick(); }
+        .pointer_down => { t = tag_pointer_down(); }
+        .pointer_up => { t = tag_pointer_up(); }
+        .pointer_move => { t = tag_pointer_move(); }
+        .scroll => { t = tag_scroll(); }
+        .key_down => { t = tag_key_down(); }
+        .key_up => { t = tag_key_up(); }
+        .text_input => { t = tag_text_input(); }
+        .resize => { t = tag_resize(); }
+        .focus_gained => { t = tag_focus_gained(); }
+        .focus_lost => { t = tag_focus_lost(); }
+    }
+    return t;
+}
+
+fn event_is_close(e: Event) i32 {
+    let is_close: i32 = 0;
+    switch (e) {
+        .close => { is_close = 1; }
+        .none, .tick, .pointer_down, .pointer_up, .pointer_move, .scroll,
+        .key_down, .key_up, .text_input, .resize, .focus_gained, .focus_lost => { is_close = 0; }
+    }
+    return is_close;
+}
+
+// True for the four events that carry a pointer position. Used by the loop to
+// keep `InputState.pointer_*` authoritative.
+fn event_is_pointer(e: Event) i32 {
+    let is_ptr: i32 = 0;
+    switch (e) {
+        .pointer_down, .pointer_up, .pointer_move, .scroll => { is_ptr = 1; }
+        .none, .close, .tick, .key_down, .key_up, .text_input, .resize,
+        .focus_gained, .focus_lost => { is_ptr = 0; }
+    }
+    return is_ptr;
+}
+
+fn event_mods(e: Event) i32 {
+    let m: i32 = 0;
+    switch (e) {
+        .none => { m = 0; }
+        .close => { m = 0; }
+        .tick => { m = 0; }
+        .pointer_down => |p| { m = p.mods; }
+        .pointer_up => |p| { m = p.mods; }
+        .pointer_move => |p| { m = p.mods; }
+        .scroll => |s| { m = s.mods; }
+        .key_down => |k| { m = k.mods; }
+        .key_up => |k| { m = k.mods; }
+        .text_input => |t| { m = t.mods; }
+        .resize => { m = 0; }
+        .focus_gained => { m = 0; }
+        .focus_lost => { m = 0; }
+    }
+    return m;
+}
+
+// ── input state ─────────────────────────────────────────────────────────────
+//
+// One value per app, owned by the loop, handed to every dispatch. It is the
+// only "current input" a widget is allowed to read; it cannot drift from the
+// event stream because it is written only by `input_apply`.
+//
+// `focused` and `buttons` are i32/bool-free so the struct is plain POD with no
+// optional/tag words. `generation` increments on every applied event so a
+// widget can cheaply detect "did anything happen since I last looked".
+
+struct InputState {
+    mods: i32,
+    buttons: i32,
+    pointer_x: f64,
+    pointer_y: f64,
+    pointer_id: i32,
+    focused: i32,
+    last_event_tag: i32,
+    generation: i64,
+}
+
+fn input_state_init() InputState {
+    return InputState{
+        .mods = 0,
+        .buttons = 0,
+        .pointer_x = 0.0,
+        .pointer_y = 0.0,
+        .pointer_id = 0,
+        .focused = 0,
+        .last_event_tag = tag_none(),
+        .generation = 0,
+    };
+}
+
+fn input_mod_down(s: InputState, bit: i32) i32 {
+    return mods_has(s.mods, bit);
+}
+
+fn input_button_down(s: InputState, button: i32) i32 {
+    if ((s.buttons & button_bit(button)) != 0) { return 1; }
+    return 0;
+}
+
+// Fold one event into the state. This is the ONLY writer of InputState.
+// Purely a store; no allocation, no callbacks, no clock.
+fn input_apply(s: *InputState, e: Event) void {
+    s.*.last_event_tag = event_tag(e);
+    s.*.generation = s.*.generation + 1;
+    switch (e) {
+        .none => {}
+        .close => {}
+        .tick => {}
+        .pointer_move => |p| {
+            s.*.pointer_x = p.x;
+            s.*.pointer_y = p.y;
+            s.*.pointer_id = p.pointer_id;
+            s.*.mods = p.mods;
+            s.*.buttons = p.buttons;
+        }
+        .pointer_down => |p| {
+            s.*.pointer_x = p.x;
+            s.*.pointer_y = p.y;
+            s.*.pointer_id = p.pointer_id;
+            s.*.mods = p.mods;
+            s.*.buttons = s.*.buttons | button_bit(p.button);
+        }
+        .pointer_up => |p| {
+            s.*.pointer_x = p.x;
+            s.*.pointer_y = p.y;
+            s.*.pointer_id = p.pointer_id;
+            s.*.mods = p.mods;
+            s.*.buttons = s.*.buttons & (0 - 1 - button_bit(p.button));
+        }
+        .scroll => |sc| {
+            s.*.pointer_x = sc.x;
+            s.*.pointer_y = sc.y;
+            s.*.pointer_id = sc.pointer_id;
+            s.*.mods = sc.mods;
+        }
+        .key_down => |k| { s.*.mods = k.mods; }
+        .key_up => |k| { s.*.mods = k.mods; }
+        .text_input => |t| { s.*.mods = t.mods; }
+        .resize => {}
+        .focus_gained => { s.*.focused = 1; }
+        .focus_lost => { s.*.focused = 0; }
+    }
+}

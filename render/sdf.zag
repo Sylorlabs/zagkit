@@ -1,0 +1,142 @@
+// render/sdf.zag — signed distance fields for the material renderer.
+//
+// W3 item 4. Pure geometry: no framebuffer, no allocation, no state.
+//
+// Every shape returns a `Sd`: the signed distance to the outline in pixels
+// (negative inside) plus the *unit outward* gradient. Both are needed together
+// by every material in the toolkit — the distance drives anti-aliasing and the
+// bevel profile, the gradient drives normals, refraction direction, rim
+// lighting and the specular lobe. Computing them in one pass keeps a material
+// at one field evaluation per pixel.
+//
+// THE SUPEREELLIPSE ("squircle")
+// ------------------------------
+// A rounded rectangle with plain circular corners has a *curvature
+// discontinuity* where the corner arc meets the straight edge. On a solid fill
+// that is invisible; on a refracting bevel it is the single most obvious tell
+// that a shape is a rounded rectangle and not glass — the refracted image kinks
+// at the corner/edge tangent. A superellipse |x/a|^n + |y/b|^n = 1 has
+// curvature that varies continuously all the way round, so the bevel's lens
+// power varies continuously too and the edge reads as one continuous surface.
+// n = 2 is an ellipse, n = 4..5 is the iOS-style squircle, large n approaches a
+// rectangle with tight corners.
+//
+// The distance is a first-order approximation: F = (|x/a|^n + |y/b|^n)^(1/n) is
+// the shape's implicit function (1.0 exactly on the outline), so
+// d ~= (F - 1) / |grad F| is a Taylor step in the direction of the gradient.
+// It is exact on the outline, monotone, and *only* accurate within a few tens
+// of pixels of it: far away |grad F| flattens out and d saturates (a point
+// 300px outside a 720px panel reads as ~25px). Everything a *bevel* needs
+// (anti-aliasing, slope, normal direction) is near-field, so that is fine — but
+// anything that needs a real far-field distance (a drop shadow that has to fade
+// to nothing, a hit test) must use `round_box`, whose distance is exact.
+
+@import("../core/math.zag") as m
+
+pub struct Sd {
+    d: f64,
+    gx: f64,
+    gy: f64,
+}
+
+fn sd(d: f64, gx: f64, gy: f64) Sd {
+    return Sd{ .d = d, .gx = gx, .gy = gy };
+}
+
+// Superellipse centred at (cx,cy) with half-extents (hw,hh) and exponent n.
+pub fn squircle(cx: f64, cy: f64, hw: f64, hh: f64, n: f64, px: f64, py: f64) Sd {
+    let ax: f64 = m.abs_d(px - cx) / hw;
+    let ay: f64 = m.abs_d(py - cy) / hh;
+    let an: f64 = m.powi_d(ax, 4) * 0.0 + m.pow_d(ax, n);
+    let bn: f64 = m.pow_d(ay, n);
+    let f: f64 = m.pow_d(an + bn, 1.0 / n);
+    // Outward gradient of F with respect to screen x/y.
+    let ex: f64 = n * m.pow_d(ax, n - 1.0) * m.sign_d(px - cx) / hw;
+    let ey: f64 = n * m.pow_d(ay, n - 1.0) * m.sign_d(py - cy) / hh;
+    let gm: f64 = m.len2_fast(ex, ey);
+    // Deep interior: the gradient vanishes at the centre, so fall back to the
+    // exact interior distance along the minor axis. Any value below the bevel
+    // width is equivalent to a material, and this keeps it finite.
+    if (gm < 1e-9) {
+        return sd(0.0 - m.min_d(hw, hh), 0.0, 0.0);
+    }
+    // The interior distance is bounded by the shape's inradius: no point inside
+    // a superellipse is further from its outline than min(hw,hh). Without this
+    // clamp the 1/|grad F| form blows up toward the centre (|grad F| -> 0), and
+    // a material that turns distance into exp(-depth) then feeds it an exponent
+    // of 1e8 — which is where a renderer gets symmetric garbage in the middle
+    // of an otherwise fine panel.
+    let inradius: f64 = m.min_d(hw, hh);
+    let d0: f64 = (f - 1.0) / gm;
+    let d: f64 = m.max_d(d0, 0.0 - inradius);
+    let gl: f64 = gm;
+    if (gl < 1e-9) { return sd(d, 0.0, 0.0); }
+    return sd(d, ex / gl, ey / gl);
+}
+
+// Exact rounded rectangle (circular corners). Distance is a true Euclidean
+// distance, so this is what flat fills, shadows and clips should use.
+pub fn round_box(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, px: f64, py: f64) Sd {
+    let rr: f64 = m.clamp_d(r, 0.0, m.min_d(hw, hh));
+    let qx: f64 = m.abs_d(px - cx) - (hw - rr);
+    let qy: f64 = m.abs_d(py - cy) - (hh - rr);
+    let mx: f64 = m.max_d(qx, 0.0);
+    let my: f64 = m.max_d(qy, 0.0);
+    let outside: f64 = m.len2_fast(mx, my);
+    let inside: f64 = m.min_d(m.max_d(qx, qy), 0.0);
+    let dist: f64 = outside + inside - rr;
+    // Gradient: from the nearest corner centre when outside the core, else
+    // from the dominant axis (inside, the field is linear in x or y).
+    let gxr: f64 = m.sign_d(px - cx) * m.sign_d(mx);
+    let gyr: f64 = m.sign_d(py - cy) * m.sign_d(my);
+    if (outside > 0.0) {
+        let l: f64 = inside + rr;
+        let _u: f64 = l;
+        let gx: f64 = mx * m.sign_d(px - cx);
+        let gy: f64 = my * m.sign_d(py - cy);
+        let gl: f64 = m.len2_fast(gx, gy);
+        if (gl > 1e-9) { return sd(dist, gx / gl, gy / gl); }
+        return sd(dist, gxr, gyr);
+    }
+    // Inside the core rectangle: the nearest edge sets the gradient.
+    if (qx > qy) { return sd(dist, m.sign_d(px - cx), 0.0); }
+    return sd(dist, 0.0, m.sign_d(py - cy));
+}
+
+pub fn circle(cx: f64, cy: f64, r: f64, px: f64, py: f64) Sd {
+    let dx: f64 = px - cx;
+    let dy: f64 = py - cy;
+    let l: f64 = m.len2_fast(dx, dy);
+    if (l < 1e-9) { return sd(0.0 - r, 0.0, 0.0); }
+    return sd(l - r, dx / l, dy / l);
+}
+
+// Coverage for one pixel centre given a distance: a box filter one pixel wide
+// centred on the outline. `cov` in [0,1].
+pub fn coverage(d: f64) f64 {
+    return m.saturate(0.5 - d);
+}
+
+// ── the bevel height field ─────────────────────────────────────────────────
+//
+// A glass slab's edge is not a cliff: the surface rolls from the full slab
+// thickness at the slab's centre down to zero at the outline over `bevel`
+// pixels. The profile is `smootherstep` because it is C2 — its *slope* goes to
+// zero at both ends, so the bevel's lens power fades to nothing where it meets
+// the flat face and where it meets the rim. A C1 profile (or a circular fillet,
+// whose slope is infinite at the rim) leaves a visible specular crease: a line
+// across the panel that no real piece of glass has.
+//
+// `u` = depth inside the outline / bevel, clamped to [0,1].
+
+pub fn bevel_height(u: f64) f64 {
+    let t: f64 = m.saturate(u);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+// d(bevel_height)/du — peaks at 1.875 at u = 0.5, zero at both ends.
+pub fn bevel_slope(u: f64) f64 {
+    let t: f64 = m.saturate(u);
+    let o: f64 = 1.0 - t;
+    return 30.0 * t * t * o * o;
+}

@@ -1,0 +1,474 @@
+// tests/w2_loop_headless.zag — W2 item 4 gate.
+//
+// A null host synthesises a scripted 7-frame event stream (pointer, keys, text,
+// scroll, resize, focus, close) and runs the one poll loop against it. Asserts:
+//   (a) exactly N frames ran, and presents == frames;
+//   (b) every event was dispatched, in script order, through the one union;
+//   (c) the close event exits the loop cleanly with exit code 0 and asks the
+//       host to close exactly once;
+//   (d) zero allocation growth across frames (live bytes + allocation count),
+//       with the arena high-water mark reported.
+// Then runs two more loops: frame-limit exit (1) and surface-too-small (3).
+//
+// Build/run:
+//   /Users/Shared/micah/Documents/zag/zag-poc/znc-macos-arm64 \
+//     tests/w2_loop_headless.zag --no-zagd --no-analyze --no-foreground-cache \
+//     -o /tmp/w2_loop_headless && /tmp/w2_loop_headless
+//
+// Exit 0 = all assertions hold.
+
+@import("../core/event.zag") as ev
+@import("../core/loop.zag") as lp
+
+fn now_advance_ns() i64 { return 1000000; }   // 1 ms per host call, synthetic
+fn script_frames() i32 { return 7; }
+fn log_capacity() i32 { return 64; }
+fn event_slots() i32 { return 32; }
+fn initial_w() i32 { return 200; }
+fn initial_h() i32 { return 100; }
+fn resized_w() i32 { return 320; }
+fn resized_h() i32 { return 240; }
+
+struct Witness {
+    clock_ns: i64,
+    script_frame: i32,
+    emitted: i32,
+    close_calls: i32,
+    presents: i32,
+    draws: i32,
+    layouts: i32,
+    resizes: i32,
+    last_layout_w: i32,
+    last_layout_h: i32,
+    last_layout_scale: f64,
+    last_present_w: i32,
+    last_present_stride: i32,
+    dispatch_log: []i32,
+    dispatch_count: i32,
+    ticks_seen: i32,
+    tick_order_ok: i32,
+    after_down_buttons: i32,
+    after_down_x_bits: i64,
+    seen_text_len: i32,
+    seen_resize_w: i32,
+    seen_scroll_dy_x2: i64,
+    seen_key_mods: i32,
+    payload_fails: i32,
+    poll_errors: i32,
+}
+
+fn witness_init(w: *Witness, log: []i32) void {
+    w.*.clock_ns = 0;
+    w.*.script_frame = 0;
+    w.*.emitted = 0;
+    w.*.close_calls = 0;
+    w.*.presents = 0;
+    w.*.draws = 0;
+    w.*.layouts = 0;
+    w.*.resizes = 0;
+    w.*.last_layout_w = 0;
+    w.*.last_layout_h = 0;
+    w.*.last_layout_scale = 0.0;
+    w.*.last_present_w = 0;
+    w.*.last_present_stride = 0;
+    w.*.dispatch_log = log;
+    w.*.dispatch_count = 0;
+    w.*.ticks_seen = 0;
+    w.*.tick_order_ok = 1;
+    w.*.after_down_buttons = 0;
+    w.*.after_down_x_bits = 0;
+    w.*.seen_text_len = 0;
+    w.*.seen_resize_w = 0;
+    w.*.seen_scroll_dy_x2 = 0;
+    w.*.seen_key_mods = 0;
+    w.*.payload_fails = 0;
+    w.*.poll_errors = 0;
+}
+
+fn record(w: *Witness, tag: i32) void {
+    if (w.*.dispatch_count < log_capacity()) {
+        w.*.dispatch_log[w.*.dispatch_count] = tag;
+    }
+    w.*.dispatch_count = w.*.dispatch_count + 1;
+}
+
+// The scripted stream, one entry per frame. `poll` returns this batch once and
+// then 0 until the next frame, so each frame sees exactly its own events.
+fn script_emit(w: *Witness, frame: i32, out: []ev.Event) i32 {
+    let n: i32 = 0;
+    if (frame == 0) {
+        out[0] = ev.Event{ .pointer_move = ev.PointerEvent{
+            .x = 10.5, .y = 20.25, .dx = 0.5, .dy = 0.25,
+            .button = ev.button_none(), .buttons = 0,
+            .mods = 0, .pointer_id = 1 } };
+        out[1] = ev.Event{ .pointer_down = ev.PointerEvent{
+            .x = 10.5, .y = 20.25, .dx = 0.0, .dy = 0.0,
+            .button = ev.button_primary(), .buttons = 1,
+            .mods = ev.mod_shift(), .pointer_id = 1 } };
+        n = 2;
+    }
+    if (frame == 1) {
+        out[0] = ev.Event{ .key_down = ev.KeyEvent{
+            .keycode = 97, .mods = ev.mod_shift(), .repeat = 0 } };
+        out[1] = ev.Event{ .text_input = ev.TextInputEvent{
+            .text = "hi", .mods = 0 } };
+        n = 2;
+    }
+    if (frame == 2) {
+        out[0] = ev.Event{ .scroll = ev.ScrollEvent{
+            .x = 10.5, .y = 20.25, .dx = 0.0, .dy = -3.5,
+            .unit = ev.scroll_unit_pixels(), .mods = 0, .pointer_id = 1 } };
+        n = 1;
+    }
+    if (frame == 3) {
+        out[0] = ev.Event{ .resize = ev.ResizeEvent{
+            .width = resized_w(), .height = resized_h(), .scale = 2.0 } };
+        n = 1;
+    }
+    if (frame == 4) {
+        out[0] = ev.Event{ .pointer_up = ev.PointerEvent{
+            .x = 11.0, .y = 21.0, .dx = 0.5, .dy = 0.75,
+            .button = ev.button_primary(), .buttons = 0,
+            .mods = ev.mod_shift(), .pointer_id = 1 } };
+        out[1] = ev.Event{ .focus_lost = 0 };
+        n = 2;
+    }
+    if (frame == 5) {
+        out[0] = ev.Event{ .key_up = ev.KeyEvent{
+            .keycode = 97, .mods = ev.mod_shift(), .repeat = 0 } };
+        out[1] = ev.Event{ .focus_gained = 0 };
+        n = 2;
+    }
+    if (frame == 6) {
+        out[0] = ev.Event{ .close = 0 };
+        n = 1;
+    }
+    return n;
+}
+
+// ── null host ───────────────────────────────────────────────────────────────
+
+fn h_poll(c: *i8, out: []ev.Event) i32 {
+    let w: *Witness = c as *Witness;
+    w.*.clock_ns = w.*.clock_ns + now_advance_ns();
+    if (w.*.poll_errors == 1) { return 0 - 1; }
+    if (w.*.script_frame >= script_frames()) { return 0; }
+    if (w.*.emitted == 1) {
+        w.*.script_frame = w.*.script_frame + 1;
+        w.*.emitted = 0;
+        return 0;
+    }
+    let n: i32 = script_emit(w, w.*.script_frame, out);
+    w.*.emitted = 1;
+    return n;
+}
+
+fn h_present(c: *i8, t: *lp.FrameTarget) i32 {
+    let w: *Witness = c as *Witness;
+    w.*.presents = w.*.presents + 1;
+    w.*.last_present_w = t.*.width;
+    w.*.last_present_stride = t.*.stride;
+    if (t.*.pixels == null as *u8) { return 0; }
+    if (t.*.stride != t.*.width * 4) { return 0; }
+    // Touch the surface: a null backend still proves the buffer is real.
+    t.*.pixels[0] = (w.*.presents as u8);
+    t.*.pixels[t.*.stride * t.*.height - 1] = (w.*.presents as u8);
+    return 1;
+}
+
+fn h_now(c: *i8) i64 {
+    let w: *Witness = c as *Witness;
+    return w.*.clock_ns;
+}
+
+fn h_close(c: *i8) i32 {
+    let w: *Witness = c as *Witness;
+    w.*.close_calls = w.*.close_calls + 1;
+    return 1;
+}
+
+fn h_size(c: *i8, width: *i32, height: *i32, scale: *f64) i32 {
+    width.* = initial_w();
+    height.* = initial_h();
+    scale.* = 1.0;
+    return 1;
+}
+
+// ── app ─────────────────────────────────────────────────────────────────────
+
+fn a_dispatch(c: *i8, e: ev.Event, input: *ev.InputState) i32 {
+    let w: *Witness = c as *Witness;
+    record(w, ev.event_tag(e));
+    switch (e) {
+        .tick => |t| {
+            w.*.ticks_seen = w.*.ticks_seen + 1;
+            if (t.frame != (w.*.ticks_seen - 1) as i64) { w.*.tick_order_ok = 0; }
+        }
+        .pointer_down => |p| {
+            w.*.after_down_buttons = input.*.buttons;
+            w.*.after_down_x_bits = (p.x * 4.0) as i64;   // 10.5 * 4 == 42 exactly
+            if (p.button != ev.button_primary()) { w.*.payload_fails = w.*.payload_fails + 1; }
+            if (ev.mods_has(p.mods, ev.mod_shift()) != 1) { w.*.payload_fails = w.*.payload_fails + 1; }
+        }
+        .text_input => |t| { w.*.seen_text_len = t.text.len; }
+        .resize => |r| { w.*.seen_resize_w = r.width; }
+        .scroll => |s| { w.*.seen_scroll_dy_x2 = (s.dy * 2.0) as i64; }
+        .key_down => |k| { w.*.seen_key_mods = k.mods; }
+        .none, .close, .pointer_up, .pointer_move, .key_up, .focus_gained, .focus_lost => {}
+    }
+    return 1;
+}
+
+fn a_resize(c: *i8, width: i32, height: i32, scale: f64) i32 {
+    let w: *Witness = c as *Witness;
+    w.*.resizes = w.*.resizes + 1;
+    w.*.last_layout_scale = scale;
+    return 1;
+}
+
+fn a_layout(c: *i8, width: i32, height: i32, scale: f64) i32 {
+    let w: *Witness = c as *Witness;
+    w.*.layouts = w.*.layouts + 1;
+    w.*.last_layout_w = width;
+    w.*.last_layout_h = height;
+    w.*.last_layout_scale = scale;
+    return 1;
+}
+
+fn a_draw(c: *i8, t: *lp.FrameTarget) i32 {
+    let w: *Witness = c as *Witness;
+    w.*.draws = w.*.draws + 1;
+    // 0xA5 marker in the first pixel: draw actually wrote the surface.
+    t.*.pixels[0] = 165;
+    return 1;
+}
+
+// ── assertions ──────────────────────────────────────────────────────────────
+
+struct Checker {
+    fails: i32,
+    checks: i32,
+}
+
+fn check_i64(k: *Checker, label: []u8, got: i64, want: i64) void {
+    k.*.checks = k.*.checks + 1;
+    if (got == want) {
+        _zag_print("  PASS ");
+        _zag_print(label);
+        _zag_print(" = ");
+        _zag_println(_zag_i64_to_str(got));
+        return;
+    }
+    k.*.fails = k.*.fails + 1;
+    _zag_print("  FAIL ");
+    _zag_print(label);
+    _zag_print(" got ");
+    _zag_print(_zag_i64_to_str(got));
+    _zag_print(" want ");
+    _zag_println(_zag_i64_to_str(want));
+}
+
+fn check_tag(k: *Checker, w: *Witness, pos: *i32, want: i32, frame: i32) void {
+    let got: i32 = 0 - 1;
+    if (pos.* < w.*.dispatch_count) {
+        if (pos.* < log_capacity()) { got = w.*.dispatch_log[pos.*]; }
+    }
+    k.*.checks = k.*.checks + 1;
+    if (got == want) {
+        _zag_print("  PASS dispatch[");
+        _zag_print(_zag_i64_to_str(pos.* as i64));
+        _zag_print("] = ");
+        _zag_println(ev.tag_name(want));
+    } else {
+        k.*.fails = k.*.fails + 1;
+        _zag_print("  FAIL dispatch[");
+        _zag_print(_zag_i64_to_str(pos.* as i64));
+        _zag_print("] frame ");
+        _zag_print(_zag_i64_to_str(frame as i64));
+        _zag_print(": got ");
+        _zag_print(ev.tag_name(got));
+        _zag_print(" want ");
+        _zag_println(ev.tag_name(want));
+    }
+    pos.* = pos.* + 1;
+}
+
+fn check_order(w: *Witness, k: *Checker) void {
+    // The exact scripted order, one frame at a time. tick is always first.
+    let p: i32 = 0;
+    check_tag(k, w, &p, ev.tag_tick(), 0);
+    check_tag(k, w, &p, ev.tag_pointer_move(), 0);
+    check_tag(k, w, &p, ev.tag_pointer_down(), 0);
+    check_tag(k, w, &p, ev.tag_tick(), 1);
+    check_tag(k, w, &p, ev.tag_key_down(), 1);
+    check_tag(k, w, &p, ev.tag_text_input(), 1);
+    check_tag(k, w, &p, ev.tag_tick(), 2);
+    check_tag(k, w, &p, ev.tag_scroll(), 2);
+    check_tag(k, w, &p, ev.tag_tick(), 3);
+    check_tag(k, w, &p, ev.tag_resize(), 3);
+    check_tag(k, w, &p, ev.tag_tick(), 4);
+    check_tag(k, w, &p, ev.tag_pointer_up(), 4);
+    check_tag(k, w, &p, ev.tag_focus_lost(), 4);
+    check_tag(k, w, &p, ev.tag_tick(), 5);
+    check_tag(k, w, &p, ev.tag_key_up(), 5);
+    check_tag(k, w, &p, ev.tag_focus_gained(), 5);
+    check_tag(k, w, &p, ev.tag_tick(), 6);
+    check_tag(k, w, &p, ev.tag_close(), 6);
+    check_i64(k, "dispatch_count", w.*.dispatch_count as i64, 18);
+}
+
+// ── one run ─────────────────────────────────────────────────────────────────
+
+struct RunResult {
+    rc: i32,
+    stats: lp.LoopStats,
+}
+
+fn run_loop(w: *Witness, max_frames: i32, pixel_capacity: i32, budget_ns: i64,
+            events: []ev.Event, pixels: []u8) RunResult {
+    let app: lp.AppHooks = lp.AppHooks{
+        .ctx = (w as *i8),
+        .dispatch = a_dispatch,
+        .resize = a_resize,
+        .layout = a_layout,
+        .draw = a_draw,
+    };
+    let host: lp.HostHooks = lp.HostHooks{
+        .ctx = (w as *i8),
+        .poll = h_poll,
+        .present = h_present,
+        .now_ns = h_now,
+        .request_close = h_close,
+        .size = h_size,
+    };
+    let cfg: lp.LoopConfig = lp.LoopConfig{
+        .max_frames = max_frames,
+        .max_polls_per_frame = 4,
+        .events = _zag_slice_ptr(events) as *ev.Event,
+        .events_capacity = events.len,
+        .pixels = _zag_slice_ptr(pixels),
+        .pixel_capacity = pixel_capacity,
+        .frame_budget_ns = budget_ns,
+    };
+    let st: lp.LoopStats = lp.loop_stats_init();
+    let rc: i32 = lp.zagkit_loop_run(&app, &host, &cfg, &st);
+    return RunResult{ .rc = rc, .stats = st };
+}
+
+fn main() i32 {
+    let k: Checker = Checker{ .fails = 0, .checks = 0 };
+
+    // Caller-owned buffers: the loop must not allocate a single byte.
+    let log: []i32 = (_zag_malloc(log_capacity() * 8) as *i32)[0..log_capacity()];
+    let events: []ev.Event = (_zag_malloc(event_slots() * 128) as *ev.Event)[0..event_slots()];
+    let pixels: []u8 = (_zag_malloc(resized_w() * resized_h() * 4) as *u8)[0..(resized_w() * resized_h() * 4)];
+
+    let w: Witness = Witness{
+        .clock_ns = 0, .script_frame = 0, .emitted = 0, .close_calls = 0,
+        .presents = 0, .draws = 0, .layouts = 0, .resizes = 0,
+        .last_layout_w = 0, .last_layout_h = 0, .last_layout_scale = 0.0,
+        .last_present_w = 0, .last_present_stride = 0,
+        .dispatch_log = log, .dispatch_count = 0, .ticks_seen = 0,
+        .tick_order_ok = 1, .after_down_buttons = 0, .after_down_x_bits = 0,
+        .seen_text_len = 0, .seen_resize_w = 0, .seen_scroll_dy_x2 = 0,
+        .seen_key_mods = 0, .payload_fails = 0, .poll_errors = 0,
+    };
+
+    // ── run 1: scripted 7 frames, close wins ────────────────────────────────
+    witness_init(&w, log);
+    let r1: RunResult = run_loop(&w, 64, resized_w() * resized_h() * 4, 0, events, pixels);
+
+    _zag_print("w2_loop_headless: run1 rc=");
+    _zag_print(_zag_i64_to_str(r1.rc as i64));
+    _zag_print(" (");
+    _zag_print(lp.loop_exit_name(r1.rc));
+    _zag_print(") frames=");
+    _zag_println(_zag_i64_to_str(r1.stats.frames as i64));
+
+    // (a) exactly N frames, one layout/draw/present each.
+    check_i64(&k, "frames", r1.stats.frames as i64, script_frames() as i64);
+    check_i64(&k, "presents", r1.stats.presents as i64, script_frames() as i64);
+    check_i64(&k, "presents == frames", r1.stats.presents as i64, r1.stats.frames as i64);
+    check_i64(&k, "layouts", w.layouts as i64, script_frames() as i64);
+    check_i64(&k, "draws", w.draws as i64, script_frames() as i64);
+    check_i64(&k, "ticks == frames", r1.stats.ticks as i64, script_frames() as i64);
+    check_i64(&k, "tick.frame order 0..N-1", w.tick_order_ok as i64, 1);
+
+    // (b) dispatch order and payloads through the one union.
+    check_order(&w, &k);
+    check_i64(&k, "pointer_down buttons in InputState", w.after_down_buttons as i64, 1);
+    check_i64(&k, "pointer_down x*4 (10.5)", w.after_down_x_bits, 42);
+    check_i64(&k, "text_input len", w.seen_text_len as i64, 2);
+    check_i64(&k, "resize width", w.seen_resize_w as i64, resized_w() as i64);
+    check_i64(&k, "scroll dy*2 (-3.5)", w.seen_scroll_dy_x2, 0 - 7);
+    check_i64(&k, "key_down mods", w.seen_key_mods as i64, ev.mod_shift() as i64);
+    check_i64(&k, "payload_fails", w.payload_fails as i64, 0);
+
+    // (c) clean close with the right status, and resize reached the surface.
+    check_i64(&k, "exit_code", r1.stats.exit_code as i64, lp.loop_exit_close() as i64);
+    check_i64(&k, "close_seen", r1.stats.close_seen as i64, 1);
+    check_i64(&k, "request_close calls", w.close_calls as i64, 1);
+    check_i64(&k, "resize hooks (initial+event)", w.resizes as i64, 2);
+    check_i64(&k, "last layout width", w.last_layout_w as i64, resized_w() as i64);
+    check_i64(&k, "last layout height", w.last_layout_h as i64, resized_h() as i64);
+    check_i64(&k, "last present stride", w.last_present_stride as i64, (resized_w() * 4) as i64);
+    check_i64(&k, "present width", w.last_present_w as i64, resized_w() as i64);
+    check_i64(&k, "pixels[0] after last present", pixels[0] as i64, script_frames() as i64);
+
+    // (d) no allocation growth across frames.
+    check_i64(&k, "loop_no_allocation_growth", lp.loop_no_allocation_growth(r1.stats) as i64, 1);
+    check_i64(&k, "live_bytes_start == end", r1.stats.live_bytes_end, r1.stats.live_bytes_start);
+    check_i64(&k, "allocs_start == end", r1.stats.allocs_end, r1.stats.allocs_start);
+
+    // ── run 2: frame limit wins, per-frame budget engaged ───────────────────
+    witness_init(&w, log);
+    let r2: RunResult = run_loop(&w, 3, resized_w() * resized_h() * 4, 1, events, pixels);
+    _zag_print("w2_loop_headless: run2 rc=");
+    _zag_print(_zag_i64_to_str(r2.rc as i64));
+    _zag_print(" (");
+    _zag_print(lp.loop_exit_name(r2.rc));
+    _zag_print(") frames=");
+    _zag_println(_zag_i64_to_str(r2.stats.frames as i64));
+    check_i64(&k, "frame-limit rc", r2.rc as i64, lp.loop_exit_frame_limit() as i64);
+    check_i64(&k, "frame-limit frames", r2.stats.frames as i64, 3);
+    check_i64(&k, "frame-limit close_seen", r2.stats.close_seen as i64, 0);
+    check_i64(&k, "frame budget hits", r2.stats.frame_budget_hits as i64, 2);
+    check_i64(&k, "frame-limit no alloc growth", lp.loop_no_allocation_growth(r2.stats) as i64, 1);
+
+    // ── run 3: a resize past the pixel buffer is refused, not truncated ─────
+    witness_init(&w, log);
+    let r3: RunResult = run_loop(&w, 64, initial_w() * initial_h() * 4, 0, events, pixels);
+    _zag_print("w2_loop_headless: run3 rc=");
+    _zag_print(_zag_i64_to_str(r3.rc as i64));
+    _zag_print(" (");
+    _zag_print(lp.loop_exit_name(r3.rc));
+    _zag_print(") frames=");
+    _zag_println(_zag_i64_to_str(r3.stats.frames as i64));
+    check_i64(&k, "surface-too-small rc", r3.rc as i64, lp.loop_exit_surface_too_small() as i64);
+    check_i64(&k, "surface-too-small frames", r3.stats.frames as i64, 3);
+    check_i64(&k, "surface-too-small presents", r3.stats.presents as i64, 3);
+
+    // ── report ──────────────────────────────────────────────────────────────
+    _zag_print("arena high-water mark: peak=");
+    _zag_print(_zag_i64_to_str(r1.stats.peak_bytes));
+    _zag_print(" live_start=");
+    _zag_print(_zag_i64_to_str(r1.stats.live_bytes_start));
+    _zag_print(" live_end=");
+    _zag_print(_zag_i64_to_str(r1.stats.live_bytes_end));
+    _zag_print(" allocs_start=");
+    _zag_print(_zag_i64_to_str(r1.stats.allocs_start));
+    _zag_print(" allocs_end=");
+    _zag_println(_zag_i64_to_str(r1.stats.allocs_end));
+
+    _zag_print("checks=");
+    _zag_print(_zag_i64_to_str(k.checks as i64));
+    _zag_print(" failures=");
+    _zag_println(_zag_i64_to_str(k.fails as i64));
+
+    if (k.fails != 0) {
+        _zag_println("W2-4 LOOP: FAIL");
+        return 1;
+    }
+    _zag_println("W2-4 LOOP: PASS");
+    return 0;
+}

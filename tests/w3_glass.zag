@@ -1,0 +1,218 @@
+// tests/w3_glass.zag — W3 item 5 fixture: the glass material's optics.
+//
+// Build:
+//   /Users/Shared/micah/Documents/zag/zag-poc/znc-macos-arm64 tests/w3_glass.zag \
+//     --no-zagd --no-analyze -o /tmp/w3_glass
+// Run: /tmp/w3_glass
+//
+// Every assertion here is a *physical* property of the material rather than a
+// golden pixel: a material that satisfies them cannot be a blur filter wearing
+// a white border, because each one is a term a blur filter does not have.
+//
+//   1. transmittance     neutral material => the panel returns the backdrop
+//                        bit-for-bit (it transmits, it does not tint)
+//   2. absorption        thicker glass is darker, monotonically, per channel
+//   3. refraction        the lens displaces content, and only inside the bevel
+//   4. dispersion        red and blue displace by different amounts
+//   5. Fresnel           grazing angles reflect more than head-on
+//   6. coverage          the outline is anti-aliased, and outside is untouched
+//   7. shadow             the shadow reaches exactly zero at its own reach
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/sdf.zag") as sdf
+@import("../render/glass.zag") as glass
+
+fn check(cond: bool, code: i32, fails: *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(_zag_i64_to_str(code as i64));
+        fails.* = fails.* + 1;
+    }
+}
+
+fn chk(a: f64, b: f64, tol: f64, code: i32, fails: *i32) void {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    check(d <= tol, code, fails);
+}
+
+fn chk_vec(a: m.V3, b: m.V3, tol: f64, code: i32, fails: *i32) void {
+    chk(a.x, b.x, tol, code, fails);
+    chk(a.y, b.y, tol, code + 1, fails);
+    chk(a.z, b.z, tol, code + 2, fails);
+}
+
+// A neutral material: every term except refraction/absorption switched off, so
+// whatever comes back is the transmitted backdrop and nothing else.
+fn neutral(x: f64, y: f64, w: f64, h: f64) glass.Glass {
+    let g: glass.Glass = glass.glass_default(x, y, w, h);
+    g.gain = 1.0;
+    g.absorb = 0.0;
+    g.spec = 0.0;
+    g.refl = 0.0;
+    g.rim = 0.0;
+    g.fill = 0.0;
+    g.inner_ao = 0.0;
+    g.edge_dark = 0.0;
+    g.sheen = 0.0;
+    g.dispersion = 0.0;
+    g.frost = 0.0;
+    g.blur = 0.0;
+    g.refr = 0.0;
+    return g;
+}
+
+// A smooth 3.1px-period sinusoid: high enough frequency that a 1px change in
+// sampling position changes the value, low enough that no test aliases.
+fn stripes(fb: @borrows_mut *hdr.Fb, w: i32, h: i32) void {
+    let y: i32 = 0;
+    while (y < h) {
+        let x: i32 = 0;
+        while (x < w) {
+            let v: f64 = 0.5 + 0.45 * m.sin_d((x as f64) * 1.9);
+            let c: m.V3 = m.v3(v, v, v);
+            hdr.fb_blend(fb, x, y, c, 1.0);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fp: *i32 = &fails;
+    let W: i32 = 96;
+    let H: i32 = 96;
+
+    let fb: hdr.Fb = hdr.fb_new(W, H);
+    hdr.fb_clear(&fb, 0.0, 0.0, 0.0);
+    stripes(&fb, W, H);
+    // Snapshot and blur exactly what paint() does before it evaluates pixels.
+    hdr.fb_snap(&fb, 0, 0, W, H);
+    hdr.fb_blur(&fb, 0.0);
+
+    // ── 1. transmittance ──
+    let g: glass.Glass = neutral(16.0, 16.0, 64.0, 64.0);
+    let cov: f64 = 0.0;
+    let out: m.V3 = glass.eval(g, &fb, 48.0, 48.0, &cov);
+    let base: m.V3 = hdr.snap_sample(&fb, 48.0, 48.0);
+    chk(cov, 1.0, 1e-9, 100, fp);
+    chk_vec(out, base, 1e-9, 110, fp);
+
+    // …and on the dark side too, so the test is not passing on a 0.0 clamp.
+    let out_d: m.V3 = glass.eval(g, &fb, 30.0, 48.0, &cov);
+    let base_d: m.V3 = hdr.snap_sample(&fb, 30.0, 48.0);
+    chk_vec(out_d, base_d, 1e-9, 120, fp);
+
+    // ── 2. absorption is monotone in thickness ──
+    let thin: glass.Glass = neutral(16.0, 16.0, 64.0, 64.0);
+    thin.absorb = 0.004;
+    thin.thickness = 8.0;
+    let thick: glass.Glass = neutral(16.0, 16.0, 64.0, 64.0);
+    thick.absorb = 0.004;
+    thick.thickness = 64.0;
+    let a_thin: m.V3 = glass.eval(thin, &fb, 48.0, 48.0, &cov);
+    let a_thick: m.V3 = glass.eval(thick, &fb, 48.0, 48.0, &cov);
+    check(a_thick.x < a_thin.x, 130, fp);
+    check(a_thick.x < a_thin.x * 0.98, 131, fp);
+    check(a_thin.x <= base.x + 1e-12, 132, fp);
+    // the tint skews the channels: less red through than blue
+    check(a_thick.x < a_thick.z, 133, fp);
+
+    // ── 3. refraction displaces content, and only near the bevel ──
+    // The panel is left of the hard edge at x = 48, so a pixel just inside its
+    // right rim (x ~ 78) has its displaced sample pulled from further right.
+    let lens: glass.Glass = neutral(16.0, 16.0, 64.0, 64.0);
+    lens.refr = 1.05;
+    lens.bevel = 18.0;
+    lens.thickness = 30.0;
+    let flat: m.V3 = glass.eval(g, &fb, 77.0, 48.0, &cov);
+    let bent: m.V3 = glass.eval(lens, &fb, 77.0, 48.0, &cov);
+    let diff: f64 = m.abs_d(bent.x - flat.x);
+    check(diff > 0.01, 140, fp);
+    // the face (centre) is unchanged: the lens only acts inside the bevel
+    let flat_c: m.V3 = glass.eval(g, &fb, 48.0, 48.0, &cov);
+    let bent_c: m.V3 = glass.eval(lens, &fb, 48.0, 48.0, &cov);
+    chk_vec(bent_c, flat_c, 1e-9, 141, fp);
+
+    // ── 4. dispersion splits the channels ──
+    let disp: glass.Glass = neutral(16.0, 16.0, 64.0, 64.0);
+    disp.refr = 1.05;
+    disp.bevel = 18.0;
+    disp.thickness = 30.0;
+    disp.dispersion = 0.08;
+    let dsp: m.V3 = glass.eval(disp, &fb, 77.0, 48.0, &cov);
+    check(m.abs_d(dsp.x - dsp.z) > 1e-4, 150, fp);
+    // and the split vanishes when dispersion is zero
+    check(m.abs_d(bent.x - bent.z) < 1e-9, 151, fp);
+
+    // ── 5. Fresnel rises toward grazing incidence ──
+    // Compare reflection weight at the centre (normal) and inside the rim
+    // (steep normal), with the environment as the only light.
+    let refl: glass.Glass = neutral(16.0, 16.0, 64.0, 64.0);
+    refl.refl = 1.0;
+    refl.bevel = 18.0;
+    refl.thickness = 30.0;
+    refl.rim = 0.0;
+    let r_face: m.V3 = glass.eval(refl, &fb, 48.0, 48.0, &cov);
+    let r_rim: m.V3 = glass.eval(refl, &fb, 78.0, 48.0, &cov);
+    let face_excess: f64 = r_face.x - flat_c.x;
+    let rim_excess: f64 = r_rim.x - glass.eval(g, &fb, 78.0, 48.0, &cov).x;
+    check(rim_excess > face_excess, 160, fp);
+
+    // ── 6. coverage: anti-aliased outline, untouched exterior ──
+    let c_in: f64 = 0.0;
+    let c_edge: f64 = 0.0;
+    let c_out: f64 = 0.0;
+    let _a: m.V3 = glass.eval(g, &fb, 48.0, 48.0, &c_in);
+    let _b2: m.V3 = glass.eval(g, &fb, 16.0, 48.0, &c_edge);
+    let _c: m.V3 = glass.eval(g, &fb, 4.0, 48.0, &c_out);
+    chk(c_in, 1.0, 1e-9, 170, fp);
+    chk(c_out, 0.0, 1e-9, 171, fp);
+    check(c_edge > 0.05 && c_edge < 0.95, 172, fp);
+
+    // ── 7. the shadow reaches exactly zero at its reach ──
+    hdr.fb_clear(&fb, 0.5, 0.5, 0.5);
+    let sg: glass.Glass = glass.glass_default(32.0, 32.0, 32.0, 32.0);
+    glass.shadow(sg, &fb, 0.0, 4.0, 10.0, 0.5, 4.0, 0.4);
+    // contact shadow reach is contact_r*1.1; the shape edge is at y = 64
+    // The shape spans y 32..64 and is offset by dy = 4, so its bottom edge is
+    // at y = 68; y = 70 is just outside it and y = 95 is past the reach.
+    let near: m.V3 = hdr.fb_get(&fb, 48, 70);
+    let far: m.V3 = hdr.fb_get(&fb, 48, 95);
+    check(near.x < 0.49, 180, fp);
+    chk(far.x, 0.5, 1e-6, 181, fp);
+    // nothing *inside* the shape is shadowed
+    let inside: m.V3 = hdr.fb_get(&fb, 48, 48);
+    chk(inside.x, 0.5, 1e-6, 182, fp);
+
+    // ── 8. the bevel profile is C2 at both ends ──
+    chk(sdf.bevel_height(0.0), 0.0, 1e-12, 190, fp);
+    chk(sdf.bevel_height(1.0), 1.0, 1e-12, 191, fp);
+    chk(sdf.bevel_slope(0.0), 0.0, 1e-12, 192, fp);
+    chk(sdf.bevel_slope(1.0), 0.0, 1e-12, 193, fp);
+    chk(sdf.bevel_slope(0.5), 1.875, 1e-9, 194, fp);
+
+    // ── 9. the squircle is exact on its own outline ──
+    let sd0: sdf.Sd = sdf.squircle(50.0, 50.0, 30.0, 20.0, 4.5, 80.0, 50.0);
+    chk(sd0.d, 0.0, 1e-7, 200, fp);
+    chk(sd0.gx, 1.0, 1e-4, 201, fp);
+    let sd1: sdf.Sd = sdf.squircle(50.0, 50.0, 30.0, 20.0, 4.5, 50.0, 70.0);
+    chk(sd1.d, 0.0, 1e-7, 202, fp);
+    chk(sd1.gy, 1.0, 1e-4, 203, fp);
+    let sd2: sdf.Sd = sdf.squircle(50.0, 50.0, 30.0, 20.0, 4.5, 50.0, 50.0);
+    chk(sd2.d, -20.0, 1e-7, 204, fp);
+
+    hdr.fb_free(&fb);
+
+    _zag_print("W3-5 GLASS failures=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+    if (fails != 0) {
+        _zag_println("W3-5 GLASS: FAIL");
+        return 1;
+    }
+    _zag_println("W3-5 GLASS: PASS");
+    return 0;
+}

@@ -1,0 +1,81 @@
+// tests/w2_color.zag — W2 item 1 color fixture.
+// Build:
+//   /Users/Shared/micah/Documents/zag/zag-poc/znc-macos-arm64 tests/w2_color.zag \
+//     --no-zagd --no-analyze --no-foreground-cache -o /tmp/w2_color
+// Run: /tmp/w2_color
+
+@import("../core/color.zag") as c
+
+fn check(cond: bool, code: i32, fails: *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(_zag_i64_to_str(code as i64));
+        fails.* = fails.* + 1;
+    }
+}
+
+fn feq(a: f32, b: f32, eps: f32) bool {
+    let d: f32 = a - b;
+    if (d < 0.0) { return (0.0 - d) <= eps; }
+    return d <= eps;
+}
+
+fn ceq(a: c.Rgba, b: c.Rgba, eps: f32) bool {
+    if (!feq(a.r, b.r, eps)) { return false; }
+    if (!feq(a.g, b.g, eps)) { return false; }
+    if (!feq(a.b, b.b, eps)) { return false; }
+    if (!feq(a.a, b.a, eps)) { return false; }
+    return true;
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fp: *i32 = &fails;
+
+    let red: c.Rgba = c.rgb(1.0, 0.0, 0.0);
+    check(feq(red.r, 1.0, 0.0001) and feq(red.a, 1.0, 0.0001), 100, fp);
+
+    let semi: c.Rgba = c.rgba(1.0, 0.5, 0.0, 0.5);
+    let pm: c.Rgba = c.premultiply(semi);
+    check(feq(pm.r, 0.5, 0.0001) and feq(pm.g, 0.25, 0.0001) and feq(pm.a, 0.5, 0.0001), 110, fp);
+    let upm: c.Rgba = c.unpremultiply(pm);
+    check(ceq(upm, semi, 0.001), 111, fp);
+
+    let white: c.Rgba = c.rgb(1.0, 1.0, 1.0);
+    let black: c.Rgba = c.rgb(0.0, 0.0, 0.0);
+    let over_white: c.Rgba = c.blend_over(semi, white);
+    check(feq(over_white.r, 1.0, 0.001) and feq(over_white.g, 0.75, 0.001) and feq(over_white.b, 0.5, 0.001), 120, fp);
+    let opaque_src: c.Rgba = c.rgba(0.2, 0.3, 0.4, 1.0);
+    let over_opaque: c.Rgba = c.blend_over(opaque_src, red);
+    check(ceq(over_opaque, opaque_src, 0.001), 121, fp);
+    let trans: c.Rgba = c.rgba(0.0, 0.0, 0.0, 0.0);
+    let over_trans: c.Rgba = c.blend_over(trans, red);
+    check(ceq(over_trans, red, 0.001), 122, fp);
+
+    let mid: c.Rgba = c.lerp_rgba(black, white, 0.5);
+    check(feq(mid.r, 0.5, 0.0001) and feq(mid.g, 0.5, 0.0001) and feq(mid.b, 0.5, 0.0001), 130, fp);
+
+    let lum_w: f32 = c.luminance(white);
+    let lum_b: f32 = c.luminance(black);
+    check(lum_w > 0.9, 140, fp);
+    check(lum_b < 0.01, 141, fp);
+    let cr: f32 = c.contrast_ratio(white, black);
+    check(cr > 20.0 and cr < 22.0, 142, fp);
+    let cr_same: f32 = c.contrast_ratio(white, white);
+    check(feq(cr_same, 1.0, 0.001), 143, fp);
+
+    let u: c.Rgba = c.from_u8(255, 128, 0, 255);
+    check(feq(u.r, 1.0, 0.01) and feq(u.a, 1.0, 0.01), 150, fp);
+    check(c.to_u8(1.0) == 255, 151, fp);
+    check(c.to_u8(0.0) == 0, 152, fp);
+    check(c.to_u8(0.5) == 128 or c.to_u8(0.5) == 127, 153, fp);
+
+    _zag_print("failures=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+    if (fails != 0) {
+        _zag_println("W2-1 COLOR: FAIL");
+        return 1;
+    }
+    _zag_println("W2-1 COLOR: PASS");
+    return 0;
+}

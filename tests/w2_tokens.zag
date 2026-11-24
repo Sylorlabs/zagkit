@@ -1,0 +1,73 @@
+// tests/w2_tokens.zag — W2 item 2 tokens fixture.
+
+@import("../core/tokens.zag") as tk
+
+fn check(cond: bool, code: i32, fails: *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(_zag_i64_to_str(code as i64));
+        fails.* = fails.* + 1;
+    }
+}
+
+fn feq(a: f32, b: f32) bool {
+    let d: f32 = a - b;
+    if (d < 0.0) { return (0.0 - d) < 0.0001; }
+    return d < 0.0001;
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fp: *i32 = &fails;
+    let t: tk.Tokens = tk.defaults();
+
+    check(feq(t.space_0, 0.0), 100, fp);
+    check(feq(t.space_px, 1.0), 101, fp);
+    check(feq(t.space_1, 4.0), 102, fp);
+    check(feq(t.space_2, 8.0), 103, fp);
+    check(feq(t.space_4, 16.0), 104, fp);
+    check(feq(t.space_16, 64.0), 105, fp);
+
+    check(feq(t.radius_sm, 6.0), 110, fp);
+    check(feq(t.radius_md, 8.0), 111, fp);
+    check(feq(t.radius_lg, 10.0), 112, fp);
+    check(feq(t.radius_full, 9999.0), 113, fp);
+
+    check(feq(t.text_xs, 11.0), 120, fp);
+    check(feq(t.text_base, 14.0), 121, fp);
+    check(feq(t.text_lg, 16.0), 122, fp);
+    check(feq(t.text_5xl, 32.0), 123, fp);
+    check(t.font_normal == 400, 124, fp);
+    check(t.font_bold == 700, 125, fp);
+    check(feq(t.leading_normal, 1.5), 126, fp);
+    check(feq(t.tracking_tight, -0.02), 127, fp);
+
+    check(feq(t.icon_md, 16.0), 130, fp);
+    check(feq(t.btn_height_md, 32.0), 131, fp);
+    check(feq(t.input_height_md, 36.0), 132, fp);
+    check(feq(t.sidebar_width, 260.0), 133, fp);
+    check(feq(t.header_height, 48.0), 134, fp);
+
+    check(t.z_base == 0, 140, fp);
+    check(t.z_modal == 400, 141, fp);
+    check(t.z_toast == 700, 142, fp);
+
+    check(feq(t.duration_fast, 100.0), 150, fp);
+    check(feq(t.duration_slower, 400.0), 151, fp);
+
+    let sm: tk.ShadowSpec = tk.shadow_sm();
+    check(feq(sm.offset_y, 1.0) and feq(sm.blur, 2.0) and feq(sm.color_a, 0.05), 160, fp);
+    let md: tk.ShadowSpec = tk.shadow_md();
+    check(feq(md.offset_y, 4.0) and feq(md.blur, 6.0) and feq(md.spread, -1.0), 161, fp);
+    let none: tk.ShadowSpec = tk.shadow_none();
+    check(feq(none.blur, 0.0) and feq(none.color_a, 0.0), 162, fp);
+
+    _zag_print("failures=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+    if (fails != 0) {
+        _zag_println("W2-2 TOKENS: FAIL");
+        return 1;
+    }
+    _zag_println("W2-2 TOKENS: PASS");
+    return 0;
+}

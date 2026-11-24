@@ -1,0 +1,190 @@
+// tests/w4_metal.zag — W4 item 1 fixture: the GPU driver.
+//
+//   znc tests/w4_metal.zag --target macos-arm64 --dynamic \
+//     -F $SDK/Systemma/Library/Frameworks -framework Metal -framework Foundation \
+//     -o /tmp/w4_metal && /tmp/w4_metal
+//
+// Checks, in order:
+//   1. a device and queue open;
+//   2. a buffer round-trips host data unchanged;
+//   3. a compiled kernel computes the right answer on the GPU;
+//   4. the GPU result matches a CPU reference lane by lane.
+//
+// (4) is the one that matters: it is what lets the material port be trusted.
+
+@import("std:rt")
+@import("../host/metal.zag") as mtl
+@import("../render/gpu_glass.zag") as gg
+
+fn check(cond: bool, code: i32, fails: *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(_zag_i64_to_str(code as i64));
+        fails.* = fails.* + 1;
+    }
+}
+
+// A kernel with the exact shape the material needs: a grid of pixels, a params
+// struct, and per-pixel 32-bit I/O.
+// One literal: Zag has no string concatenation operator, and a Zig-style `+` on
+// slices is not an expression it accepts.
+fn msl_reference() []u8 {
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct P { int w; int h; float a; float b; };\nkernel void rz(device const int* in [[buffer(0)]], device int* out [[buffer(1)]], constant P& p [[buffer(2)]], uint gid [[threadgroup_position_in_grid]]) {\n  int x = int(gid) % p.w;\n  int y = int(gid) / p.w;\n  if (x >= p.w || y >= p.h) return;\n  int i = y * p.w + x;\n  float v = float(in[i]) / 255.0f;\n  v = v * p.a + p.b;\n  out[i] = int(clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);\n}\n";
+}
+
+// CPU reference for the same transform.
+fn cpu_ref(v: i32, a: f64, b: f64) i32 {
+    let f: f64 = (v as f64) / 255.0;
+    let t: f64 = f * a + b;
+    let c: f64 = t;
+    if (c < 0.0) { c = 0.0; }
+    if (c > 1.0) { c = 1.0; }
+    return (c * 255.0 + 0.5) as i32;
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fp: *i32 = &fails;
+    let d: mtl.Device = mtl.device_open();
+    // No device is the *sandboxed* case, not a failure: Metal needs GPU and
+    // IOKit access, which this app's command sandbox blocks. The fixture skips
+    // rather than reporting a red herring.
+    if (!mtl.device_ok(&d)) {
+        _zag_println("W4-1 METAL: SKIP (no GPU device; run outside the sandbox)");
+        return 0;
+    }
+
+    // ── 2. buffer round trip ──
+    let n: i32 = 64;
+    let inb: mtl.Buffer = mtl.buffer_new(&d, n * 4);
+    check(mtl.buffer_ok(&inb), 110, fp);
+    let src: *u8 = _zag_malloc(n * 4) as *u8;
+    let i: i32 = 0;
+    while (i < n) {
+        let o: i32 = i * 4;
+        let v: i32 = i * 4;
+        src[o] = (v & 255) as u8;
+        src[o + 1] = ((v >> 8) & 255) as u8;
+        src[o + 2] = ((v >> 16) & 255) as u8;
+        src[o + 3] = ((v >> 24) & 255) as u8;
+        i = i + 1;
+    }
+    mtl.buffer_write_i32(&inb, src, n);
+    let back: *u8 = _zag_malloc(n * 4) as *u8;
+    mtl.buffer_read_i32(&inb, back, n);
+    let rt_ok: i32 = 1;
+    i = 0;
+    while (i < n) {
+        let o2: i32 = i * 4;
+        if (src[o2] != back[o2] || src[o2 + 1] != back[o2 + 1] ||
+            src[o2 + 2] != back[o2 + 2] || src[o2 + 3] != back[o2 + 3]) {
+            rt_ok = 0;
+        }
+        i = i + 1;
+    }
+    check(rt_ok == 1, 111, fp);
+
+    // ── 3/4. GPU vs CPU ──
+    let outb: mtl.Buffer = mtl.buffer_new(&d, n * 4);
+    // Both slices must END WITH their NUL: a Zag slice of a literal is not
+    // terminated, and `stringWithUTF8String:` would read whatever follows it.
+    let msrc: []u8 = msl_reference();
+    let msrc_len: i32 = msrc.len;
+    let sbuf: *u8 = _zag_malloc(msrc_len + 1) as *u8;
+    let si: i32 = 0;
+    while (si < msrc_len) { sbuf[si] = msrc[si]; si = si + 1; }
+    sbuf[msrc_len] = 0;
+    let kbuf: *u8 = _zag_malloc(4) as *u8;
+    kbuf[0] = 114; kbuf[1] = 122; kbuf[2] = 0; kbuf[3] = 0;
+    let p: mtl.Pipeline = mtl.pipeline_new(&d, sbuf[0..msrc_len + 1], kbuf[0..3]);
+    check(mtl.pipeline_ok(&p), 120, fp);
+    _zag_print("  pipeline stage="); print_i32(mtl.pipeline_stage(&p));
+    _zag_print(" msl_len="); print_i32(msrc_len);
+    _zag_println("");
+    let perr: i64 = mtl.pipeline_error(&p);
+    if (perr != 0) {
+        // Print the C string by walking it: `_zag_println` on a pointer prints
+        // the address, not the bytes.
+        let cs: *u8 = perr as *u8;
+        let n: i32 = 0;
+        while (cs[n] != 0 && n < 900) { n = n + 1; }
+        _zag_print("  metal says: ");
+        _zag_println(cs[0..n]);
+    }
+
+    let a: f64 = 0.65;
+    let b: f64 = 0.20;
+    // The kernel takes `constant P&` where P is { int w; int h; float a; float b; }
+    // — 16 bytes, bound as buffer 2.
+    let wi: i32 = 8;
+    let hi: i32 = 8;
+    let w0: i32 = 0;
+    let w1: i32 = 0;
+    let w2: i32 = 0;
+    let w3: i32 = 0;
+    // struct P { int w; int h; float a; float b; } — four 32-bit lanes, written
+    // as little-endian bytes because typed element stores are broken here.
+    let words: *u8 = _zag_malloc(16) as *u8;
+    w0 = wi; w1 = hi; w2 = gg.f32_bits(a); w3 = gg.f32_bits(b);
+    words[0] = (w0 & 255) as u8;
+    words[1] = ((w0 >> 8) & 255) as u8;
+    words[2] = ((w0 >> 16) & 255) as u8;
+    words[3] = ((w0 >> 24) & 255) as u8;
+    words[4] = (w1 & 255) as u8;
+    words[5] = ((w1 >> 8) & 255) as u8;
+    words[6] = ((w1 >> 16) & 255) as u8;
+    words[7] = ((w1 >> 24) & 255) as u8;
+    words[8] = (w2 & 255) as u8;
+    words[9] = ((w2 >> 8) & 255) as u8;
+    words[10] = ((w2 >> 16) & 255) as u8;
+    words[11] = ((w2 >> 24) & 255) as u8;
+    words[12] = (w3 & 255) as u8;
+    words[13] = ((w3 >> 8) & 255) as u8;
+    words[14] = ((w3 >> 16) & 255) as u8;
+    words[15] = ((w3 >> 24) & 255) as u8;
+    let paramb: mtl.Buffer = mtl.buffer_new(&d, 16);
+    mtl.buffer_write_i32(&paramb, words, 4);
+
+    let rc: i32 = mtl.dispatch(&d, &p, mtl.buffer_object(&inb), mtl.buffer_object(&outb),
+                               mtl.buffer_object(&paramb), 0, 3, wi, hi);
+    _zag_print("  dispatch rc="); print_i32(rc); _zag_println("");
+    check(rc == 0, 121, fp);
+
+    let gout: *u8 = _zag_malloc(n * 4) as *u8;
+    mtl.buffer_read_i32(&outb, gout, n);
+    let worst: i32 = 0;
+    i = 0;
+    while (i < n) {
+        let o3: i32 = i * 4;
+        let s0: i32 = (src[o3] as i32) | ((src[o3 + 1] as i32) << 8) |
+                      ((src[o3 + 2] as i32) << 16) | ((src[o3 + 3] as i32) << 24);
+        let want: i32 = cpu_ref(s0, a, b);
+        let got: i32 = (gout[o3] as i32) | ((gout[o3 + 1] as i32) << 8) |
+                       ((gout[o3 + 2] as i32) << 16) | ((gout[o3 + 3] as i32) << 24);
+        let diff: i32 = got - want;
+        let ad: i32 = diff;
+        if (ad < 0) { ad = 0 - ad; }
+        if (ad > worst) { worst = ad; }
+        i = i + 1;
+    }
+    _zag_print("  worst |gpu-cpu| = "); print_i32(worst); _zag_println("");
+    check(worst <= 1, 122, fp);
+
+    _zag_free(src as *i8);
+    _zag_free(back as *i8);
+    _zag_free(gout as *i8);
+    _zag_free(words as *i8);
+    _zag_free(sbuf as *i8);
+    _zag_free(kbuf as *i8);
+    mtl.pipeline_free(&p);
+    mtl.buffer_free(&inb);
+    mtl.buffer_free(&outb);
+    mtl.buffer_free(&paramb);
+    mtl.device_free(&d);
+
+    _zag_print("W4-1 METAL failures=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+    if (fails != 0) { _zag_println("W4-1 METAL: FAIL"); return 1; }
+    _zag_println("W4-1 METAL: PASS");
+    return 0;
+}

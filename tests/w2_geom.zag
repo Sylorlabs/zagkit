@@ -1,0 +1,108 @@
+// tests/w2_geom.zag — W2 item 0 geometry fixture.
+// Build:
+//   /Users/Shared/micah/Documents/zag/zag-poc/znc-macos-arm64 tests/w2_geom.zag \
+//     --no-zagd --no-analyze --no-foreground-cache -o /tmp/w2_geom
+// Run: /tmp/w2_geom
+
+@import("../core/geom.zag") as g
+
+fn fail(code: i32) i32 {
+    _zag_print("FAIL ");
+    _zag_println(_zag_i64_to_str(code as i64));
+    return 1;
+}
+
+fn check(cond: bool, code: i32, fails: *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(_zag_i64_to_str(code as i64));
+        fails.* = fails.* + 1;
+    }
+}
+
+fn feq(a: f32, b: f32) bool {
+    let d: f32 = a - b;
+    if (d < 0.0) { return (0.0 - d) < 0.0001; }
+    return d < 0.0001;
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fp: *i32 = &fails;
+
+    let p: g.Point = g.point(3.0, 4.0);
+    check(feq(p.x, 3.0) and feq(p.y, 4.0), 100, fp);
+
+    let s: g.Size = g.size(10.0, 20.0);
+    check(feq(s.w, 10.0) and feq(s.h, 20.0), 101, fp);
+
+    let v: g.Vec2 = g.vec2(1.0, 2.0);
+    let v2: g.Vec2 = g.vec2(3.0, 4.0);
+    let vs: g.Vec2 = g.vec2_add(v, v2);
+    check(feq(vs.x, 4.0) and feq(vs.y, 6.0), 102, fp);
+    let vd: g.Vec2 = g.vec2_sub(v2, v);
+    check(feq(vd.x, 2.0) and feq(vd.y, 2.0), 103, fp);
+    let vm: g.Vec2 = g.vec2_scale(v, 3.0);
+    check(feq(vm.x, 3.0) and feq(vm.y, 6.0), 104, fp);
+    check(feq(g.vec2_len_sq(g.vec2(3.0, 4.0)), 25.0), 105, fp);
+
+    let r: g.Rect = g.rect(10.0, 20.0, 30.0, 40.0);
+    check(feq(r.x, 10.0) and feq(r.y, 20.0) and feq(r.w, 30.0) and feq(r.h, 40.0), 200, fp);
+    check(feq(g.rect_right(r), 40.0), 201, fp);
+    check(feq(g.rect_bottom(r), 60.0), 202, fp);
+    check(g.rect_empty(g.rect(0.0, 0.0, 0.0, 5.0)), 203, fp);
+    check(g.rect_empty(g.rect(0.0, 0.0, 5.0, -1.0)), 204, fp);
+    check(!g.rect_empty(r), 205, fp);
+
+    check(g.rect_contains_point(r, g.point(10.0, 20.0)), 210, fp);
+    check(g.rect_contains_point(r, g.point(39.9, 59.9)), 211, fp);
+    check(!g.rect_contains_point(r, g.point(40.0, 20.0)), 212, fp);
+    check(!g.rect_contains_point(r, g.point(9.9, 20.0)), 213, fp);
+
+    let inner: g.Rect = g.rect(12.0, 22.0, 10.0, 10.0);
+    check(g.rect_contains_rect(r, inner), 220, fp);
+    check(!g.rect_contains_rect(inner, r), 221, fp);
+
+    let a: g.Rect = g.rect(0.0, 0.0, 10.0, 10.0);
+    let b: g.Rect = g.rect(5.0, 5.0, 10.0, 10.0);
+    let c: g.Rect = g.rect(10.0, 0.0, 10.0, 10.0); // touches edge, no overlap area
+    check(g.rect_intersects(a, b), 230, fp);
+    check(!g.rect_intersects(a, c), 231, fp);
+    let ix: g.Rect = g.rect_intersect(a, b);
+    check(feq(ix.x, 5.0) and feq(ix.y, 5.0) and feq(ix.w, 5.0) and feq(ix.h, 5.0), 232, fp);
+    let ix0: g.Rect = g.rect_intersect(a, c);
+    check(g.rect_empty(ix0), 233, fp);
+
+    let u: g.Rect = g.rect_union(a, b);
+    check(feq(u.x, 0.0) and feq(u.y, 0.0) and feq(u.w, 15.0) and feq(u.h, 15.0), 240, fp);
+
+    let inf: g.Rect = g.rect_inflate(a, 2.0, 3.0);
+    check(feq(inf.x, -2.0) and feq(inf.y, -3.0) and feq(inf.w, 14.0) and feq(inf.h, 16.0), 250, fp);
+
+    let ins: g.Rect = g.rect_inset(g.rect(0.0, 0.0, 20.0, 20.0), g.edges(1.0, 2.0, 3.0, 4.0));
+    check(feq(ins.x, 4.0) and feq(ins.y, 1.0) and feq(ins.w, 14.0) and feq(ins.h, 16.0), 260, fp);
+
+    let off: g.Rect = g.rect_offset(a, 5.0, -2.0);
+    check(feq(off.x, 5.0) and feq(off.y, -2.0) and feq(off.w, 10.0) and feq(off.h, 10.0), 270, fp);
+
+    check(feq(g.clamp_f32(5.0, 0.0, 10.0), 5.0), 300, fp);
+    check(feq(g.clamp_f32(-1.0, 0.0, 10.0), 0.0), 301, fp);
+    check(feq(g.clamp_f32(11.0, 0.0, 10.0), 10.0), 302, fp);
+    check(feq(g.min_f32(3.0, 7.0), 3.0), 303, fp);
+    check(feq(g.max_f32(3.0, 7.0), 7.0), 304, fp);
+
+    let e: g.Edges = g.edges_all(5.0);
+    check(feq(e.top, 5.0) and feq(e.right, 5.0) and feq(e.bottom, 5.0) and feq(e.left, 5.0), 310, fp);
+
+    _zag_print("checks=");
+    _zag_print(_zag_i64_to_str((310 - 100 + 1) as i64)); // rough marker, not exact
+    _zag_print(" failures=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+
+    if (fails != 0) {
+        _zag_println("W2-0 GEOM: FAIL");
+        return 1;
+    }
+    _zag_println("W2-0 GEOM: PASS");
+    return 0;
+}

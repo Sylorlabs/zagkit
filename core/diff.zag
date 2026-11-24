@@ -1,0 +1,174 @@
+// core/diff.zag — retained-tree dirty-region diffing.
+//
+// Zenith has NO dirty-region / partial-repaint machinery (W0-07 §4.4:
+// "Also absent: a retained/vector scene graph, dirty-region/partial repaint").
+// Its gpu2d per-type float sinks are a batch accumulator, not a command list.
+// This file is therefore new work, not a translation.
+//
+// INPUT: the previous and next post-layout draw-command lists
+// (`render/iface.zag`).  The list is the retained tree's flattened output, so
+// diffing the two lists is the retained-tree diff at the point where it is
+// actually observable: pixels.
+//
+// ALGORITHM
+//   1. Find the common prefix and common suffix of the two lists by exact
+//      command equality.  Everything between them changed.
+//   2. For each changed old/new command with geometric bounds, add its bounds.
+//      A removed command contributes its old bounds; an inserted command its
+//      new bounds; an edited command contributes both (so a move dirties the
+//      union).  Commands with no bounds (clip/transform stack operations)
+//      change visibility for everything after them, so their presence in the
+//      changed range forces a full repaint — conservative and correct.
+//   3. Coalesce: merge touching/overlapping dirty rects until a fixed point.
+//   4. Cap: if the coalesced count still exceeds `cap`, return ONE full-screen
+//      rect (`full_repaint = true`).  A full repaint is always a valid
+//      over-approximation; an under-approximation is not.
+//
+// "Minimal" here means minimal per-command bounds plus a no-change fast path.
+// It does not reorder or LCS-match commands: an insertion or deletion inside a
+// list dirties the whole shifted middle range.  That over-approximates, never
+// under-approximates, and keeps the pass allocation-free and O(n) plus the
+// bounded coalesce loop.
+//
+// No allocation.  The caller supplies the output rect buffer.
+
+@import("../render/iface.zag") as iface
+
+pub struct DiffResult {
+    // Number of rects written to `out` (0 == clean frame).
+    count: i32 = 0,
+    // True when the dirty set collapsed to one full-screen rect.
+    full_repaint: bool = false,
+    // Raw changed-command bounds before coalescing (diagnostics only).
+    raw_count: i32 = 0,
+}
+
+fn add_rect(rects: []iface.Rect, n: *i32, r: iface.Rect) i32 {
+    // Merge into the first touching rect.  Returns -1 when the buffer is full.
+    let i: i32 = 0;
+    while (i < n.*) {
+        if (iface.rect_touches(rects[i], r)) {
+            rects[i] = iface.rect_union(rects[i], r);
+            return n.*;
+        }
+        i = i + 1;
+    }
+    if (n.* >= rects.len) { return -1; }
+    rects[n.*] = r;
+    n.* = n.* + 1;
+    return n.*;
+}
+
+// In-place transitive merge to a fixed point.
+fn coalesce(rects: []iface.Rect, n: i32) i32 {
+    let count: i32 = n;
+    let again: bool = true;
+    while (again) {
+        again = false;
+        let i: i32 = 0;
+        while (i < count && !again) {
+            let j: i32 = i + 1;
+            while (j < count) {
+                if (iface.rect_touches(rects[i], rects[j])) {
+                    rects[i] = iface.rect_union(rects[i], rects[j]);
+                    // shift left over j
+                    let k: i32 = j;
+                    while (k + 1 < count) {
+                        rects[k] = rects[k + 1];
+                        k = k + 1;
+                    }
+                    count = count - 1;
+                    again = true;
+                    // `i` now holds a bigger rect: restart the whole pass so
+                    // the enlarged rect can absorb earlier entries too.
+                    break;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn full_result(width: f32, height: f32, out: []iface.Rect, raw: i32) DiffResult {
+    if (out.len >= 1) {
+        out[0] = iface.rect(0.0, 0.0, width, height);
+        return DiffResult{ .count = 1, .full_repaint = true, .raw_count = raw };
+    }
+    return DiffResult{ .count = 0, .full_repaint = true, .raw_count = raw };
+}
+
+// Returns true and writes `out` when the command has repaintable bounds.
+fn cmd_bounds(c: iface.Cmd, out: *iface.Rect) bool {
+    if (c.kind == iface.CmdKind.rect ||
+        c.kind == iface.CmdKind.rounded_rect ||
+        c.kind == iface.CmdKind.glyph_run ||
+        c.kind == iface.CmdKind.image) {
+        out.* = c.rect;
+        return true;
+    }
+    return false;
+}
+
+pub fn diff(prev: []iface.Cmd, next: []iface.Cmd,
+            width: f32, height: f32,
+            out: []iface.Rect, cap: i32) DiffResult {
+    // 1. common prefix
+    let p: i32 = 0;
+    while (p < prev.len && p < next.len &&
+           iface.cmd_eq(prev[p], next[p])) {
+        p = p + 1;
+    }
+    // 2. common suffix, never crossing the prefix
+    let s: i32 = 0;
+    while (s < prev.len - p && s < next.len - p &&
+           iface.cmd_eq(prev[prev.len - 1 - s], next[next.len - 1 - s])) {
+        s = s + 1;
+    }
+
+    let old_end: i32 = prev.len - s;
+    let new_end: i32 = next.len - s;
+
+    if (p == prev.len && p == next.len) {
+        // identical lists: zero dirty rects
+        return DiffResult{ .count = 0, .full_repaint = false, .raw_count = 0 };
+    }
+
+    let n: i32 = 0;
+    let raw: i32 = 0;
+    let force_full: bool = false;
+    let r: iface.Rect =
+        iface.Rect{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
+
+    let i: i32 = p;
+    while (i < old_end) {
+        raw = raw + 1;
+        if (cmd_bounds(prev[i], &r)) {
+            if (add_rect(out, &n, r) < 0) { force_full = true; }
+        } else {
+            force_full = true;
+        }
+        i = i + 1;
+    }
+    i = p;
+    while (i < new_end) {
+        raw = raw + 1;
+        if (cmd_bounds(next[i], &r)) {
+            if (add_rect(out, &n, r) < 0) { force_full = true; }
+        } else {
+            force_full = true;
+        }
+        i = i + 1;
+    }
+
+    if (force_full) { return full_result(width, height, out, raw); }
+    if (n == 0) { return DiffResult{ .raw_count = raw }; }
+
+    let merged: i32 = coalesce(out, n);
+    if (cap <= 0 || merged > cap) {
+        return full_result(width, height, out, raw);
+    }
+    return DiffResult{ .count = merged, .full_repaint = false,
+                       .raw_count = raw };
+}

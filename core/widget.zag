@@ -1,0 +1,879 @@
+// core/widget.zag -- Zagkit retained widget tree and widget protocol.
+//
+// W2 item 3.  Pure Zag, edition 2027.  No Zig, C, third-party code, async,
+// destructors, GC, or locks.
+//
+// Design boundary
+// ---------------
+// A retained tree is a fixed-capacity arena of node slots plus a caller-owned
+// staging list of *descriptors* for the next frame.  `widget_tree_patch` walks
+// the descriptors and reuses the slot with the same stable id.  It never
+// rebuilds the world, so per-node interaction state survives a frame.
+//
+// Capacity, documented and fixed:
+//   WIDGET_MAX_NODES          = 256 node slots
+//   WIDGET_MAX_DRAW_COMMANDS  = 512 draw commands per frame
+//   WIDGET_MAX_DEPTH          = 32 recursion guard for traversal
+// The arena is one `_zag_malloc` block carved into four aligned arrays:
+// nodes, layouts, draw commands, and descriptor staging.  `widget_tree_deinit`
+// releases that one block exactly once.
+//
+// There are no destructors.  `widget_tree_init` is the only acquisition point;
+// `widget_tree_deinit` is the only release point.  Nothing owns a heap pointer
+// individually.
+//
+// Protocol choice: Zag has no traits.  Each kind's measure/arrange/draw/event
+// functions are ordinary captureless functions; `widget_behavior_for(kind)` is a
+// single exhaustive switch that returns a four-function table.  This is smaller
+// and more explicit than a tagged interface object, and the switch makes the
+// complete kind vocabulary visible in one place.
+
+const WIDGET_MAX_NODES: i32 = 256;
+const WIDGET_MAX_DRAW_COMMANDS: i32 = 512;
+const WIDGET_MAX_DEPTH: i32 = 32;
+
+const WIDGET_PROP_DISABLED: i64 = 1;
+const WIDGET_PROP_SCROLL: i64 = 2;
+
+enum WidgetKind { root, panel, label, button }
+
+enum WidgetInteractState { normal, hover, active, focused, disabled }
+
+enum WidgetDrawKind { rect, text, glyph_quad }
+
+enum WidgetEventKind { pointer_enter, pointer_leave, pointer_down, pointer_up, focus, blur }
+
+struct WidgetProps {
+    value: i64,
+    text_hash: i64,
+    flags: i64,
+    width: i64,
+    height: i64,
+}
+
+struct WidgetSpec {
+    id: i64,
+    parent_id: i64,
+    kind: WidgetKind,
+    props: WidgetProps,
+}
+
+struct WidgetNode {
+    id: i64,
+    parent_id: i64,
+    kind: WidgetKind,
+    props: WidgetProps,
+    state: WidgetInteractState,
+    first_child: i32,
+    next_sibling: i32,
+    child_count: i32,
+    layout: i32,
+    seen_generation: i64,
+    alive: i32,
+}
+
+struct WidgetLayout {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    measured_w: i64,
+    measured_h: i64,
+    measured: i32,
+    arranged: i32,
+}
+
+struct WidgetDrawCmd {
+    kind: WidgetDrawKind,
+    node_id: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    arg: i64,
+}
+
+struct WidgetDrawList {
+    cmds: *WidgetDrawCmd,
+    capacity: i32,
+    count: i32,
+    overflow: i32,
+}
+
+struct WidgetMeasureCtx {
+    available_w: i64,
+    available_h: i64,
+}
+
+struct WidgetSize {
+    w: i64,
+    h: i64,
+}
+
+struct WidgetEvent {
+    kind: WidgetEventKind,
+    x: i64,
+    y: i64,
+}
+
+struct WidgetBehavior {
+    measure: fn(*WidgetNode, *WidgetMeasureCtx) WidgetSize,
+    arrange: fn(*WidgetNode, *WidgetLayout, i64, i64, i64, i64) void,
+    draw: fn(*WidgetNode, *WidgetLayout, *WidgetDrawList) i32,
+    event: fn(*WidgetNode, *WidgetEvent) i32,
+}
+
+struct WidgetTree {
+    // One allocation.  Every other pointer below is a slice of this block.
+    arena: *i8,
+    nodes: *WidgetNode,
+    layouts: *WidgetLayout,
+    draws: *WidgetDrawCmd,
+    specs: *WidgetSpec,
+
+    capacity: i32,
+    draw_capacity: i32,
+    live_count: i32,
+    spec_count: i32,
+
+    generation: i64,
+    patch_generation: i64,
+    patch_count: i64,
+    allocation_count: i64,
+    release_count: i64,
+    last_released_id: i64,
+
+    fingerprint: i64,
+    has_tree: i32,
+    last_patch_changed: i32,
+
+    draw_count: i32,
+    draw_overflow: i32,
+    layout_generation: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn widget_tree_empty() WidgetTree {
+    return WidgetTree{
+        .arena = null as *i8,
+        .nodes = null as *WidgetNode,
+        .layouts = null as *WidgetLayout,
+        .draws = null as *WidgetDrawCmd,
+        .specs = null as *WidgetSpec,
+        .capacity = 0,
+        .draw_capacity = 0,
+        .live_count = 0,
+        .spec_count = 0,
+        .generation = 0,
+        .patch_generation = 0,
+        .patch_count = 0,
+        .allocation_count = 0,
+        .release_count = 0,
+        .last_released_id = 0,
+        .fingerprint = 0,
+        .has_tree = 0,
+        .last_patch_changed = 0,
+        .draw_count = 0,
+        .draw_overflow = 0,
+        .layout_generation = 0,
+    };
+}
+
+fn widget_kind_code(kind: WidgetKind) i64 {
+    switch (kind) {
+        .root => { return 0; }
+        .panel => { return 1; }
+        .label => { return 2; }
+        .button => { return 3; }
+    }
+    return 0 - 1;
+}
+
+fn widget_props_zero() WidgetProps {
+    return WidgetProps{ .value = 0, .text_hash = 0, .flags = 0, .width = 0, .height = 0 };
+}
+
+fn widget_props_disabled(props: WidgetProps) i32 {
+    if ((props.flags & WIDGET_PROP_DISABLED) != 0) { return 1; }
+    return 0;
+}
+
+fn widget_layout_zero() WidgetLayout {
+    return WidgetLayout{
+        .x = 0, .y = 0, .w = 0, .h = 0,
+        .measured_w = 0, .measured_h = 0, .measured = 0, .arranged = 0,
+    };
+}
+
+fn widget_node_zero(id: i64, kind: WidgetKind, props: WidgetProps) WidgetNode {
+    let state: WidgetInteractState = WidgetInteractState.normal;
+    if (widget_props_disabled(props) == 1) { state = WidgetInteractState.disabled; }
+    return WidgetNode{
+        .id = id,
+        .parent_id = 0,
+        .kind = kind,
+        .props = props,
+        .state = state,
+        .first_child = 0 - 1,
+        .next_sibling = 0 - 1,
+        .child_count = 0,
+        .layout = 0 - 1,
+        .seen_generation = 0,
+        .alive = 0,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Arena init/deinit
+// ---------------------------------------------------------------------------
+
+fn widget_tree_block_bytes(capacity: i32, draw_capacity: i32) i64 {
+    let node_bytes: i64 = (capacity as i64) * @sizeOf[WidgetNode]();
+    let layout_bytes: i64 = (capacity as i64) * @sizeOf[WidgetLayout]();
+    let draw_bytes: i64 = (draw_capacity as i64) * @sizeOf[WidgetDrawCmd]();
+    let spec_bytes: i64 = (capacity as i64) * @sizeOf[WidgetSpec]();
+    return node_bytes + layout_bytes + draw_bytes + spec_bytes;
+}
+
+// Acquires the single arena block.  This is the only fallible acquisition.
+fn widget_tree_init(tree: *WidgetTree, capacity: i32, draw_capacity: i32) i32 {
+    if (capacity <= 0 || capacity > WIDGET_MAX_NODES) { return 1; }
+    if (draw_capacity <= 0 || draw_capacity > WIDGET_MAX_DRAW_COMMANDS) { return 2; }
+
+    let node_bytes: i64 = (capacity as i64) * @sizeOf[WidgetNode]();
+    let layout_bytes: i64 = (capacity as i64) * @sizeOf[WidgetLayout]();
+    let draw_bytes: i64 = (draw_capacity as i64) * @sizeOf[WidgetDrawCmd]();
+    let bytes: i64 = node_bytes + layout_bytes + draw_bytes + (capacity as i64) * @sizeOf[WidgetSpec]();
+
+    let arena: *i8 = _zag_malloc(bytes);
+    if (arena == null as *i8) { return 3; }
+    let base: *u8 = arena as *u8;
+
+    tree.*.arena = arena;
+    tree.*.nodes = base as *WidgetNode;
+    tree.*.layouts = (base + node_bytes) as *WidgetLayout;
+    tree.*.draws = (base + node_bytes + layout_bytes) as *WidgetDrawCmd;
+    tree.*.specs = (base + node_bytes + layout_bytes + draw_bytes) as *WidgetSpec;
+
+    tree.*.capacity = capacity;
+    tree.*.draw_capacity = draw_capacity;
+    tree.*.live_count = 0;
+    tree.*.spec_count = 0;
+
+    tree.*.generation = 0;
+    tree.*.patch_generation = 0;
+    tree.*.patch_count = 0;
+    tree.*.allocation_count = 0;
+    tree.*.release_count = 0;
+    tree.*.last_released_id = 0;
+
+    tree.*.fingerprint = 0;
+    tree.*.has_tree = 0;
+    tree.*.last_patch_changed = 0;
+
+    tree.*.draw_count = 0;
+    tree.*.draw_overflow = 0;
+    tree.*.layout_generation = 0;
+
+    let i: i32 = 0;
+    while (i < capacity) {
+        tree.*.nodes[i] = widget_node_zero(0, WidgetKind.root, widget_props_zero());
+        tree.*.layouts[i] = widget_layout_zero();
+        tree.*.specs[i] = WidgetSpec{
+            .id = 0, .parent_id = 0, .kind = WidgetKind.root, .props = widget_props_zero(),
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Releases the one arena block.  Safe to call once; all pointers are nulled.
+fn widget_tree_deinit(tree: *WidgetTree) void {
+    let arena: *i8 = tree.*.arena;
+    if (arena != null as *i8) { _zag_free(arena); }
+    tree.*.arena = null as *i8;
+    tree.*.nodes = null as *WidgetNode;
+    tree.*.layouts = null as *WidgetLayout;
+    tree.*.draws = null as *WidgetDrawCmd;
+    tree.*.specs = null as *WidgetSpec;
+    tree.*.capacity = 0;
+    tree.*.draw_capacity = 0;
+    tree.*.live_count = 0;
+    tree.*.spec_count = 0;
+    tree.*.has_tree = 0;
+    tree.*.last_patch_changed = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Staging the desired next tree
+// ---------------------------------------------------------------------------
+
+fn widget_spec_begin(tree: *WidgetTree) i32 {
+    if (tree.*.arena == null as *i8) { return 1; }
+    tree.*.spec_count = 0;
+    return 0;
+}
+
+fn widget_spec_add(tree: *WidgetTree, id: i64, parent_id: i64, kind: WidgetKind, props: WidgetProps) i32 {
+    if (tree.*.arena == null as *i8) { return 1; }
+    if (id == 0) { return 2; }
+    if (tree.*.spec_count >= tree.*.capacity) { return 3; }
+    let i: i32 = tree.*.spec_count;
+    tree.*.specs[i] = WidgetSpec{ .id = id, .parent_id = parent_id, .kind = kind, .props = props };
+    tree.*.spec_count = i + 1;
+    return 0;
+}
+
+fn widget_spec_index(tree: *WidgetTree, id: i64) i32 {
+    let i: i32 = 0;
+    while (i < tree.*.spec_count) {
+        if (tree.*.specs[i].id == id) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn widget_spec_validate(tree: *WidgetTree) i32 {
+    if (tree.*.spec_count <= 0) { return 1; }
+    let roots: i32 = 0;
+    let i: i32 = 0;
+    while (i < tree.*.spec_count) {
+        let spec: WidgetSpec = tree.*.specs[i];
+        if (spec.id == 0) { return 2; }
+        if (spec.parent_id == spec.id) { return 3; }
+
+        let j: i32 = i + 1;
+        while (j < tree.*.spec_count) {
+            if (tree.*.specs[j].id == spec.id) { return 4; }
+            j = j + 1;
+        }
+
+        if (spec.parent_id != 0) {
+            if (widget_spec_index(tree, spec.parent_id) < 0) { return 5; }
+            // Walk the parent chain; a cycle is rejected before any mutation.
+            let cursor: i64 = spec.parent_id;
+            let steps: i32 = 0;
+            while (cursor != 0 && steps <= tree.*.spec_count) {
+                let pi: i32 = widget_spec_index(tree, cursor);
+                if (pi < 0) { break; }
+                cursor = tree.*.specs[pi].parent_id;
+                steps = steps + 1;
+            }
+            if (steps > tree.*.spec_count) { return 6; }
+        } else {
+            roots = roots + 1;
+        }
+        i = i + 1;
+    }
+    if (roots != 1) { return 7; }
+    return 0;
+}
+
+fn widget_fp_mix(h: i64, value: i64) i64 {
+    // Keep each intermediate in 31 bits so checked i64 arithmetic cannot trap.
+    let x: i64 = (h ^ value) & 2147483647;
+    return (x * 31 + 17) & 2147483647;
+}
+
+fn widget_spec_fingerprint(tree: *WidgetTree) i64 {
+    let h: i64 = 17;
+    let i: i32 = 0;
+    while (i < tree.*.spec_count) {
+        let s: WidgetSpec = tree.*.specs[i];
+        h = widget_fp_mix(h, s.id);
+        h = widget_fp_mix(h, s.parent_id);
+        h = widget_fp_mix(h, widget_kind_code(s.kind));
+        h = widget_fp_mix(h, s.props.value);
+        h = widget_fp_mix(h, s.props.text_hash);
+        h = widget_fp_mix(h, s.props.flags);
+        h = widget_fp_mix(h, s.props.width);
+        h = widget_fp_mix(h, s.props.height);
+        i = i + 1;
+    }
+    h = widget_fp_mix(h, tree.*.spec_count as i64);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// Retained-tree patch
+// ---------------------------------------------------------------------------
+
+fn widget_find_node(tree: *WidgetTree, id: i64) i32 {
+    let i: i32 = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 1 && tree.*.nodes[i].id == id) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn widget_alloc_slot(tree: *WidgetTree) i32 {
+    if (tree.*.live_count >= tree.*.capacity) { return 0 - 1; }
+    let i: i32 = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 0) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn widget_apply_state_flags(node: *WidgetNode) void {
+    if (widget_props_disabled(node.*.props) == 1) {
+        node.*.state = WidgetInteractState.disabled;
+        return;
+    }
+    if (node.*.state == WidgetInteractState.disabled) {
+        node.*.state = WidgetInteractState.normal;
+    }
+}
+
+fn widget_rebuild_child_links(tree: *WidgetTree) i32 {
+    let i: i32 = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 1) {
+            tree.*.nodes[i].first_child = 0 - 1;
+            tree.*.nodes[i].next_sibling = 0 - 1;
+            tree.*.nodes[i].child_count = 0;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < tree.*.spec_count) {
+        let spec: WidgetSpec = tree.*.specs[i];
+        let idx: i32 = widget_find_node(tree, spec.id);
+        if (idx < 0) { return 1; }
+        if (spec.parent_id == 0) {
+            tree.*.nodes[idx].parent_id = 0;
+            i = i + 1;
+            continue;
+        }
+        let parent: i32 = widget_find_node(tree, spec.parent_id);
+        if (parent < 0) { return 2; }
+        tree.*.nodes[idx].parent_id = spec.parent_id;
+        if (tree.*.nodes[parent].first_child < 0) {
+            tree.*.nodes[parent].first_child = idx;
+        } else {
+            let last: i32 = tree.*.nodes[parent].first_child;
+            let guard: i32 = 0;
+            while (tree.*.nodes[last].next_sibling >= 0 && guard < tree.*.capacity) {
+                last = tree.*.nodes[last].next_sibling;
+                guard = guard + 1;
+            }
+            tree.*.nodes[last].next_sibling = idx;
+        }
+        tree.*.nodes[parent].child_count = tree.*.nodes[parent].child_count + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The reconciliation operation: descriptors in, retained nodes patched in place.
+// Returns 0 on success/changed, 1 on a true no-op, and negative status on error.
+fn widget_tree_patch(tree: *WidgetTree) i32 {
+    if (tree.*.arena == null as *i8) { return 0 - 1; }
+    let valid: i32 = widget_spec_validate(tree);
+    if (valid != 0) { return 0 - valid; }
+
+    let fingerprint: i64 = widget_spec_fingerprint(tree);
+    if (tree.*.has_tree == 1 && fingerprint == tree.*.fingerprint) {
+        tree.*.last_patch_changed = 0;
+        return 1;
+    }
+
+    let generation: i64 = tree.*.generation + 1;
+    tree.*.generation = generation;
+
+    // Pass 1: reuse by stable id, allocate only genuinely new ids.
+    let i: i32 = 0;
+    while (i < tree.*.spec_count) {
+        let spec: WidgetSpec = tree.*.specs[i];
+        let found: i32 = widget_find_node(tree, spec.id);
+        let idx: i32 = found;
+        if (idx < 0) {
+            let slot: i32 = widget_alloc_slot(tree);
+            if (slot < 0) { return 0 - 8; }
+            tree.*.nodes[slot] = widget_node_zero(spec.id, spec.kind, spec.props);
+            tree.*.nodes[slot].alive = 1;
+            tree.*.nodes[slot].layout = slot;
+            tree.*.nodes[slot].seen_generation = generation;
+            tree.*.live_count = tree.*.live_count + 1;
+            tree.*.allocation_count = tree.*.allocation_count + 1;
+            i = i + 1;
+            continue;
+        }
+
+        // Existing identity: keep interaction state unless the kind changed.
+        if (tree.*.nodes[idx].kind != spec.kind) {
+            tree.*.nodes[idx].state = WidgetInteractState.normal;
+        }
+        tree.*.nodes[idx].kind = spec.kind;
+        tree.*.nodes[idx].props = spec.props;
+        tree.*.nodes[idx].seen_generation = generation;
+        widget_apply_state_flags(&tree.*.nodes[idx]);
+        i = i + 1;
+    }
+
+    // Pass 2: nodes absent from the descriptor set are released exactly once.
+    i = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 1 && tree.*.nodes[i].seen_generation != generation) {
+            tree.*.nodes[i].alive = 0;
+            tree.*.live_count = tree.*.live_count - 1;
+            tree.*.release_count = tree.*.release_count + 1;
+            tree.*.last_released_id = tree.*.nodes[i].id;
+        }
+        i = i + 1;
+    }
+
+    // Pass 3: rebuild parent/child links in descriptor order.
+    let rebuilt: i32 = widget_rebuild_child_links(tree);
+    if (rebuilt != 0) { return 0 - 10 - rebuilt; }
+
+    tree.*.fingerprint = fingerprint;
+    tree.*.has_tree = 1;
+    tree.*.last_patch_changed = 1;
+    tree.*.patch_generation = tree.*.patch_generation + 1;
+    tree.*.patch_count = tree.*.patch_count + 1;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Widget protocol: static behavior table selected by one switch
+// ---------------------------------------------------------------------------
+
+fn widget_default_height(kind: WidgetKind) i64 {
+    switch (kind) {
+        .root => { return 0; }
+        .panel => { return 0; }
+        .label => { return 20; }
+        .button => { return 44; }
+    }
+    return 0;
+}
+
+fn widget_measure_common(node: *WidgetNode, ctx: *WidgetMeasureCtx, kind: WidgetKind) WidgetSize {
+    let w: i64 = node.*.props.width;
+    let h: i64 = node.*.props.height;
+    if (w <= 0) { w = ctx.*.available_w; }
+    if (h <= 0) { h = widget_default_height(kind); }
+    if (w < 0) { w = 0; }
+    if (h < 0) { h = 0; }
+    return WidgetSize{ .w = w, .h = h };
+}
+
+fn widget_measure_root(node: *WidgetNode, ctx: *WidgetMeasureCtx) WidgetSize {
+    return widget_measure_common(node, ctx, WidgetKind.root);
+}
+fn widget_measure_panel(node: *WidgetNode, ctx: *WidgetMeasureCtx) WidgetSize {
+    return widget_measure_common(node, ctx, WidgetKind.panel);
+}
+fn widget_measure_label(node: *WidgetNode, ctx: *WidgetMeasureCtx) WidgetSize {
+    let size: WidgetSize = widget_measure_common(node, ctx, WidgetKind.label);
+    if (node.*.props.width <= 0) {
+        // Deterministic intrinsic width placeholder until core/text.zag lands.
+        size.w = 8 + (node.*.props.text_hash & 255);
+        if (size.w > ctx.*.available_w) { size.w = ctx.*.available_w; }
+    }
+    return size;
+}
+fn widget_measure_button(node: *WidgetNode, ctx: *WidgetMeasureCtx) WidgetSize {
+    let size: WidgetSize = widget_measure_common(node, ctx, WidgetKind.button);
+    if (node.*.props.width <= 0) {
+        size.w = 16 + (node.*.props.text_hash & 255);
+        if (size.w > ctx.*.available_w) { size.w = ctx.*.available_w; }
+    }
+    if (size.h < 44) { size.h = 44; }
+    return size;
+}
+
+fn widget_arrange_common(node: *WidgetNode, layout: *WidgetLayout, x: i64, y: i64, w: i64, h: i64) void {
+    layout.*.x = x;
+    layout.*.y = y;
+    layout.*.w = w;
+    layout.*.h = h;
+    layout.*.arranged = 1;
+    if (node.*.layout >= 0) { layout.*.measured = 1; }
+}
+fn widget_arrange_root(node: *WidgetNode, layout: *WidgetLayout, x: i64, y: i64, w: i64, h: i64) void {
+    widget_arrange_common(node, layout, x, y, w, h);
+}
+fn widget_arrange_panel(node: *WidgetNode, layout: *WidgetLayout, x: i64, y: i64, w: i64, h: i64) void {
+    widget_arrange_common(node, layout, x, y, w, h);
+}
+fn widget_arrange_label(node: *WidgetNode, layout: *WidgetLayout, x: i64, y: i64, w: i64, h: i64) void {
+    widget_arrange_common(node, layout, x, y, w, h);
+}
+fn widget_arrange_button(node: *WidgetNode, layout: *WidgetLayout, x: i64, y: i64, w: i64, h: i64) void {
+    widget_arrange_common(node, layout, x, y, w, h);
+}
+
+fn widget_draw_push(list: *WidgetDrawList, kind: WidgetDrawKind, node: *WidgetNode, layout: *WidgetLayout, arg: i64) i32 {
+    if (list.*.count >= list.*.capacity) {
+        list.*.overflow = 1;
+        return 0;
+    }
+    let i: i32 = list.*.count;
+    list.*.cmds[i] = WidgetDrawCmd{
+        .kind = kind,
+        .node_id = node.*.id,
+        .x = layout.*.x,
+        .y = layout.*.y,
+        .w = layout.*.w,
+        .h = layout.*.h,
+        .arg = arg,
+    };
+    list.*.count = i + 1;
+    return 1;
+}
+
+fn widget_draw_root(node: *WidgetNode, layout: *WidgetLayout, list: *WidgetDrawList) i32 {
+    // Root paints no primitive; it only owns topology.
+    return 0;
+}
+fn widget_draw_panel(node: *WidgetNode, layout: *WidgetLayout, list: *WidgetDrawList) i32 {
+    return widget_draw_push(list, WidgetDrawKind.rect, node, layout, node.*.props.value);
+}
+fn widget_draw_label(node: *WidgetNode, layout: *WidgetLayout, list: *WidgetDrawList) i32 {
+    return widget_draw_push(list, WidgetDrawKind.text, node, layout, node.*.props.text_hash);
+}
+fn widget_draw_button(node: *WidgetNode, layout: *WidgetLayout, list: *WidgetDrawList) i32 {
+    let a: i32 = widget_draw_push(list, WidgetDrawKind.rect, node, layout, node.*.props.value);
+    let b: i32 = widget_draw_push(list, WidgetDrawKind.text, node, layout, node.*.props.text_hash);
+    if (a == 1 && b == 1) { return 2; }
+    return 1;
+}
+
+fn widget_event_none(node: *WidgetNode, event: *WidgetEvent) i32 {
+    return 0;
+}
+fn widget_event_hover(node: *WidgetNode, event: *WidgetEvent) i32 {
+    if (widget_props_disabled(node.*.props) == 1) {
+        node.*.state = WidgetInteractState.disabled;
+        return 0;
+    }
+    switch (event.*.kind) {
+        .pointer_enter => {
+            if (node.*.state != WidgetInteractState.hover && node.*.state != WidgetInteractState.active) {
+                node.*.state = WidgetInteractState.hover;
+                return 1;
+            }
+        }
+        .pointer_leave => {
+            if (node.*.state == WidgetInteractState.hover) {
+                node.*.state = WidgetInteractState.normal;
+                return 1;
+            }
+        }
+        .focus => {
+            if (node.*.state != WidgetInteractState.focused) {
+                node.*.state = WidgetInteractState.focused;
+                return 1;
+            }
+        }
+        .blur => {
+            if (node.*.state == WidgetInteractState.focused) {
+                node.*.state = WidgetInteractState.normal;
+                return 1;
+            }
+        }
+        .pointer_down, .pointer_up => { return 0; }
+    }
+    return 0;
+}
+fn widget_event_button(node: *WidgetNode, event: *WidgetEvent) i32 {
+    if (widget_props_disabled(node.*.props) == 1) {
+        node.*.state = WidgetInteractState.disabled;
+        return 0;
+    }
+    switch (event.*.kind) {
+        .pointer_enter => {
+            if (node.*.state != WidgetInteractState.active && node.*.state != WidgetInteractState.hover) {
+                node.*.state = WidgetInteractState.hover;
+                return 1;
+            }
+        }
+        .pointer_leave => {
+            if (node.*.state == WidgetInteractState.hover) {
+                node.*.state = WidgetInteractState.normal;
+                return 1;
+            }
+        }
+        .pointer_down => {
+            if (node.*.state != WidgetInteractState.active) {
+                node.*.state = WidgetInteractState.active;
+                return 1;
+            }
+        }
+        .pointer_up => {
+            if (node.*.state == WidgetInteractState.active) {
+                node.*.state = WidgetInteractState.hover;
+                return 1;
+            }
+        }
+        .focus => {
+            if (node.*.state != WidgetInteractState.focused) {
+                node.*.state = WidgetInteractState.focused;
+                return 1;
+            }
+        }
+        .blur => {
+            if (node.*.state == WidgetInteractState.focused) {
+                node.*.state = WidgetInteractState.normal;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn widget_behavior_for(kind: WidgetKind) WidgetBehavior {
+    switch (kind) {
+        .root => {
+            return WidgetBehavior{
+                .measure = widget_measure_root,
+                .arrange = widget_arrange_root,
+                .draw = widget_draw_root,
+                .event = widget_event_none,
+            };
+        }
+        .panel => {
+            return WidgetBehavior{
+                .measure = widget_measure_panel,
+                .arrange = widget_arrange_panel,
+                .draw = widget_draw_panel,
+                .event = widget_event_hover,
+            };
+        }
+        .label => {
+            return WidgetBehavior{
+                .measure = widget_measure_label,
+                .arrange = widget_arrange_label,
+                .draw = widget_draw_label,
+                .event = widget_event_none,
+            };
+        }
+        .button => {
+            return WidgetBehavior{
+                .measure = widget_measure_button,
+                .arrange = widget_arrange_button,
+                .draw = widget_draw_button,
+                .event = widget_event_button,
+            };
+        }
+    }
+    return WidgetBehavior{
+        .measure = widget_measure_root,
+        .arrange = widget_arrange_root,
+        .draw = widget_draw_root,
+        .event = widget_event_none,
+    };
+}
+
+fn widget_node_event(node: *WidgetNode, event: *WidgetEvent) i32 {
+    let behavior: WidgetBehavior = widget_behavior_for(node.*.kind);
+    return behavior.event(node, event);
+}
+
+// ---------------------------------------------------------------------------
+// Measure / arrange / draw public surface
+// ---------------------------------------------------------------------------
+
+fn widget_tree_measure(tree: *WidgetTree, available_w: i64, available_h: i64) i32 {
+    if (tree.*.arena == null as *i8) { return 1; }
+    let ctx: WidgetMeasureCtx = WidgetMeasureCtx{ .available_w = available_w, .available_h = available_h };
+    let i: i32 = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 1) {
+            let behavior: WidgetBehavior = widget_behavior_for(tree.*.nodes[i].kind);
+            let size: WidgetSize = behavior.measure(&tree.*.nodes[i], &ctx);
+            tree.*.layouts[i] = widget_layout_zero();
+            tree.*.layouts[i].measured_w = size.w;
+            tree.*.layouts[i].measured_h = size.h;
+            tree.*.layouts[i].measured = 1;
+        }
+        i = i + 1;
+    }
+    tree.*.layout_generation = tree.*.layout_generation + 1;
+    return 0;
+}
+
+fn widget_arrange_subtree(tree: *WidgetTree, idx: i32, x: i64, y: i64, w: i64, h: i64, depth: i32) void {
+    if (idx < 0 || depth > WIDGET_MAX_DEPTH) { return; }
+    let behavior: WidgetBehavior = widget_behavior_for(tree.*.nodes[idx].kind);
+    behavior.arrange(&tree.*.nodes[idx], &tree.*.layouts[idx], x, y, w, h);
+
+    // Provisional vertical stack.  core/layout.zag (W2 item 2) owns real flex;
+    // this only proves that arrange participation is wired and deterministic.
+    let cursor_y: i64 = y;
+    let child: i32 = tree.*.nodes[idx].first_child;
+    let guard: i32 = 0;
+    while (child >= 0 && guard < tree.*.capacity) {
+        let cw: i64 = tree.*.layouts[child].measured_w;
+        let ch: i64 = tree.*.layouts[child].measured_h;
+        if (cw <= 0) { cw = w; }
+        widget_arrange_subtree(tree, child, x, cursor_y, cw, ch, depth + 1);
+        cursor_y = cursor_y + ch;
+        child = tree.*.nodes[child].next_sibling;
+        guard = guard + 1;
+    }
+}
+
+fn widget_tree_arrange(tree: *WidgetTree, x: i64, y: i64, w: i64, h: i64) i32 {
+    if (tree.*.arena == null as *i8) { return 1; }
+    let root: i32 = 0 - 1;
+    let i: i32 = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 1 && tree.*.nodes[i].parent_id == 0) {
+            root = i;
+            i = tree.*.capacity;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (root < 0) { return 2; }
+    widget_arrange_subtree(tree, root, x, y, w, h, 0);
+    return 0;
+}
+
+fn widget_draw_subtree(tree: *WidgetTree, idx: i32, list: *WidgetDrawList, depth: i32) void {
+    if (idx < 0 || depth > WIDGET_MAX_DEPTH) { return; }
+    let behavior: WidgetBehavior = widget_behavior_for(tree.*.nodes[idx].kind);
+    let emitted: i32 = behavior.draw(&tree.*.nodes[idx], &tree.*.layouts[idx], list);
+    let _unused: i32 = emitted;
+    let child: i32 = tree.*.nodes[idx].first_child;
+    let guard: i32 = 0;
+    while (child >= 0 && guard < tree.*.capacity) {
+        widget_draw_subtree(tree, child, list, depth + 1);
+        child = tree.*.nodes[child].next_sibling;
+        guard = guard + 1;
+    }
+}
+
+fn widget_tree_draw(tree: *WidgetTree) i32 {
+    if (tree.*.arena == null as *i8) { return 0 - 1; }
+    let list: WidgetDrawList = WidgetDrawList{
+        .cmds = tree.*.draws,
+        .capacity = tree.*.draw_capacity,
+        .count = 0,
+        .overflow = 0,
+    };
+    let root: i32 = 0 - 1;
+    let i: i32 = 0;
+    while (i < tree.*.capacity) {
+        if (tree.*.nodes[i].alive == 1 && tree.*.nodes[i].parent_id == 0) {
+            root = i;
+            i = tree.*.capacity;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (root < 0) { return 0 - 2; }
+    widget_draw_subtree(tree, root, &list, 0);
+    tree.*.draw_count = list.count;
+    tree.*.draw_overflow = list.overflow;
+    return list.count;
+}

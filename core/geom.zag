@@ -1,0 +1,140 @@
+// core/geom.zag — geometry primitives shared by layout, hit-testing, diff, render.
+//
+// W2 item 0. Pure Zag, no allocation, no host types.
+// Provides: Point, Size, Rect, Edges, Vec2 and helpers used across the core.
+
+pub struct Point {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+pub struct Size {
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+}
+
+pub struct Vec2 {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+pub struct Rect {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+}
+
+pub struct Edges {
+    top: f32 = 0.0,
+    right: f32 = 0.0,
+    bottom: f32 = 0.0,
+    left: f32 = 0.0,
+}
+
+pub fn point(x: f32, y: f32) Point { return Point{ .x = x, .y = y }; }
+pub fn size(w: f32, h: f32) Size { return Size{ .w = w, .h = h }; }
+pub fn vec2(x: f32, y: f32) Vec2 { return Vec2{ .x = x, .y = y }; }
+pub fn rect(x: f32, y: f32, w: f32, h: f32) Rect { return Rect{ .x = x, .y = y, .w = w, .h = h }; }
+pub fn edges(top: f32, right: f32, bottom: f32, left: f32) Edges {
+    return Edges{ .top = top, .right = right, .bottom = bottom, .left = left };
+}
+pub fn edges_all(v: f32) Edges { return Edges{ .top = v, .right = v, .bottom = v, .left = v }; }
+
+pub fn rect_empty(r: Rect) bool { return r.w <= 0.0 or r.h <= 0.0; }
+
+pub fn rect_right(r: Rect) f32 { return r.x + r.w; }
+pub fn rect_bottom(r: Rect) f32 { return r.y + r.h; }
+
+pub fn rect_contains_point(r: Rect, p: Point) bool {
+    if (p.x < r.x) { return false; }
+    if (p.y < r.y) { return false; }
+    if (p.x >= r.x + r.w) { return false; }
+    if (p.y >= r.y + r.h) { return false; }
+    return true;
+}
+
+pub fn rect_contains_rect(outer: Rect, inner: Rect) bool {
+    if (inner.x < outer.x) { return false; }
+    if (inner.y < outer.y) { return false; }
+    if (inner.x + inner.w > outer.x + outer.w) { return false; }
+    if (inner.y + inner.h > outer.y + outer.h) { return false; }
+    return true;
+}
+
+pub fn rect_intersects(a: Rect, b: Rect) bool {
+    if (a.x + a.w <= b.x) { return false; }
+    if (b.x + b.w <= a.x) { return false; }
+    if (a.y + a.h <= b.y) { return false; }
+    if (b.y + b.h <= a.y) { return false; }
+    return true;
+}
+
+pub fn rect_intersect(a: Rect, b: Rect) Rect {
+    let x0: f32 = a.x;
+    if (b.x > x0) { x0 = b.x; }
+    let y0: f32 = a.y;
+    if (b.y > y0) { y0 = b.y; }
+    let x1: f32 = a.x + a.w;
+    let bx1: f32 = b.x + b.w;
+    if (bx1 < x1) { x1 = bx1; }
+    let y1: f32 = a.y + a.h;
+    let by1: f32 = b.y + b.h;
+    if (by1 < y1) { y1 = by1; }
+    let w: f32 = x1 - x0;
+    let h: f32 = y1 - y0;
+    if (w <= 0.0 or h <= 0.0) { return Rect{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 }; }
+    return Rect{ .x = x0, .y = y0, .w = w, .h = h };
+}
+
+pub fn rect_union(a: Rect, b: Rect) Rect {
+    if (a.w <= 0.0 or a.h <= 0.0) { return b; }
+    if (b.w <= 0.0 or b.h <= 0.0) { return a; }
+    let x0: f32 = a.x;
+    if (b.x < x0) { x0 = b.x; }
+    let y0: f32 = a.y;
+    if (b.y < y0) { y0 = b.y; }
+    let ax1: f32 = a.x + a.w;
+    let ay1: f32 = a.y + a.h;
+    let bx1: f32 = b.x + b.w;
+    let by1: f32 = b.y + b.h;
+    let x1: f32 = ax1;
+    if (bx1 > x1) { x1 = bx1; }
+    let y1: f32 = ay1;
+    if (by1 > y1) { y1 = by1; }
+    return Rect{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+pub fn rect_inflate(r: Rect, dx: f32, dy: f32) Rect {
+    return Rect{ .x = r.x - dx, .y = r.y - dy, .w = r.w + dx + dx, .h = r.h + dy + dy };
+}
+
+pub fn rect_inset(r: Rect, e: Edges) Rect {
+    let nx: f32 = r.x + e.left;
+    let ny: f32 = r.y + e.top;
+    let nw: f32 = r.w - e.left - e.right;
+    let nh: f32 = r.h - e.top - e.bottom;
+    let w: f32 = nw;
+    if (w < 0.0) { w = 0.0; }
+    let h: f32 = nh;
+    if (h < 0.0) { h = 0.0; }
+    return Rect{ .x = nx, .y = ny, .w = w, .h = h };
+}
+
+pub fn rect_offset(r: Rect, dx: f32, dy: f32) Rect {
+    return Rect{ .x = r.x + dx, .y = r.y + dy, .w = r.w, .h = r.h };
+}
+
+pub fn vec2_add(a: Vec2, b: Vec2) Vec2 { return Vec2{ .x = a.x + b.x, .y = a.y + b.y }; }
+pub fn vec2_sub(a: Vec2, b: Vec2) Vec2 { return Vec2{ .x = a.x - b.x, .y = a.y - b.y }; }
+pub fn vec2_scale(a: Vec2, s: f32) Vec2 { return Vec2{ .x = a.x * s, .y = a.y * s }; }
+pub fn vec2_len_sq(a: Vec2) f32 { return a.x * a.x + a.y * a.y; }
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) f32 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+pub fn min_f32(a: f32, b: f32) f32 { if (a < b) { return a; } return b; }
+pub fn max_f32(a: f32, b: f32) f32 { if (a > b) { return a; } return b; }

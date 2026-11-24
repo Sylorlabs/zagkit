@@ -1,0 +1,204 @@
+// render/draw.zag — the 2D primitives the material layer composes with.
+//
+// W3 item 6. Every primitive is anti-aliased from a distance field, so a shape
+// filled here has the same clean edge a material's lens does; nothing in the
+// toolkit draws a jaggy rectangle. Colours are linear-light and are *not*
+// clamped, because these primitives are also used to paint emissive content
+// (glows, chart bars at 3x brightness) that the tone mapper is meant to see.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+
+// Local copy of the rounded-rectangle distance so this module does not depend
+// on render/sdf.zag (which the material layer owns).
+fn sdf_box(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, px: f64, py: f64) f64 {
+    let rr: f64 = m.clamp_d(r, 0.0, m.min_d(hw, hh));
+    let qx: f64 = m.abs_d(px - cx) - (hw - rr);
+    let qy: f64 = m.abs_d(py - cy) - (hh - rr);
+    let mx: f64 = m.max_d(qx, 0.0);
+    let my: f64 = m.max_d(qy, 0.0);
+    return m.len2_fast(mx, my) + m.min_d(m.max_d(qx, qy), 0.0) - rr;
+}
+
+pub fn fill_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                radius: f64, c: m.V3, a: f64) void {
+    let x0: i32 = m.floor_d(x) as i32;
+    let x1: i32 = m.ceil_d(x + w) as i32;
+    let y0: i32 = m.floor_d(y) as i32;
+    let y1: i32 = m.ceil_d(y + h) as i32;
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    let hw: f64 = w * 0.5;
+    let hh: f64 = h * 0.5;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let sd0: f64 = sdf_box(cx, cy, hw, hh, radius, fx, fy);
+            let cov: f64 = m.saturate(0.5 - sd0);
+            if (cov > 0.0) {
+                let a2: f64 = a * cov;
+                hdr.fb_blend(fb, px, py, c, a2);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+pub fn fill_circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
+                   c: m.V3, a: f64) void {
+    let x0: i32 = m.floor_d(cx - r) as i32;
+    let x1: i32 = m.ceil_d(cx + r) as i32;
+    let y0: i32 = m.floor_d(cy - r) as i32;
+    let y1: i32 = m.ceil_d(cy + r) as i32;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = m.len2_fast(fx - cx, fy - cy) - r;
+            let cov: f64 = m.saturate(0.5 - d);
+            if (cov > 0.0) {
+                let a2: f64 = a * cov;
+                hdr.fb_blend(fb, px, py, c, a2);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// Vertical gradient fill inside a rounded box. `gamma` warps the ramp: 1.0 is
+// linear, >1 keeps the colour near the top longer (the "vignette" look).
+pub fn vgrad_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                 radius: f64, top: m.V3, bottom: m.V3, a: f64, gamma: f64) void {
+    let x0: i32 = m.floor_d(x) as i32;
+    let x1: i32 = m.ceil_d(x + w) as i32;
+    let y0: i32 = m.floor_d(y) as i32;
+    let y1: i32 = m.ceil_d(y + h) as i32;
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    let hw: f64 = w * 0.5;
+    let hh: f64 = h * 0.5;
+    let py: i32 = y0;
+    while (py < y1) {
+        let fx: f64 = 0.0;
+        let _un: f64 = fx;
+        let ty: f64 = m.saturate((((py as f64) + 0.5) - y) / h);
+        let t: f64 = m.pow_d(ty, gamma);
+        let cr: f64 = m.mix_d(top.x, bottom.x, t);
+        let cg: f64 = m.mix_d(top.y, bottom.y, t);
+        let cb: f64 = m.mix_d(top.z, bottom.z, t);
+        let px: i32 = x0;
+        while (px < x1) {
+            let fxp: f64 = (px as f64) + 0.5;
+            let fyp: f64 = (py as f64) + 0.5;
+            let d: f64 = sdf_box(cx, cy, hw, hh, radius, fxp, fyp);
+            let cov: f64 = m.saturate(0.5 - d);
+            if (cov > 0.0) {
+                let a2: f64 = a * cov;
+                let col: m.V3 = m.v3(cr, cg, cb);
+                hdr.fb_blend(fb, px, py, col, a2);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// Radial glow added on top: `falloff` 1 = linear, 3 = tight. Values may exceed
+// 1.0 on purpose; the tone mapper decides what clips.
+pub fn glow(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64, c: m.V3,
+            gain: f64, falloff: f64) void {
+    let x0: i32 = m.floor_d(cx - r) as i32;
+    let x1: i32 = m.ceil_d(cx + r) as i32;
+    let y0: i32 = m.floor_d(cy - r) as i32;
+    let y1: i32 = m.ceil_d(cy + r) as i32;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = m.len2_fast(fx - cx, fy - cy) / r;
+            if (d < 1.0) {
+                let t: f64 = m.pow_d(1.0 - d, falloff);
+                hdr.fb_add(fb, px, py, c, gain * t);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// A capsule (thick line segment) — used for rules, ticks and stripes.
+pub fn capsule(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, bx: f64, by: f64,
+               radius: f64, c: m.V3, a: f64) void {
+    let lo_x: f64 = m.min_d(ax, bx) - radius;
+    let hi_x: f64 = m.max_d(ax, bx) + radius;
+    let lo_y: f64 = m.min_d(ay, by) - radius;
+    let hi_y: f64 = m.max_d(ay, by) + radius;
+    let x0: i32 = m.floor_d(lo_x) as i32;
+    let x1: i32 = m.ceil_d(hi_x) as i32;
+    let y0: i32 = m.floor_d(lo_y) as i32;
+    let y1: i32 = m.ceil_d(hi_y) as i32;
+    let ex: f64 = bx - ax;
+    let ey: f64 = by - ay;
+    let len2: f64 = ex * ex + ey * ey;
+    let safe: f64 = m.max_d(len2, 1e-9);
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let t: f64 = m.saturate(((fx - ax) * ex + (fy - ay) * ey) / safe);
+            let qx: f64 = fx - (ax + ex * t);
+            let qy: f64 = fy - (ay + ey * t);
+            let d: f64 = m.len2_fast(qx, qy) - radius;
+            let cov: f64 = m.saturate(0.5 - d);
+            if (cov > 0.0) {
+                let a2: f64 = a * cov;
+                hdr.fb_blend(fb, px, py, c, a2);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// Horizontal gradient fill in a rounded box: chart faces, shelves, media strips.
+pub fn hgrad_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                 radius: f64, left: m.V3, right: m.V3, a: f64) void {
+    let x0: i32 = m.floor_d(x) as i32;
+    let x1: i32 = m.ceil_d(x + w) as i32;
+    let y0: i32 = m.floor_d(y) as i32;
+    let y1: i32 = m.ceil_d(y + h) as i32;
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let t: f64 = m.saturate((((px as f64) + 0.5) - x) / w);
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = sdf_box(cx, cy, w * 0.5, h * 0.5, radius, fx, fy);
+            let cov: f64 = m.saturate(0.5 - d);
+            if (cov > 0.0) {
+                let col: m.V3 = m.v3(m.mix_d(left.x, right.x, t),
+                                     m.mix_d(left.y, right.y, t),
+                                     m.mix_d(left.z, right.z, t));
+                let a2: f64 = a * cov;
+                hdr.fb_blend(fb, px, py, col, a2);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}

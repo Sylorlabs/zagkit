@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PrismStudio shell — spec and rebuild</title>
+<style>
+  html,body{background:transparent}
+  body{margin:0;font-family:var(--font-sans);color:var(--foreground);-webkit-font-smoothing:antialiased}
+  .lead{font-size:13.5px;line-height:1.55;color:var(--muted-foreground);margin:0 0 16px;max-width:66ch}
+  .lead b{color:var(--foreground);font-weight:600}
+  h2{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted-foreground);
+    font-weight:600;margin:20px 0 8px}
+  img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid var(--border);background:var(--card)}
+  .cap{font-size:11.5px;line-height:1.45;color:var(--muted-foreground);margin:6px 0 14px}
+  .cap b{color:var(--foreground);font-weight:600}
+  table{width:100%;border-collapse:collapse;font-size:11.5px;line-height:1.45}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+  th{font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted-foreground);font-weight:600}
+  td:first-child{color:var(--foreground);white-space:nowrap;font-family:var(--font-mono);font-size:11px}
+  td:last-child{color:var(--muted-foreground)}
+  .src{font-family:var(--font-mono);font-size:10px;color:var(--muted-foreground);white-space:nowrap}
+  ul{margin:0;padding-left:18px;font-size:12px;line-height:1.5;color:var(--muted-foreground)}
+  li{margin:0 0 4px}
+  li b{color:var(--foreground);font-weight:600}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  @media (max-width:620px){ .two{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+
+<p class="lead">
+  I stopped inventing the look and measured it instead. Three sources set the rules below: Apple's
+  HIG on materials, Blender's own interface guidelines, and Blender 3.0's actual layout — 660 rows of
+  professional tool UI are a better teacher than my taste. The result is <b>prismstudio-shell.html</b>:
+  a dense, flat, keyboard-first workbench where the only material on screen is the command palette.
+</p>
+
+<h2>Rules taken from the references, not from me</h2>
+<table>
+  <tr><th>Decision</th><th>Source</th><th>Applied as</th></tr>
+  <tr><td>Glass only on floating chrome</td><td class="src">Apple HIG · Materials</td>
+      <td>"Don't use Liquid Glass in the content layer." So: content panels are flat; only the command
+      palette blurs, over a 55% scrim, for one live layer.</td></tr>
+  <tr><td>Row rhythm 22 px</td><td class="src">Blender 3.0, measured</td>
+      <td>Menu 28, toolbar 26, rows 22, panel headers 24, status 22. Density is the interface.</td></tr>
+  <tr><td>Flat regions, 1 px hairlines</td><td class="src">Blender 3.0</td>
+      <td>Zero card shadows in the working area. Separation comes from a 1 px line and one background step.</td></tr>
+  <tr><td>One accent</td><td class="src">Blender 3.0 · Primer</td>
+      <td>Blue only for selection, focus and active state. Component colours are matte, low-chroma materials.</td></tr>
+  <tr><td>Calm interaction</td><td class="src">Blender HIG · Best practices</td>
+      <td>Hover is a 4% surface lift, not a glow. No popping, no colour jumps on hover.</td></tr>
+  <tr><td>Weight over colour</td><td class="src">Primer · Typography</td>
+      <td>Hierarchy from size and weight (10 / 11 / 12 px, 400–600). No decorative uppercase except region headers.</td></tr>
+  <tr><td>Numbers are data</td><td class="src">Blender 3.0</td>
+      <td>Every field is mono, tabular, right-aligned, unit-bearing, and scrubbable.</td></tr>
+  <tr><td>No blocking dialogs</td><td class="src">Blender HIG · Paradigms</td>
+      <td>Panels subdivide rather than overlap; the palette is dismissible and never traps focus.</td></tr>
+</table>
+
+<h2>The rebuild</h2>
+<img src="shots-shell/main.jpg" alt="PrismStudio workbench shell">
+<p class="cap">
+  <b>Workbench.</b> Library (create) → viewport (work) → outliner and properties (inspect), timeline
+  and one status bar. Selection is an accent outline in 3D plus an accent-barred row in the tree; it is
+  the same selection everywhere. The scene is real GPU lighting with a PCF shadow map, rendered from
+  the muted material palette rather than candy colours.
+</p>
+
+<div class="two">
+  <div>
+    <img src="shots-shell/palette.jpg" alt="Command palette over a dimmed workbench">
+    <p class="cap"><b>The one material.</b> Backdrop blur, a 55% dimming layer, and nothing else on
+    screen is translucent. That is the entire justification for having a glass implementation.</p>
+  </div>
+  <div>
+    <img src="shots-shell/wire.jpg" alt="Wireframe shading mode">
+    <p class="cap"><b>Modes, not decorations.</b> Wire / Solid / X-ray live where a tool puts them —
+    in the viewport header — and change what the renderer does, not what the theme looks like.</p>
+  </div>
+</div>
+
+<h2>What I removed, and why it was slop</h2>
+<div class="two">
+  <ul>
+    <li><b>Gradient blob backdrops.</b> Decoration standing in for content. Real tools put content behind glass.</li>
+    <li><b>Rainbow category pills.</b> Colour carrying no meaning is noise; one accent carries state.</li>
+    <li><b>Card shadows on content.</b> Shadows mean elevation. A panel that sits in the layout is not raised.</li>
+    <li><b>Glass on a content panel.</b> Apple forbids it explicitly; it was also the least legible choice.</li>
+  </ul>
+  <ul>
+    <li><b>30–40 px rows with 14 px body.</b> A tool at that density shows a third of the information a pro needs.</li>
+    <li><b>Uppercase micro-labels everywhere.</b> When everything is emphasised, nothing is.</li>
+    <li><b>Emoji-grade iconography.</b> One set, 16 px, 1.4 stroke, currentColor, on a 16 px grid.</li>
+    <li><b>Invented content.</b> Real part names, real units, real wavelengths, real frame timing.</li>
+  </ul>
+</div>
+
+</body>
+</html>

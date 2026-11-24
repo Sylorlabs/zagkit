@@ -1,0 +1,231 @@
+// host/vulkan.zag — Vulkan support, to the limit of what this toolchain allows.
+//
+// W5. The second GPU backend. Read the STATUS section before assuming it
+// dispatches; it does not, and the reason is precise rather than mysterious.
+//
+// STATUS
+// ------
+//   * The glass material exists as GLSL compute (`render/vulkan/glass.comp`) and
+//     compiles to SPIR-V with `glslc` (verified: 17,576 bytes).
+//   * That SPIR-V is embedded (`render/vulkan/glass_spv.zag`).
+//   * The loader is found and its entry points are resolved by name — this
+//     module does that and reports it.
+//   * **Invocations are impossible on this toolchain, for two independent
+//     reasons:**
+//
+//       1. `@fnPtr` — the only way to call a function obtained from `dlsym` —
+//          is not implemented by the backend:
+//              arm64: unsupported builtin: @fnPtr
+//       2. Declaring `vkCreateInstance` and friends as `extern fn` and linking
+//          libvulkan directly is rejected as well: the `--dynamic` import
+//          allowlist covers specific audited families (libSystem, Metal,
+//          libobjc, Core*, AppKit via trampolines) and `vk*` is not in it.
+//
+//     So the loader can be probed, and its symbols located, but nothing can be
+//     called through it. That is a compiler gap, not a design choice, and it is
+//     the one thing standing between this file and a working Vulkan backend.
+//
+// WHY THIS FILE IS STILL WORTH HAVING
+// -----------------------------------
+// Everything except the call is done: the shader, the SPIR-V, the parameter
+// layout (shared with Metal, written by `render/gpu_glass.zag`), and the symbol
+// table. When `@fnPtr` lands — or when a `vk*` extern is admitted — the missing
+// piece is a handful of struct layouts, all of which are documented in
+// docs/w5/README.md with their offsets.
+
+@import("std:rt")
+
+extern fn dlopen(path: @borrows *u8, mode: i32) *u8 @cabi;
+extern fn dlsym(handle: @borrows *u8, name: @borrows *u8) *u8 @cabi;
+extern fn dlclose(handle: @borrows *u8) i32 @cabi;
+
+fn nil() *u8 { return null as *u8; }
+
+pub fn ok() i32 { return 0; }
+pub fn err_no_loader() i32 { return 0 - 600; }
+pub fn err_no_symbols() i32 { return 0 - 601; }
+pub fn err_cannot_invoke() i32 { return 0 - 602; }
+
+// The entry points a compute-only backend needs, in the order the docs list
+// them. Kept as one table so `probe` can report exactly what resolved.
+fn entrypoint_count() i32 { return 20; }
+
+fn entrypoint(i: i32) []u8 {
+    if (i == 0) { return "vkCreateInstance"; }
+    if (i == 1) { return "vkDestroyInstance"; }
+    if (i == 2) { return "vkEnumeratePhysicalDevices"; }
+    if (i == 3) { return "vkGetPhysicalDeviceProperties"; }
+    if (i == 4) { return "vkGetPhysicalDeviceQueueFamilyProperties"; }
+    if (i == 5) { return "vkCreateDevice"; }
+    if (i == 6) { return "vkDestroyDevice"; }
+    if (i == 7) { return "vkGetDeviceQueue"; }
+    if (i == 8) { return "vkCreateBuffer"; }
+    if (i == 9) { return "vkGetBufferMemoryRequirements"; }
+    if (i == 10) { return "vkAllocateMemory"; }
+    if (i == 11) { return "vkBindBufferMemory"; }
+    if (i == 12) { return "vkMapMemory"; }
+    if (i == 13) { return "vkCreateShaderModule"; }
+    if (i == 14) { return "vkCreateDescriptorSetLayout"; }
+    if (i == 15) { return "vkCreatePipelineLayout"; }
+    if (i == 16) { return "vkCreateComputePipelines"; }
+    if (i == 17) { return "vkCmdDispatch"; }
+    if (i == 18) { return "vkQueueSubmit"; }
+    if (i == 19) { return "vkQueueWaitIdle"; }
+    return "";
+}
+
+pub struct Support {
+    // 1 when a Vulkan loader dylib was found.
+    loader: i32,
+    // How many of the entry points above resolved to a non-null address.
+    symbols: i32,
+    symbols_wanted: i32,
+    // 1 when invocation is possible. Always 0 on this toolchain; see the header.
+    invokable: i32,
+    // Why not: err_cannot_invoke() (compiler gap) or err_no_loader().
+    reason: i32,
+}
+
+fn cstr(src: @borrows []u8, dst: @borrows_mut *u8) void {
+    let i: i32 = 0;
+    while (i < src.len) { dst[i] = src[i]; i = i + 1; }
+    dst[i] = 0;
+}
+
+// Probe the loader and resolve every entry point by name. Resolution is the
+// furthest this toolchain can go: calling through a resolved pointer is what
+// `@fnPtr` would provide, and it does not exist here.
+pub fn probe() Support {
+    let path: *u8 = _zag_malloc(192) as *u8;
+    let name: *u8 = _zag_malloc(96) as *u8;
+    cstr("libvulkan.dylib", path);
+
+    // Search order: the bare name (honours DYLD_LIBRARY_PATH), then the two
+    // Homebrew prefixes, then the versioned soname instal
+    // puts on the loader search path.
+    let lib: *u8 = nil();
+    unsafe {
+        lib = dlopen(path, 2);          // RTLD_NOW
+        if (lib == nil()) {
+            cstr("/opt/homebrew/lib/libvulkan.dylib", path);
+            lib = dlopen(path, 2);
+        }
+        if (lib == nil()) {
+            cstr("/usr/local/lib/libvulkan.dylib", path);
+            lib = dlopen(path, 2);
+        }
+        if (lib == nil()) {
+            cstr("libvulkan.1.dylib", path);
+            lib = dlopen(path, 2);
+        }
+    }
+
+    let found: i32 = 0;
+    if (lib != nil()) {
+        let i: i32 = 0;
+        while (i < entrypoint_count()) {
+            cstr(entrypoint(i), name);
+            let p: *u8 = nil();
+            unsafe {
+                p = dlsym(lib, name);
+            }
+            if (p != nil()) { found = found + 1; }
+            i = i + 1;
+        }
+        unsafe {
+            let _r: i32 = dlclose(lib);
+        }
+    }
+
+    let loader: i32 = 0;
+    if (lib != nil()) { loader = 1; }
+    let reason: i32 = err_cannot_invoke();
+    if (loader == 0) { reason = err_no_loader(); }
+
+    _zag_free(name as *i8);
+    _zag_free(path as *i8);
+    return Support{
+        .loader = loader, .symbols = found, .symbols_wanted = entrypoint_count(),
+        .invokable = err_cannot_invoke() == 0, .reason = reason,
+    };
+}
+
+// Human-readable one-liner for a capability report.
+pub fn describe(s: @borrows *Support, out: @borrows_mut *u8, cap: i32) i32 {
+    return describe_at(s, out, 0, cap);
+}
+
+// Append the description starting at `base`, so a caller can build a longer
+// report without two writers fighting over offset zero.
+pub fn describe_at(s: @borrows *Support, out: @borrows_mut *u8, base: i32,
+                   cap: i32) i32 {
+    if (s.*.loader == 0) {
+        let msg: []u8 = "vulkan: no loader";
+        let n: i32 = msg.len;
+        if (base + n < cap) {
+            let i: i32 = 0;
+            while (i < n) { out[base + i] = msg[i]; i = i + 1; }
+            out[base + n] = 0;
+            return base + n;
+        }
+        return base;
+    }
+    let i: i32 = base;
+    // "vulkan: loader, N/20 symbols, invocation blocked (@fnPtr)"
+    let pre: []u8 = "vulkan: loader, ";
+    let post: []u8 = "/20 symbols, invocation blocked (no @fnPtr)";
+    while (i < pre.len + base && base < cap - 1) { out[i] = pre[i - base]; i = i + 1; }
+    let v: i32 = s.*.symbols;
+    if (v >= 10) {
+        if (i < cap - 1) { out[i] = (48 + v / 10) as u8; i = i + 1; }
+        if (i < cap - 1) { out[i] = (48 + v - (v / 10) * 10) as u8; i = i + 1; }
+    } else {
+        if (i < cap - 1) { out[i] = (48 + v) as u8; i = i + 1; }
+    }
+    let j: i32 = 0;
+    while (j < post.len && i < cap - 1) { out[i] = post[j]; i = i + 1; j = j + 1; }
+    out[i] = 0;
+    return i;
+}
+
+// ── what a complete backend needs ─────────────────────────────────────────
+//
+// Recorded so the remaining work is a checklist rather than an investigation.
+// Offsets are for arm64 from /opt/homebrew/include/vulkan; every struct is built
+// as a byte buffer (typed element stores are broken on this backend — see
+// docs/w4/README.md).
+//
+//   VkApplicationInfo            48 B   sType@0 pNext@8 appName@16 appVer@24
+//                                       engineName@32 engineVer@40 apiVer@44
+//   VkInstanceCreateInfo         64 B   sType@0 pNext@8 flags@16 appInfo@24
+//                                       layerCount@32 ppLayers@40 extCount@48 ppExts@56
+//   VkDeviceQueueCreateInfo      40 B   sType@0 pNext@8 flags@16 family@20
+//                                       count@24 priorities@32
+//   VkDeviceCreateInfo           72 B   ... queues@24 layers@40 exts@56 features@64
+//   VkBufferCreateInfo           56 B   sType@0 pNext@8 flags@16 size@24 usage@32
+//                                       sharing@36 familyCount@40 families@48
+//   VkMemoryAllocateInfo         32 B   sType@0 pNext@8 size@16 typeIndex@24
+//   VkMemoryRequirements         24 B   size@0 alignment@8 typeBits@16
+//   VkShaderModuleCreateInfo     40 B   sType@0 pNext@8 flags@16 codeSize@24 code@32
+//   VkComputePipelineCreateInfo  96 B   sType@0 pNext@8 flags@16 stage@24 layout@72
+//   VkDescriptorSetLayoutBinding 24 B   binding@0 type@4 count@8 stages@12 samplers@16
+//   VkWriteDescriptorSet         64 B   sType@0 pNext@8 set@16 binding@24
+//                                       arrayElem@28 count@32 type@36
+//                                       imageInfo@40 bufferInfo@48 texelView@56
+//   VkDescriptorBufferInfo       24 B   buffer@0 offset@8 range@16
+//
+// Descriptor type for a storage buffer is 7; buffer usage STORAGE_BUFFER is 0x20;
+// shader stage COMPUTE is 0x20; sType values: APPLICATION_INFO 0,
+// INSTANCE_CREATE_INFO 1, DEVICE_QUEUE_CREATE_INFO 2, DEVICE_CREATE_INFO 3,
+// SUBMIT_INFO 4, MEMORY_ALLOCATE_INFO 5, BUFFER_CREATE_INFO 12,
+// SHADER_MODULE_CREATE_INFO 16, DESCRIPTOR_SET_LAYOUT_CREATE_INFO 20,
+// DESCRIPTOR_SET_ALLOCATE_INFO 21, DESCRIPTOR_POOL_CREATE_INFO 22,
+// WRITE_DESCRIPTOR_SET 23, COMMAND_POOL_CREATE_INFO 25,
+// COMPUTE_PIPELINE_CREATE_INFO 29, PIPELINE_LAYOUT_CREATE_INFO 30,
+// COMMAND_BUFFER_ALLOCATE_INFO 40, COMMAND_BUFFER_BEGIN_INFO 42.
+//
+// Order of operations: instance -> physical device -> queue family with
+// COMPUTE (0x2) -> device+queue -> three host-visible coherent storage buffers
+// (backdrop, output, params) -> descriptor set with three bindings -> pipeline
+// from the embedded SPIR-V -> command buffer: bind pipeline, bind set, dispatch
+// (ow, oh, 1), submit, wait, read the output buffer.

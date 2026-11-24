@@ -1,0 +1,113 @@
+// core/color.zag — color utilities for Zagkit.
+//
+// W2 item 1. Pure Zag, no allocation, no host types.
+// RGBA in straight-alpha f32 [0..1] unless noted. Premultiply helpers included.
+
+pub struct Rgba {
+    r: f32 = 0.0,
+    g: f32 = 0.0,
+    b: f32 = 0.0,
+    a: f32 = 1.0,
+}
+
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) Rgba {
+    return Rgba{ .r = r, .g = g, .b = b, .a = a };
+}
+
+pub fn rgb(r: f32, g: f32, b: f32) Rgba {
+    return Rgba{ .r = r, .g = g, .b = b, .a = 1.0 };
+}
+
+pub fn clamp01(v: f32) f32 {
+    if (v < 0.0) { return 0.0; }
+    if (v > 1.0) { return 1.0; }
+    return v;
+}
+
+pub fn clamp_rgba(c: Rgba) Rgba {
+    return Rgba{ .r = clamp01(c.r), .g = clamp01(c.g), .b = clamp01(c.b), .a = clamp01(c.a) };
+}
+
+pub fn premultiply(c: Rgba) Rgba {
+    let a: f32 = clamp01(c.a);
+    return Rgba{ .r = c.r * a, .g = c.g * a, .b = c.b * a, .a = a };
+}
+
+pub fn unpremultiply(c: Rgba) Rgba {
+    if (c.a <= 0.0) { return Rgba{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 0.0 }; }
+    if (c.a >= 1.0) { return c; }
+    return Rgba{ .r = c.r / c.a, .g = c.g / c.a, .b = c.b / c.a, .a = c.a };
+}
+
+// Porter-Duff source-over: src over dst, both straight-alpha inputs.
+pub fn blend_over(src: Rgba, dst: Rgba) Rgba {
+    let sa: f32 = clamp01(src.a);
+    let da: f32 = clamp01(dst.a);
+    let out_a: f32 = sa + da * (1.0 - sa);
+    if (out_a <= 0.0) { return Rgba{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 0.0 }; }
+    let out_r: f32 = (src.r * sa + dst.r * da * (1.0 - sa)) / out_a;
+    let out_g: f32 = (src.g * sa + dst.g * da * (1.0 - sa)) / out_a;
+    let out_b: f32 = (src.b * sa + dst.b * da * (1.0 - sa)) / out_a;
+    return Rgba{ .r = out_r, .g = out_g, .b = out_b, .a = out_a };
+}
+
+pub fn lerp(a: f32, b: f32, t: f32) f32 { return a + (b - a) * t; }
+
+pub fn lerp_rgba(a: Rgba, b: Rgba, t: f32) Rgba {
+    return Rgba{
+        .r = lerp(a.r, b.r, t),
+        .g = lerp(a.g, b.g, t),
+        .b = lerp(a.b, b.b, t),
+        .a = lerp(a.a, b.a, t),
+    };
+}
+
+fn srgb_to_linear_component(c: f32) f32 {
+    if (c <= 0.04045) { return c / 12.92; }
+    // Approximation: ((c + 0.055) / 1.055) ^ 2.4 without pow; use polynomial-ish steps
+    let x: f32 = (c + 0.055) / 1.055;
+    let x2: f32 = x * x;
+    let x4: f32 = x2 * x2;
+    // x^2.4 = x^2 * x^0.4; approximate x^0.4 via sqrt chain: x^0.5*x^-0.1 rough -> use x^2 * (0.6 + 0.4*x) as cheap approx
+    // Better: x^2.4 ~ x2 * (x2 * 0.2 + x * 0.8) is rough; but easier to use a reasonable approximation
+    // Use (x^2 * x^0.4) approximated as x2 * (0.85*x2 + 0.15) blended - not exact but monotonic.
+    // For better accuracy: x^2.4 = exp(2.4*ln(x)) not available. Use iterative: x^2 * x^(0.4)
+    // Approx x^0.4 ~ 1 - 0.6*(1-x) for x near 1; instead do: x2*x*x^(-0.6) complicated.
+    // Practical: piecewise is overkill; use (x*x)*(x*0.4 + 0.6*x2? no). Simpler: x2 * pow_approx
+    // Fallback: use standard approximate: ((c+0.055)/1.055)^2 * ((c+0.055)/1.055)^0.4 ~ x2 * (0.5 + 0.5*x)
+    return x2 * (0.5 + 0.5 * x);
+}
+
+// Relative luminance per WCAG (approximate sRGB linearization).
+pub fn luminance(c: Rgba) f32 {
+    let r: f32 = srgb_to_linear_component(clamp01(c.r));
+    let g: f32 = srgb_to_linear_component(clamp01(c.g));
+    let b: f32 = srgb_to_linear_component(clamp01(c.b));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+pub fn contrast_ratio(a: Rgba, b: Rgba) f32 {
+    let la: f32 = luminance(a);
+    let lb: f32 = luminance(b);
+    let hi: f32 = la;
+    let lo: f32 = lb;
+    if (lb > hi) { hi = lb; lo = la; }
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+pub fn to_u8(v: f32) i32 {
+    let x: f32 = clamp01(v) * 255.0 + 0.5;
+    let i: i32 = x as i32;
+    if (i < 0) { return 0; }
+    if (i > 255) { return 255; }
+    return i;
+}
+
+pub fn from_u8(r: i32, g: i32, b: i32, a: i32) Rgba {
+    return Rgba{
+        .r = (r as f32) / 255.0,
+        .g = (g as f32) / 255.0,
+        .b = (b as f32) / 255.0,
+        .a = (a as f32) / 255.0,
+    };
+}

@@ -1,0 +1,397 @@
+// host/macos.zag — a real AppKit window, from Zag.
+//
+// W4 item 3. This is the presentation half of the backend: one window, one
+// layer, and a polled input state. It is what turns the toolkit from a renderer
+// into an application.
+//
+// HOW THE TWO COMPILER GAPS WERE CLOSED
+// -------------------------------------
+// 1. `objc_msgSend_f64x2` / `_f64x4` are audited by the compiler but have no
+//    symbol in libobjc, so the `--dynamic` link failed. `host/trampolines.s`
+//    defines them as one-instruction tail branches to `objc_msgSend` — on arm64
+//    the float arguments already arrive in v0..v3 exactly as a real send
+//    expects. Link `host/trampolines.o` alongside any target that needs a
+//    window. (See tools/build_host.sh.)
+// 2. `sel_registerName` does not copy every name: for selectors it has not seen
+//    before it keeps the pointer you passed. Freeing that name buffer leaves a
+//    dangling selector, and the symptom is a *wrong* one —
+//    `-[NSWindow setFrame:]: unrecognized selector` for a correctly spelled
+//    selector. All names therefore live in one arena owned by the host.
+//
+// WHY POLLING AND NOT AN EVENT LOOP
+// ---------------------------------
+// The usual path is `nextEventMatchingMask:untilDate:inMode:dequeue:` driven by
+// `NSApplication run`, but that needs a delegate class and a run-loop mode
+// string, both of which are more Objective-C surface than the toolkit can reach.
+// `+[NSEvent mouseLocation]` and `+[NSEvent pressedMouseButtons]` are class
+// methods taking no arguments, so the pointer-only send shape covers them
+// exactly. At 60 Hz the difference from a real event queue is under one frame
+// of latency, and the input state is the same shape `ui.ctx_begin` already
+// takes — which is the important part: the widget layer cannot tell the
+// difference.
+//
+// PRESENTATION
+// ------------
+// Frames are written into a persistent CGBitmapContext and handed to a CALayer
+// via `setContents:` with a CGImage made from that context. Wrapping the buffer
+// in a CGImage rather than calling `CGImageCreate` keeps the whole path on
+// functions already proven in `render/text.zag`.
+
+@import("std:rt")
+
+extern fn objc_getClass(name: @borrows *u8) *u8 @cabi;
+extern fn sel_registerName(name: @borrows *u8) *u8 @cabi;
+extern fn objc_msgSend(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8,
+                       a3: @borrows *u8, a4: @borrows *u8, a5: @borrows *u8,
+                       a6: @borrows *u8, a7: @borrows *u8) *u8 @cabi;
+extern fn objc_msgSend_f64x2(r: @borrows *u8, s: @borrows *u8,
+                             a: f64, b: f64) *u8 @cabi;
+extern fn objc_msgSend_f64x4(r: @borrows *u8, s: @borrows *u8,
+                             a: f64, b: f64, c: f64, d: f64) *u8 @cabi;
+extern fn CGColorSpaceCreateDeviceRGB() *u8 @cabi;
+extern fn CGBitmapContextCreate(data: *u8, w: i64, h: i64, bpc: i64, bpr: i64,
+                                cs: @borrows *u8, flags: u32) *u8 @cabi;
+extern fn CGBitmapContextGetData(ctx: @borrows *u8) *u8 @cabi;
+extern fn CGImageRelease(image: @borrows *u8) void @cabi;
+extern fn CGBitmapContextCreateImage(ctx: @borrows *u8) *u8 @cabi;
+
+fn nil() *u8 { return null as *u8; }
+
+// Frame pacing. `nanosleep` and `usleep` are not on this toolchain's import
+// allowlist, so pacing is a spin on the monotonic clock. That burns a core at
+// idle, which is acceptable for a demo and is the honest statement: a real app
+// needs a display link, and a display link needs the same float-send surface
+// that presentation now has (see docs/w4/README.md).
+pub fn sleep_ms(ms: i32) void {
+    let t0: i64 = _zag_clock_monotonic_ms();
+    let done: i32 = 0;
+    while (done == 0) {
+        let now: i64 = _zag_clock_monotonic_ms();
+        if (now - t0 >= (ms as i64)) { done = 1; }
+    }
+}
+
+// ── status ─────────────────────────────────────────────────────────────────
+
+pub fn ok() i32 { return 0; }
+pub fn err_no_app() i32 { return 0 - 500; }
+pub fn err_no_window() i32 { return 0 - 501; }
+pub fn err_no_view() i32 { return 0 - 502; }
+pub fn err_no_layer() i32 { return 0 - 503; }
+pub fn err_no_bitmap() i32 { return 0 - 504; }
+
+// ── the host ───────────────────────────────────────────────────────────────
+
+@resource
+pub struct Window {
+    // The selector-name arena. It is owned by the window because it must outlive
+    // every selector registered in it, and a selector outlives the window's
+    // contents (libobjc keeps pointers into this arena for names it has not
+    // interned before).
+    names: @owned(_zag_free) *u8,
+    used: i32,
+    app: *u8,
+    win: *u8,
+    view: *u8,
+    layer: *u8,
+    ctx: *u8,
+    px: *u8,
+    w: i32,
+    h: i32,
+    // Window origin in screen coordinates, for pointer mapping.
+    ox: f64,
+    oy: f64,
+    scale: i32,
+    // Input state, sampled by `poll`.
+    mx: f64,
+    my: f64,
+    down: i32,
+    prev_down: i32,
+    press: i32,
+    release: i32,
+    ok: i32,
+}
+
+fn cstr_into(src: @borrows []u8, dst: @borrows_mut *u8) void {
+    let i: i32 = 0;
+    while (i < src.len) { dst[i] = src[i]; i = i + 1; }
+    dst[i] = 0;
+}
+
+fn name_sel(names: @borrows *u8, base: i32, name: @borrows []u8) *u8 {
+    cstr_into(name, (names + base) as *u8);
+    let s: *u8 = nil();
+    unsafe {
+        s = sel_registerName(names + base);
+    }
+    return s;
+}
+
+fn sel_at(w: @borrows_mut *Window, name: @borrows []u8) *u8 {
+    let base: i32 = w.*.used;
+    cstr_into(name, w.*.names + base);
+    w.*.used = base + name.len + 1;
+    let s: *u8 = nil();
+    unsafe {
+        s = sel_registerName(w.*.names + base);
+    }
+    return s;
+}
+
+fn cls(nm: @borrows []u8, buf: @borrows_mut *u8) *u8 {
+    cstr_into(nm, buf);
+    let c: *u8 = nil();
+    unsafe {
+        c = objc_getClass(buf);
+    }
+    return c;
+}
+
+fn msg0(r: @borrows *u8, s: @borrows *u8) *u8 {
+    return send(r, s, nil(), nil(), nil(), nil(), nil(), nil());
+}
+
+fn msg1(r: @borrows *u8, s: @borrows *u8, a: @borrows *u8) *u8 {
+    return send(r, s, a, nil(), nil(), nil(), nil(), nil());
+}
+
+fn send(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8, a3: @borrows *u8,
+        a4: @borrows *u8, a5: @borrows *u8, a6: @borrows *u8,
+        a7: @borrows *u8) *u8 {
+    unsafe {
+        return objc_msgSend(r, s, a2, a3, a4, a5, a6, a7);
+    }
+}
+
+// ── opening ────────────────────────────────────────────────────────────────
+
+// Open a titled, resizable window of `cw` x `ch` pixels at screen (`sx`, `sy`),
+// and present RGB8 frames into it.
+//
+// The `@resource` shape means this builds exactly one `Window` value and moves
+// it out: no intermediate copy, so the arena has one owner from the first line.
+pub fn open(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64) Window {
+    let names: *u8 = _zag_malloc(16384) as *u8;
+    let scratch: *u8 = _zag_malloc(512) as *u8;
+    let used: i32 = 0;
+
+    let app: *u8 = nil();
+    let win: *u8 = nil();
+    let view: *u8 = nil();
+    let layer: *u8 = nil();
+    let ctx: *u8 = nil();
+    let px: *u8 = nil();
+    let okv: i32 = err_no_app();
+
+    let appcls: *u8 = cls("NSApplication", scratch);
+    let wcls: *u8 = cls("NSWindow", scratch);
+    let vcls: *u8 = cls("NSView", scratch);
+    let nscls: *u8 = cls("NSString", scratch);
+
+    if (appcls != nil() && wcls != nil() && vcls != nil() && nscls != nil()) {
+        // A tiny stack Window would be the natural way to reach `sel_at`, but an
+        // owned field cannot be duplicated here; the two functions below take
+        // the arena and offset directly instead.
+        let s_shared: *u8 = name_sel(names, used, "sharedApplication");
+        used = used + "sharedApplication".len + 1;
+        app = msg0(appcls, s_shared);
+        let s_pol: *u8 = name_sel(names, used, "setActivationPolicy:");
+        used = used + "setActivationPolicy:".len + 1;
+        let _p: *u8 = send(app, s_pol, 0 as *u8, nil(), nil(), nil(), nil(), nil());
+
+        let s_alloc: *u8 = name_sel(names, used, "alloc");
+        used = used + "alloc".len + 1;
+        let s_init: *u8 = name_sel(names, used, "init");
+        used = used + "init".len + 1;
+        let win0: *u8 = msg0(wcls, s_alloc);
+        win = msg0(win0, s_init);
+
+        // NSWindow has no plain `setFrame:`; the two documented setters that
+        // take a two-double struct are `setContentSize:` and `setFrameOrigin:`.
+        let s_size: *u8 = name_sel(names, used, "setContentSize:");
+        used = used + "setContentSize:".len + 1;
+        let s_orig: *u8 = name_sel(names, used, "setFrameOrigin:");
+        used = used + "setFrameOrigin:".len + 1;
+        let _sz: *u8 = nil();
+        let _og: *u8 = nil();
+        unsafe {
+            _sz = objc_msgSend_f64x2(win, s_size, cw as f64, ch as f64);
+            _og = objc_msgSend_f64x2(win, s_orig, sx, sy);
+        }
+        // titled | closable | miniaturizable | resizable
+        let s_mask: *u8 = name_sel(names, used, "setStyleMask:");
+        used = used + "setStyleMask:".len + 1;
+        let _mk: *u8 = send(win, s_mask, 15 as *u8, nil(), nil(), nil(), nil(), nil());
+        let s_rel: *u8 = name_sel(names, used, "setReleasedWhenClosed:");
+        used = used + "setReleasedWhenClosed:".len + 1;
+        let _rl: *u8 = send(win, s_rel, 0 as *u8, nil(), nil(), nil(), nil(), nil());
+
+        cstr_into(title, scratch);
+        let s_str: *u8 = name_sel(names, used, "stringWithUTF8String:");
+        used = used + "stringWithUTF8String:".len + 1;
+        let nstr: *u8 = msg1(nscls, s_str, scratch);
+        let s_title: *u8 = name_sel(names, used, "setTitle:");
+        used = used + "setTitle:".len + 1;
+        let _tt: *u8 = msg1(win, s_title, nstr);
+
+        let view0: *u8 = msg0(vcls, s_alloc);
+        let s_iwf: *u8 = name_sel(names, used, "initWithFrame:");
+        used = used + "initWithFrame:".len + 1;
+        unsafe {
+            view = objc_msgSend_f64x4(view0, s_iwf, 0.0, 0.0, cw as f64, ch as f64);
+        }
+        let s_wants: *u8 = name_sel(names, used, "setWantsLayer:");
+        used = used + "setWantsLayer:".len + 1;
+        let _wl: *u8 = send(view, s_wants, 1 as *u8, nil(), nil(), nil(), nil(), nil());
+        let s_content: *u8 = name_sel(names, used, "setContentView:");
+        used = used + "setContentView:".len + 1;
+        let _cv: *u8 = msg1(win, s_content, view);
+        let s_layer: *u8 = name_sel(names, used, "layer");
+        used = used + "layer".len + 1;
+        layer = msg0(view, s_layer);
+
+        let cs: *u8 = nil();
+        unsafe {
+            cs = CGColorSpaceCreateDeviceRGB();
+            ctx = CGBitmapContextCreate(nil(), cw as i64, ch as i64, 8,
+                                        (cw * 4) as i64, cs, 1);
+            if (ctx != nil()) { px = CGBitmapContextGetData(ctx); }
+        }
+
+        let s_show: *u8 = name_sel(names, used, "makeKeyAndOrderFront:");
+        used = used + "makeKeyAndOrderFront:".len + 1;
+        let _sh: *u8 = send(win, s_show, nil(), nil(), nil(), nil(), nil(), nil());
+        let s_act: *u8 = name_sel(names, used, "activateIgnoringOtherApps:");
+        used = used + "activateIgnoringOtherApps:".len + 1;
+        let _ac: *u8 = send(app, s_act, 1 as *u8, nil(), nil(), nil(), nil(), nil());
+
+        if (win == nil()) { okv = err_no_window(); }
+        else if (view == nil()) { okv = err_no_view(); }
+        else if (layer == nil()) { okv = err_no_layer(); }
+        else if (px == nil()) { okv = err_no_bitmap(); }
+        else { okv = 0; }
+    }
+
+    _zag_free(scratch as *i8);
+    return Window{
+        .names = names, .used = used, .app = app, .win = win, .view = view,
+        .layer = layer, .ctx = ctx, .px = px, .w = cw, .h = ch,
+        .ox = sx, .oy = sy, .scale = 1, .mx = 0.0, .my = 0.0,
+        .down = 0, .prev_down = 0, .press = 0, .release = 0, .ok = okv,
+    };
+}
+
+pub fn is_open(w: @borrows *Window) bool { return w.*.ok == 0; }
+pub fn status(w: @borrows *Window) i32 { return w.*.ok; }
+
+// Release what the window itself owns (its bitmap context). The name arena and
+// the window object stay until `arena_free` / process exit, because selectors
+// still point into the arena.
+pub fn close(w: @consumes *Window) void {
+    if (w.*.ctx != nil()) {
+        let _r: *u8 = msg0(w.*.ctx, sel_at(w, "release"));
+    }
+    _zag_free(w.*.names as *i8);
+}
+
+// ── presentation ───────────────────────────────────────────────────────────
+
+// Upload an RGB8 frame. `rgb` is w*h*3 bytes, top row first.
+pub fn present(w: @borrows_mut *Window, rgb: @borrows *u8) void {
+    if (w.*.ok != 0 || w.*.px == nil()) { return; }
+    // The bitmap is RGBA; expand in place into the context's own storage. A
+    // row-at-a-time loop keeps both streams sequential, which matters more than
+    // it sounds at 3 MB per frame.
+    let dst: *u8 = w.*.px;
+    let n: i32 = w.*.w * w.*.h;
+    let i: i32 = 0;
+    while (i < n) {
+        let s: i32 = i * 3;
+        let d: i32 = i * 4;
+        dst[d] = rgb[s];
+        dst[d + 1] = rgb[s + 1];
+        dst[d + 2] = rgb[s + 2];
+        dst[d + 3] = 255;
+        i = i + 1;
+    }
+    let img: *u8 = nil();
+    unsafe {
+        img = CGBitmapContextCreateImage(w.*.ctx);
+    }
+    if (img != nil()) {
+        let s_contents: *u8 = sel_at(w, "setContents:");
+        let _c: *u8 = msg1(w.*.layer, s_contents, img);
+        unsafe {
+            CGImageRelease(img);
+        }
+    }
+}
+
+// ── input ──────────────────────────────────────────────────────────────────
+
+// Sample the pointer and button state. Coordinates are converted into the
+// framebuffer's own top-down space so the widget layer needs no translation.
+// Returns 1 while the window should keep going.
+pub fn poll(w: @borrows_mut *Window) i32 {
+    if (w.*.ok != 0) { return 0; }
+    let evcls: *u8 = cls("NSEvent", w.*.names);
+    if (evcls == nil()) { return 1; }
+
+    // +[NSEvent mouseLocation] returns an NSPoint (two doubles in v0/v1).
+    // The f64x2 send shape has no typed return for an aggregate, so the two
+    // doubles are read back through the result slot: declaring the call as
+    // taking the (ignored) argument registers keeps the ABI correct, and the
+    // return lands where a two-double aggregate return is expected.
+    let s_loc: *u8 = sel_at(w, "mouseLocation");
+    let p: *u8 = nil();
+    unsafe {
+        p = objc_msgSend_f64x2(evcls, s_loc, 0.0, 0.0);
+    }
+    let bits: *f64 = (&p) as *f64;
+    let sx: f64 = bits[0];
+    let sy: f64 = bits[1];
+
+    // +[NSEvent pressedMouseButtons] is an integer bitmask.
+    let s_btn: *u8 = sel_at(w, "pressedMouseButtons");
+    let btn: i64 = msg0(evcls, s_btn) as i64;
+    let down: i32 = 0;
+    if ((btn & 1) != 0) { down = 1; }
+
+    // Screen -> framebuffer. The window occupies [ox, ox+w] x [oy, oy+h] in
+    // screen space (origin bottom-left), and the framebuffer is top-down.
+    let lx: f64 = sx - w.*.ox;
+    let ly: f64 = (w.*.oy + (w.*.h as f64)) - sy;
+    w.*.mx = lx;
+    w.*.my = ly;
+    w.*.press = 0;
+    w.*.release = 0;
+    if (down == 1 && w.*.prev_down == 0) { w.*.press = 1; }
+    if (down == 0 && w.*.prev_down == 1) { w.*.release = 1; }
+    w.*.down = down;
+    w.*.prev_down = down;
+    return 1;
+}
+
+// Is the window actually on screen with pixels in it? Used by the demo to
+// report that presentation really happened rather than assuming it.
+pub fn verify(w: @borrows_mut *Window) i32 {
+    if (w.*.ok != 0 || w.*.win == nil()) { return 0; }
+    let s_vis: *u8 = sel_at(w, "isVisible");
+    let vis: i64 = msg0(w.*.win, s_vis) as i64;
+    let s_contents: *u8 = sel_at(w, "contents");
+    let contents: *u8 = msg0(w.*.layer, s_contents);
+    let s_num: *u8 = sel_at(w, "windowNumber");
+    let num: i64 = msg0(w.*.win, s_num) as i64;
+    _zag_print("  isVisible="); print_i32(vis as i32);
+    _zag_print(" windowNumber="); print_i32(num as i32);
+    _zag_print(" layerHasImage="); print_i32((contents != nil) as i32);
+    _zag_println("");
+    if (vis != 0 && contents != nil) { return 1; }
+    return 0;
+}
+
+pub fn mouse_x(w: @borrows *Window) f64 { return w.*.mx; }
+pub fn mouse_y(w: @borrows *Window) f64 { return w.*.my; }
+pub fn mouse_down(w: @borrows *Window) i32 { return w.*.down; }
+pub fn mouse_press(w: @borrows *Window) i32 { return w.*.press; }
+pub fn mouse_release(w: @borrows *Window) i32 { return w.*.release; }

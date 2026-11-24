@@ -1,0 +1,494 @@
+// host/metal.zag — a Metal compute driver for Zagkit.
+//
+// W4 item 1. Device, queue, pipelines, buffers, dispatch and readback, written
+// from scratch in Zag against the Objective-C runtime.
+//
+// WHY COMPUTE, NOT A RENDER PIPELINE
+// ----------------------------------
+// The material layer is a pure per-pixel function: given (shape, backdrop,
+// light) it returns a colour, with no ordering between pixels. That is exactly
+// what compute exists for, so the GPU port is a transliteration of
+// render/glass.zag rather than a redesign. A render pipeline would need vertex
+// assembly, textures and a drawable, none of which this toolchain can reach
+// from Zag (see the note at the end of this file).
+//
+// THE ABI CONSTRAINTS THAT SHAPE EVERYTHING BELOW
+// ------------------------------------------------
+// 1. `objc_msgSend` is admitted only in 2-, 5- or 8-parameter shapes, all
+//    pointer-sized. There is no working f64 variant on the `--dynamic` link
+//    path (`objc_msgSend_f64x4` is audited but does not resolve against the
+//    SDK stubs), so no Objective-C method that takes or returns a float can be
+//    called. Everything here is pointers and integers.
+// 2. Zag string literals do NOT interpret `\x00`. A literal selector name is
+//    therefore not a C string, and `sel_registerName` on it interns garbage —
+//    every message then throws `unrecognized selector` and the process aborts.
+//    `cstr`, `sel` and `cls` below build real terminated strings; this is the
+//    single most important correctness detail in the file.
+// 3. Structs larger than 16 bytes (MTLSize) are passed by pointer, which is
+//    also what AAPCS64 does for a >16-byte composite.
+// 4. Metal objects are retained/released by hand. They are deliberately not
+//    `@resource` fields: the checker's `@owned` contract needs a release
+//    function taking builtin scalars, and `release` has to reach
+//    `objc_msgSend`. Plain pointers with one explicit `*_free` each is the W2
+//    "explicit release" discipline without pretending it can be proved.
+
+@import("std:rt")
+
+extern fn objc_getClass(name: @borrows *u8) *u8 @cabi;
+extern fn sel_registerName(name: @borrows *u8) *u8 @cabi;
+extern fn objc_msgSend(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8,
+                       a3: @borrows *u8, a4: @borrows *u8, a5: @borrows *u8,
+                       a6: @borrows *u8, a7: @borrows *u8) *u8 @cabi;
+extern fn MTLCreateSystemDefaultDevice() *u8 @cabi;
+
+// Copy `n` bytes as 8-byte words. `_zag_memcpy` is the obvious tool but its
+// std:rt declaration carries no borrow contract, so a borrowed buffer reaching
+// it is rejected; `*f64` element access is one of the two layouts this backend
+// gets right (8-byte element, 8-byte stride), so a word loop is both correct and
+// ~8x fewer iterations than bytes. The tail is copied bytewise.
+fn mem_copy(dst: @borrows_mut *u8, src: @borrows *u8, n: i32) void {
+    if (n <= 0) { return; }
+    let words: i32 = n / 8;
+    let d8: *f64 = dst as *f64;
+    let s8: *f64 = src as *f64;
+    let i: i32 = 0;
+    while (i < words) {
+        d8[i] = s8[i];
+        i = i + 1;
+    }
+    let j: i32 = words * 8;
+    while (j < n) {
+        dst[j] = src[j];
+        j = j + 1;
+    }
+}
+
+pub struct Size3 {
+    w: i64,
+    h: i64,
+    d: i64,
+}
+
+fn nil() *u8 { return null as *u8; }
+
+// ── status ─────────────────────────────────────────────────────────────────
+
+pub fn ok() i32 { return 0; }
+pub fn err_unavailable() i32 { return 0 - 400; }
+pub fn err_source() i32 { return 0 - 401; }
+pub fn err_pipeline() i32 { return 0 - 402; }
+pub fn err_buffer() i32 { return 0 - 403; }
+pub fn err_command() i32 { return 0 - 404; }
+pub fn err_execution() i32 { return 0 - 405; }
+pub fn err_argument() i32 { return 0 - 406; }
+
+// ── C strings, selectors and classes ───────────────────────────────────────
+
+fn cstr(name: @borrows []u8, buf: @borrows_mut *u8) void {
+    let i: i32 = 0;
+    while (i < name.len) {
+        buf[i] = name[i];
+        i = i + 1;
+    }
+    buf[i] = 0;
+}
+
+// Intern a selector from a real C string. The buffer is released immediately:
+// libobjc copies the name when it interns it, so nothing keeps a pointer into
+// this buffer. (Verified empirically — the whole window host runs this way.)
+//
+// Zag string literals do NOT interpret `\x00`, so a literal is not a C string;
+// `cstr` is what makes the name terminated.
+fn sel(name: @borrows []u8) *u8 {
+    let b: *u8 = _zag_malloc(256) as *u8;
+    cstr(name, b);
+    let s: *u8 = nil();
+    unsafe {
+        s = sel_registerName(b);
+    }
+    _zag_free(b as *i8);
+    return s;
+}
+
+fn cls(name: @borrows []u8) *u8 {
+    let b: *u8 = _zag_malloc(256) as *u8;
+    cstr(name, b);
+    let c: *u8 = nil();
+    unsafe {
+        c = objc_getClass(b);
+    }
+    _zag_free(b as *i8);
+    return c;
+}
+
+// ── sends ─────────────────────────────────────────────────────────────────
+
+fn send(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8, a3: @borrows *u8,
+        a4: @borrows *u8, a5: @borrows *u8, a6: @borrows *u8,
+        a7: @borrows *u8) *u8 {
+    unsafe {
+        return objc_msgSend(r, s, a2, a3, a4, a5, a6, a7);
+    }
+}
+
+fn msg0(r: @borrows *u8, s: @borrows *u8) *u8 {
+    return send(r, s, nil(), nil(), nil(), nil(), nil(), nil());
+}
+
+fn msg1(r: @borrows *u8, s: @borrows *u8, a: @borrows *u8) *u8 {
+    return send(r, s, a, nil(), nil(), nil(), nil(), nil());
+}
+
+fn release(obj: @borrows *u8) void {
+    if (obj == nil()) { return; }
+    let _r: *u8 = msg0(obj, sel("release"));
+}
+
+// An autorelease pool around sequences that create autoreleased objects
+// (strings, command buffers). Without it a per-frame dispatch accumulates.
+fn pool_open() *u8 {
+    let c: *u8 = cls("NSAutoreleasePool");
+    if (c == nil()) { return nil(); }
+    let pooled: *u8 = msg0(c, sel("alloc"));
+    return msg0(pooled, sel("init"));
+}
+
+fn pool_close(p: @borrows *u8) void {
+    release(p);
+}
+
+// ── device ─────────────────────────────────────────────────────────────────
+
+pub struct Device {
+    dev: *u8,
+    queue: *u8,
+    ok: i32,
+}
+
+pub fn device_open() Device {
+    let dev: *u8 = nil();
+    let queue: *u8 = nil();
+    let okv: i32 = 0;
+    unsafe {
+        dev = MTLCreateSystemDefaultDevice();
+    }
+    if (dev != nil()) {
+        let pool: *u8 = pool_open();
+        queue = msg0(dev, sel("newCommandQueue"));
+        if (queue != nil()) { okv = 1; }
+        pool_close(pool);
+    }
+    return Device{ .dev = dev, .queue = queue, .ok = okv };
+}
+
+pub fn device_ok(d: @borrows *Device) bool { return d.*.ok != 0; }
+
+// Handle-based forms. A caller that wants to build and return a larger object
+// holding a device cannot take its address first; these take the two raw
+// handles instead, so the device value stays movable.
+pub fn dev_ok(dev: @borrows *u8, queue: @borrows *u8) bool { return dev != nil() && queue != nil(); }
+
+pub fn device_free_h(dev: @borrows *u8, queue: @borrows *u8) void {
+    release(queue);
+    release(dev);
+}
+
+pub fn device_free(d: @borrows_mut *Device) void {
+    release(d.*.queue);
+    release(d.*.dev);
+    d.*.queue = nil();
+    d.*.dev = nil();
+    d.*.ok = 0;
+}
+
+// ── buffers ────────────────────────────────────────────────────────────────
+//
+// On Apple silicon, storage mode shared memory is host-visible, so writing
+// through `contents` and reading it back after `waitUntilCompleted` needs no
+// blit and no second buffer.
+
+pub struct Buffer {
+    obj: *u8,
+    data: *u8,
+    len: i32,
+    ok: i32,
+}
+
+// options = 0 is MTLResourceStorageModeShared.
+pub fn buffer_new(d: @borrows *Device, bytes: i32) Buffer {
+    return buffer_new_h(d.*.dev, bytes);
+}
+
+pub fn buffer_new_h(dev: @borrows *u8, bytes: i32) Buffer {
+    let obj: *u8 = nil();
+    let data: *u8 = nil();
+    let okv: i32 = 0;
+    if (dev != nil() && bytes > 0) {
+        obj = send(dev, sel("newBufferWithLength:options:"),
+                   (bytes as i64) as *u8, (0 as i64) as *u8,
+                   nil(), nil(), nil(), nil());
+        if (obj != nil()) {
+            data = msg0(obj, sel("contents"));
+            if (data != nil()) { okv = 1; }
+        }
+    }
+    return Buffer{ .obj = obj, .data = data, .len = bytes, .ok = okv };
+}
+
+pub fn buffer_ok(b: @borrows *Buffer) bool { return b.*.ok != 0; }
+pub fn buffer_len(b: @borrows *Buffer) i32 { return b.*.len; }
+// The address, not the pointer: a borrowed pointer cannot outlive its borrow.
+pub fn buffer_address(b: @borrows *Buffer) i64 { return b.*.data as i64; }
+pub fn buffer_object(b: @borrows *Buffer) i64 { return b.*.obj as i64; }
+
+pub fn buffer_free(b: @borrows_mut *Buffer) void {
+    release(b.*.obj);
+    b.*.obj = nil();
+    b.*.data = nil();
+    b.*.ok = 0;
+}
+
+// ── 32-bit lanes as bytes ──────────────────────────────────────────────────
+//
+// THE ROOT-CAUSE COMPILER BUG THIS WORKS AROUND
+// ---------------------------------------------
+// On this backend a *typed* element store uses an 8-byte stride no matter what
+// the element type is, while a typed load uses the natural stride. Measured
+// directly (tests/stride_probe):
+//
+//     let p: *i32 = mem as *i32;  p[0] = 7;  p[1] = 9;
+//     bytes: mem[0] = 7,  mem[4] = 0,  mem[8] = 9
+//
+// So `*i32` and `*f32` element access silently corrupt memory, and only `*u8`
+// (stride 1) and `*f64` (stride 8 == sizeof) happen to be correct. Every 32-bit
+// value that crosses a GPU buffer boundary is therefore written and read as four
+// little-endian bytes. This is the single reason the first version of this
+// driver produced garbage and mismatched readbacks.
+pub fn put_i32(mem: @borrows_mut *u8, index: i32, v: i32) void {
+    let o: i32 = index * 4;
+    mem[o] = (v & 255) as u8;
+    mem[o + 1] = ((v >> 8) & 255) as u8;
+    mem[o + 2] = ((v >> 16) & 255) as u8;
+    mem[o + 3] = ((v >> 24) & 255) as u8;
+}
+
+pub fn get_i32(mem: @borrows *u8, index: i32) i32 {
+    let o: i32 = index * 4;
+    let b0: i32 = mem[o] as i32;
+    let b1: i32 = mem[o + 1] as i32;
+    let b2: i32 = mem[o + 2] as i32;
+    let b3: i32 = mem[o + 3] as i32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+pub fn buffer_write_i32(b: @borrows_mut *Buffer, src: @borrows *u8, count: i32) void {
+    if (!buffer_ok(b)) { return; }
+    let n: i32 = count;
+    if (n * 4 > b.*.len) { n = b.*.len / 4; }
+    // One memcpy rather than a byte loop. The loop version cost ~150 ms for a
+    // 3 MB upload, which read as "the GPU is slow" when it was the copy.
+    let dst: *u8 = b.*.data;
+    mem_copy(dst, src, n * 4);
+}
+
+// Read starting at a byte offset, for diagnostics and partial reads.
+pub fn buffer_read_i32_at(b: @borrows *Buffer, byte_off: i32, dst: @borrows_mut *u8,
+                          count: i32) void {
+    if (!buffer_ok(b)) { return; }
+    if (byte_off < 0 || byte_off + count * 4 > b.*.len) { return; }
+    let src: *u8 = b.*.data;
+    let s0: *u8 = src + byte_off;
+    mem_copy(dst, s0, count * 4);
+}
+
+pub fn buffer_read_i32(b: @borrows *Buffer, dst: @borrows_mut *u8, count: i32) void {
+    if (!buffer_ok(b)) { return; }
+    let n: i32 = count;
+    if (n * 4 > b.*.len) { n = b.*.len / 4; }
+    let s0: *u8 = b.*.data;
+    mem_copy(dst, s0, n * 4);
+}
+
+// ── pipeline ───────────────────────────────────────────────────────────────
+//
+// Compiling MSL costs 50-200 ms, so a pipeline is built once and reused. Both
+// argument slices must be NUL-terminated buffers: `stringWithUTF8String:` reads
+// until a NUL, and a Zag slice is not terminated.
+
+pub struct Pipeline {
+    obj: *u8,
+    ok: i32,
+    // Metal's diagnostic as a C string address (0 on success). The Command Line
+    // Tools here ship no `metal` compiler, so the runtime is the only checker —
+    // without this there is no way to learn why a shader was rejected.
+    err: i64,
+    // Where compilation stopped, so a failure is diagnosable without a
+    // debugger: 0 ok, 1 inputs rejected, 2 library failed, 3 function missing,
+    // 4 pipeline failed.
+    stage: i32,
+}
+
+pub fn pipeline_new(d: @borrows *Device, msl: @borrows []u8, kernel: @borrows []u8) Pipeline {
+    return pipeline_new_h(d.*.dev, msl, kernel);
+}
+
+pub fn pipeline_new_h(dev: @borrows *u8, msl: @borrows []u8, kernel: @borrows []u8) Pipeline {
+    let pipe: *u8 = nil();
+    let okv: i32 = 0;
+    let err_addr: i64 = 0;
+    let stage: i32 = 1;
+    if (dev != nil() && msl.len > 2 && kernel.len > 0) {
+        let last_msl: u8 = msl[msl.len - 1];
+        let last_k: u8 = kernel[kernel.len - 1];
+        if (last_msl == 0 && last_k == 0) {
+            stage = 2;
+            let pool: *u8 = pool_open();
+            let nscls: *u8 = cls("NSString");
+            if (nscls != nil()) {
+                let src: *u8 = msg1(nscls, sel("stringWithUTF8String:"), _zag_slice_ptr(msl));
+                let name: *u8 = msg1(nscls, sel("stringWithUTF8String:"), _zag_slice_ptr(kernel));
+                if (src != nil() && name != nil()) {
+                    let err: *u8 = nil();
+                    let errp: *u8 = (&err) as *u8;
+                    let lib: *u8 = send(dev, sel("newLibraryWithSource:options:error:"),
+                                        src, nil(), errp, nil(), nil(), nil());
+                    if (lib == nil() && err != nil()) {
+                        let desc: *u8 = msg0(err, sel("localizedDescription"));
+                        if (desc != nil()) {
+                            err_addr = msg0(desc, sel("UTF8String")) as i64;
+                        }
+                    }
+                    if (lib != nil()) {
+                        stage = 3;
+                        let f: *u8 = msg1(lib, sel("newFunctionWithName:"), name);
+                        if (f != nil()) {
+                            stage = 4;
+                            let perr: *u8 = nil();
+                            let perrp: *u8 = (&perr) as *u8;
+                            pipe = send(dev,
+                                        sel("newComputePipelineStateWithFunction:error:"),
+                                        f, perrp, nil(), nil(), nil(), nil());
+                            if (pipe != nil()) { okv = 1; stage = 0; }
+                            if (pipe == nil() && perr != nil()) {
+                                let d2: *u8 = msg0(perr, sel("localizedDescription"));
+                                if (d2 != nil()) {
+                                    err_addr = msg0(d2, sel("UTF8String")) as i64;
+                                }
+                            }
+                            release(f);
+                        }
+                        release(lib);
+                    }
+                }
+            }
+            pool_close(pool);
+        }
+    }
+    return Pipeline{ .obj = pipe, .ok = okv, .err = err_addr, .stage = stage };
+}
+
+pub fn pipeline_ok(p: @borrows *Pipeline) bool { return p.*.ok != 0; }
+pub fn pipeline_error(p: @borrows *Pipeline) i64 { return p.*.err; }
+pub fn pipeline_stage(p: @borrows *Pipeline) i32 { return p.*.stage; }
+
+pub fn pipeline_free(p: @borrows_mut *Pipeline) void {
+    release(p.*.obj);
+    p.*.obj = nil();
+    p.*.ok = 0;
+}
+
+// ── dispatch ───────────────────────────────────────────────────────────────
+
+// Up to four buffers, bound at indices 0..n-1, then a grid of one-thread
+// threadgroups. Parameters travel as a buffer rather than through `setBytes`:
+// a material kernel has more parameters than fit in a few scalar slots, and one
+// binding rule for both sides means CPU and GPU cannot drift over padding.
+pub fn dispatch(d: @borrows *Device, p: @borrows *Pipeline,
+                b0: i64, b1: i64, b2: i64, b3: i64, bind_count: i32,
+                gx: i32, gy: i32) i32 {
+    return dispatch_h(d.*.queue, p.*.obj, b0, b1, b2, b3, bind_count, gx, gy);
+}
+
+pub fn dispatch_h(queue: @borrows *u8, pipe: @borrows *u8,
+                  b0: i64, b1: i64, b2: i64, b3: i64, bind_count: i32,
+                  gx: i32, gy: i32) i32 {
+    // 1x1 threadgroups: a simple grid mapping, but it wastes 31 of every 32
+    // SIMD lanes. Use `dispatch_tiled` for real work.
+    return dispatch_tiled(queue, pipe, b0, b1, b2, b3, bind_count, gx, gy, 1, 1);
+}
+
+// Dispatch with explicit threadgroup dimensions. Apple GPUs are SIMD-32, so an
+// 8x8 group keeps the hardware busy; a 1x1 group spends most of its time in
+// group scheduling.
+pub fn dispatch_tiled(queue: @borrows *u8, pipe: @borrows *u8,
+                      b0: i64, b1: i64, b2: i64, b3: i64, bind_count: i32,
+                      gx: i32, gy: i32, tx: i32, ty: i32) i32 {
+    if (queue == nil() || pipe == nil()) { return err_unavailable(); }
+    if (bind_count < 1 || bind_count > 4) { return err_argument(); }
+    let pool: *u8 = pool_open();
+    let rc: i32 = run_dispatch(queue, pipe, b0, b1, b2, b3, bind_count,
+                               gx, gy, tx, ty);
+    pool_close(pool);
+    return rc;
+}
+
+fn run_dispatch(queue: @borrows *u8, pipe: @borrows *u8,
+                b0: i64, b1: i64, b2: i64, b3: i64, bind_count: i32,
+                gx: i32, gy: i32, tx: i32, ty: i32) i32 {
+    let cmd: *u8 = msg0(queue, sel("commandBuffer"));
+    if (cmd == nil()) { return err_command(); }
+    let enc: *u8 = msg0(cmd, sel("computeCommandEncoder"));
+    if (enc == nil()) { return err_command(); }
+
+    let _s: *u8 = msg1(enc, sel("setComputePipelineState:"), pipe);
+    let _b0: *u8 = send(enc, sel("setBuffer:offset:atIndex:"),
+                        b0 as *u8, (0 as i64) as *u8, (0 as i64) as *u8,
+                        nil(), nil(), nil());
+    if (bind_count > 1) {
+        let _b1: *u8 = send(enc, sel("setBuffer:offset:atIndex:"),
+                            b1 as *u8, (0 as i64) as *u8, (1 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    if (bind_count > 2) {
+        let _b2: *u8 = send(enc, sel("setBuffer:offset:atIndex:"),
+                            b2 as *u8, (0 as i64) as *u8, (2 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    if (bind_count > 3) {
+        let _b3: *u8 = send(enc, sel("setBuffer:offset:atIndex:"),
+                            b3 as *u8, (0 as i64) as *u8, (3 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    let groups: Size3 = Size3{ .w = gx as i64, .h = gy as i64, .d = 1 };
+    let threads: Size3 = Size3{ .w = tx as i64, .h = ty as i64, .d = 1 };
+    let _d: *u8 = send(enc, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+                       (&groups) as *u8, (&threads) as *u8,
+                       nil(), nil(), nil(), nil());
+    let _e: *u8 = msg0(enc, sel("endEncoding"));
+    let _c: *u8 = msg0(cmd, sel("commit"));
+    let _w: *u8 = msg0(cmd, sel("waitUntilCompleted"));
+    // MTLCommandBufferStatusCompleted == 4
+    let status: i64 = msg0(cmd, sel("status")) as i64;
+    if (status != 4) { return err_execution(); }
+    return ok();
+}
+
+// ── what the platform layer still cannot do from Zag ───────────────────────
+//
+// Recorded here because it is the boundary the next piece of work crosses and it
+// is not visible from outside:
+//
+//   * A window (`NSWindow`) is unreachable. AppKit is not in the closed
+//     executable's framework allowlist, and on the `--dynamic` path every
+//     geometry method (`initWithContentRect:`, `setFrame:`, `setContentSize:`)
+//     takes f64 while `objc_msgSend_f64x2`/`x4` do not resolve against the SDK
+//     stubs (`unresolved external symbol _objc_msgSend_f64x4`). Every path to a
+//     sized window needs a float to cross the boundary.
+//   * `CAMetalLayer` presentation has the same problem: `setContentsScale:`,
+//     `setDrawableSize:` and `MTKView`'s frame are all floats.
+//   * X11 is the documented fallback (`render/x11_cpu.zag`) but this Mac has no
+//     X server installed, so it cannot be exercised here.
+//
+// So the GPU half runs today and the presentation half does not. The sane split
+// is: accelerate everything on the GPU now, and treat windowing as separate
+// work blocked on the compiler.

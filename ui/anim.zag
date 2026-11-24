@@ -1,0 +1,69 @@
+// ui/anim.zag — motion for the widget layer.
+//
+// W3 item 8. Pure Zag, no allocation.
+//
+// Two primitives, both chosen for how they *feel* rather than for simplicity:
+//
+//   * A damped spring for anything the pointer drives (hover growth, toggle
+//     knobs, the segmented control's selection). A spring carries velocity, so
+//     a widget that is grabbed mid-flight continues from the speed it already
+//     had instead of restarting — that continuity is most of what "feels alive"
+//     means in a UI, and a tween cannot express it.
+//
+//   * Quintic ease for anything on a fixed schedule (panel entrances, content
+//     cross-fades), where a predictable duration matters more than momentum.
+//
+// Both are integrated with a fixed step in seconds, so the same values come out
+// at any frame rate.
+
+@import("../core/math.zag") as m
+
+pub struct Spring {
+    v: f64,
+    vel: f64,
+}
+
+pub fn spring(v0: f64) Spring {
+    return Spring{ .v = v0, .vel = 0.0 };
+}
+
+// Semi-implicit Euler with a stiffness/damping pair. `k` around 220 and `d`
+// around 26 gives a settle time near 200 ms with a single small overshoot —
+// the range Apple's own controls live in.
+pub fn spring_to(s: Spring, target: f64, dt: f64, k: f64, d: f64) Spring {
+    let step: f64 = m.clamp_d(dt, 0.0, 0.05);
+    let accel: f64 = (target - s.v) * k - s.vel * d;
+    let v1: f64 = s.vel + accel * step;
+    let x1: f64 = s.v + v1 * step;
+    return Spring{ .v = x1, .vel = v1 };
+}
+
+// Already settled? Lets a caller skip work (and stop a redraw) when nothing is
+// moving.
+pub fn spring_settled(s: Spring, target: f64) bool {
+    let dv: f64 = s.v - target;
+    if (dv < 0.0) { dv = 0.0 - dv; }
+    let sv: f64 = s.vel;
+    if (sv < 0.0) { sv = 0.0 - sv; }
+    return dv < 0.0005 && sv < 0.01;
+}
+
+pub fn ease_out_cubic(t: f64) f64 {
+    let x: f64 = 1.0 - m.saturate(t);
+    return 1.0 - x * x * x;
+}
+
+pub fn ease_in_out(t: f64) f64 {
+    let x: f64 = m.saturate(t);
+    return x * x * (3.0 - 2.0 * x);
+}
+
+pub fn ease_out_quint(t: f64) f64 {
+    let x: f64 = 1.0 - m.saturate(t);
+    return 1.0 - x * x * x * x * x;
+}
+
+// Which slot of a staggered entrance a given index starts in.
+pub fn stagger(i: i32, step: f64) f64 {
+    return (i as f64) * step;
+}

@@ -1,0 +1,301 @@
+// core/layout.zag — row/column/grid layout producing stable Rects per node.
+//
+// W2 item 5. Pure Zag, no allocation. Operates on caller-owned arrays.
+
+@import("geom.zag") as g
+
+const DIR_ROW: i32 = 0;
+const DIR_COLUMN: i32 = 1;
+
+const SIZE_FIXED: i32 = 0;
+const SIZE_FLEX: i32 = 1;
+const SIZE_AUTO: i32 = 2;
+
+const ALIGN_START: i32 = 0;
+const ALIGN_CENTER: i32 = 1;
+const ALIGN_END: i32 = 2;
+const ALIGN_STRETCH: i32 = 3;
+
+pub struct LayoutStyle {
+    direction: i32,
+    padding: g.Edges,
+    margin: g.Edges,
+    gap: f32,
+    width_mode: i32,
+    height_mode: i32,
+    width: f32,
+    height: f32,
+    content_w: f32,
+    content_h: f32,
+    align_items: i32,
+    columns: i32,
+}
+
+pub fn style_default() LayoutStyle {
+    return LayoutStyle{
+        .direction = DIR_ROW,
+        .padding = g.edges(0.0, 0.0, 0.0, 0.0),
+        .margin = g.edges(0.0, 0.0, 0.0, 0.0),
+        .gap = 0.0,
+        .width_mode = SIZE_AUTO,
+        .height_mode = SIZE_AUTO,
+        .width = 0.0,
+        .height = 0.0,
+        .content_w = 0.0,
+        .content_h = 0.0,
+        .align_items = ALIGN_STRETCH,
+        .columns = 1,
+    };
+}
+
+pub struct LayoutResult {
+    outer: g.Rect,
+    inner: g.Rect,
+    content: g.Rect,
+}
+
+fn resolved_main_size(style: LayoutStyle, is_row: bool, available: f32) f32 {
+    let mode: i32 = 0;
+    if (is_row) { mode = style.width_mode; } else { mode = style.height_mode; }
+    let fixed: f32 = 0.0;
+    if (is_row) { fixed = style.width; } else { fixed = style.height; }
+    let content: f32 = 0.0;
+    if (is_row) { content = style.content_w; } else { content = style.content_h; }
+    if (mode == SIZE_FIXED) { return fixed; }
+    if (mode == SIZE_FLEX) {
+        if (available > 0.0) { return available; }
+        return fixed;
+    }
+    return content;
+}
+
+fn resolved_cross_size(style: LayoutStyle, is_row: bool, available: f32) f32 {
+    let mode: i32 = 0;
+    if (is_row) { mode = style.height_mode; } else { mode = style.width_mode; }
+    let fixed: f32 = 0.0;
+    if (is_row) { fixed = style.height; } else { fixed = style.width; }
+    let content: f32 = 0.0;
+    if (is_row) { content = style.content_h; } else { content = style.content_w; }
+    if (mode == SIZE_FIXED) { return fixed; }
+    if (mode == SIZE_FLEX) {
+        if (available > 0.0) { return available; }
+        return fixed;
+    }
+    if (mode == SIZE_AUTO and available > 0.0) { return available; }
+    return content;
+}
+
+fn margin_main(style: LayoutStyle, is_row: bool) f32 {
+    if (is_row) { return style.margin.left + style.margin.right; }
+    return style.margin.top + style.margin.bottom;
+}
+
+fn margin_cross(style: LayoutStyle, is_row: bool) f32 {
+    if (is_row) { return style.margin.top + style.margin.bottom; }
+    return style.margin.left + style.margin.right;
+}
+
+fn flex_weight(style: LayoutStyle, is_row: bool) f32 {
+    let mode: i32 = 0;
+    if (is_row) { mode = style.width_mode; } else { mode = style.height_mode; }
+    if (mode != SIZE_FLEX) { return 0.0; }
+    let w: f32 = 0.0;
+    if (is_row) { w = style.width; } else { w = style.height; }
+    if (w <= 0.0) { return 1.0; }
+    return w;
+}
+
+pub fn layout_linear(
+    container_style: LayoutStyle,
+    container_content: g.Rect,
+    children_styles: []LayoutStyle,
+    children_results: []LayoutResult,
+    count: i32,
+    out_w: *f32,
+    out_h: *f32,
+) void {
+    let is_row: bool = container_style.direction == DIR_ROW;
+    let main_avail: f32 = 0.0;
+    if (is_row) { main_avail = container_content.w; } else { main_avail = container_content.h; }
+    let cross_avail: f32 = 0.0;
+    if (is_row) { cross_avail = container_content.h; } else { cross_avail = container_content.w; }
+
+    let total_fixed: f32 = 0.0;
+    let total_flex: f32 = 0.0;
+    let i: i32 = 0;
+    while (i < count) {
+        let cs: LayoutStyle = children_styles[i];
+        let fw: f32 = flex_weight(cs, is_row);
+        if (fw > 0.0) {
+            total_flex = total_flex + fw;
+            total_fixed = total_fixed + margin_main(cs, is_row);
+        } else {
+            let s: f32 = resolved_main_size(cs, is_row, 0.0);
+            total_fixed = total_fixed + s + margin_main(cs, is_row);
+        }
+        i = i + 1;
+    }
+    if (count > 1) {
+        total_fixed = total_fixed + container_style.gap * ((count - 1) as f32);
+    }
+    let remaining: f32 = 0.0;
+    let rem_tmp: f32 = main_avail - total_fixed;
+    if (rem_tmp > 0.0) { remaining = rem_tmp; } else { remaining = 0.0; }
+
+    let cursor: f32 = 0.0;
+    let max_cross: f32 = 0.0;
+    i = 0;
+    while (i < count) {
+        let cs: LayoutStyle = children_styles[i];
+        let fw: f32 = flex_weight(cs, is_row);
+
+        let main_size: f32 = 0.0;
+        if (fw > 0.0 and total_flex > 0.0) {
+            main_size = remaining * (fw / total_flex);
+        } else {
+            main_size = resolved_main_size(cs, is_row, 0.0);
+        }
+
+        let child_cross_avail: f32 = cross_avail - margin_cross(cs, is_row);
+        let cross_size: f32 = 0.0;
+        if (container_style.align_items == ALIGN_STRETCH) {
+            cross_size = resolved_cross_size(cs, is_row, child_cross_avail);
+            if (cross_size < 0.0) { cross_size = 0.0; }
+        } else {
+            let cmode: i32 = 0;
+            if (is_row) { cmode = cs.height_mode; } else { cmode = cs.width_mode; }
+            if (cmode == SIZE_AUTO) {
+                if (is_row) { cross_size = cs.content_h; } else { cross_size = cs.content_w; }
+            } else {
+                cross_size = resolved_cross_size(cs, is_row, 0.0);
+            }
+        }
+        if (cross_size < 0.0) { cross_size = 0.0; }
+
+        let m_main_start: f32 = 0.0;
+        if (is_row) { m_main_start = cs.margin.left; } else { m_main_start = cs.margin.top; }
+        let m_cross_start: f32 = 0.0;
+        if (is_row) { m_cross_start = cs.margin.top; } else { m_cross_start = cs.margin.left; }
+        let m_cross_end: f32 = 0.0;
+        if (is_row) { m_cross_end = cs.margin.bottom; } else { m_cross_end = cs.margin.right; }
+
+        let space_cross: f32 = cross_avail - cross_size - m_cross_start - m_cross_end;
+        let cross_pos: f32 = m_cross_start;
+        if (container_style.align_items == ALIGN_CENTER) {
+            if (space_cross > 0.0) { cross_pos = m_cross_start + space_cross / 2.0; }
+        } else if (container_style.align_items == ALIGN_END) {
+            if (space_cross > 0.0) { cross_pos = m_cross_start + space_cross; }
+        }
+
+        let bx: f32 = 0.0;
+        let by: f32 = 0.0;
+        let bw: f32 = 0.0;
+        let bh: f32 = 0.0;
+        if (is_row) {
+            bx = container_content.x + cursor + cs.margin.left;
+            by = container_content.y + cross_pos;
+            bw = main_size;
+            bh = cross_size;
+        } else {
+            bx = container_content.x + cross_pos;
+            by = container_content.y + cursor + cs.margin.top;
+            bw = cross_size;
+            bh = main_size;
+        }
+
+        let outer_rect: g.Rect = g.rect(0.0, 0.0, 0.0, 0.0);
+        if (is_row) {
+            outer_rect = g.rect(container_content.x + cursor, container_content.y + cross_pos - m_cross_start,
+                   main_size + cs.margin.left + cs.margin.right,
+                   cross_size + m_cross_start + m_cross_end);
+        } else {
+            outer_rect = g.rect(container_content.x + cross_pos - m_cross_start, container_content.y + cursor,
+                   cross_size + m_cross_start + m_cross_end,
+                   main_size + cs.margin.top + cs.margin.bottom);
+        }
+        let inner_rect: g.Rect = g.rect(bx, by, bw, bh);
+        let content_rect: g.Rect = g.rect_inset(inner_rect, cs.padding);
+
+        children_results[i] = LayoutResult{
+            .outer = outer_rect,
+            .inner = inner_rect,
+            .content = content_rect,
+        };
+
+        let child_cross_extent: f32 = cross_size + margin_cross(cs, is_row);
+        if (child_cross_extent > max_cross) { max_cross = child_cross_extent; }
+
+        cursor = cursor + margin_main(cs, is_row) + main_size;
+        if (i < count - 1) { cursor = cursor + container_style.gap; }
+        i = i + 1;
+    }
+
+    if (is_row) {
+        out_w.* = cursor;
+        out_h.* = max_cross;
+    } else {
+        out_w.* = max_cross;
+        out_h.* = cursor;
+    }
+}
+
+pub fn layout_grid(
+    container_style: LayoutStyle,
+    container_content: g.Rect,
+    children_styles: []LayoutStyle,
+    children_results: []LayoutResult,
+    count: i32,
+    out_w: *f32,
+    out_h: *f32,
+) void {
+    let cols: i32 = 1;
+    if (container_style.columns > 0) { cols = container_style.columns; }
+    let gap: f32 = container_style.gap;
+    let total_gap: f32 = gap * ((cols - 1) as f32);
+    let cell_w: f32 = (container_content.w - total_gap) / (cols as f32);
+    if (cell_w < 0.0) { cell_w = 0.0; }
+
+    let y: f32 = container_content.y;
+    let i: i32 = 0;
+    while (i < count) {
+        let row_start: i32 = i;
+        let row_h: f32 = 0.0;
+        let col: i32 = 0;
+        while (col < cols and (row_start + col) < count) {
+            let idx: i32 = row_start + col;
+            let cs: LayoutStyle = children_styles[idx];
+            let h: f32 = cs.content_h + cs.padding.top + cs.padding.bottom + cs.margin.top + cs.margin.bottom;
+            if (cs.height_mode == SIZE_FIXED) { h = cs.height + cs.margin.top + cs.margin.bottom; }
+            if (h > row_h) { row_h = h; }
+            col = col + 1;
+        }
+        col = 0;
+        while (col < cols and (row_start + col) < count) {
+            let idx: i32 = row_start + col;
+            let cs: LayoutStyle = children_styles[idx];
+            let x: f32 = container_content.x + (cell_w + gap) * (col as f32);
+            let cell_rect: g.Rect = g.rect(x, y, cell_w, row_h);
+            let inner: g.Rect = g.rect_inset(cell_rect, cs.margin);
+            let content: g.Rect = g.rect_inset(inner, cs.padding);
+            children_results[idx] = LayoutResult{ .outer = cell_rect, .inner = inner, .content = content };
+            col = col + 1;
+        }
+        y = y + row_h;
+        if ((row_start + cols) < count) { y = y + gap; }
+        i = i + cols;
+    }
+    out_w.* = container_content.w;
+    out_h.* = y - container_content.y;
+}
+
+// Re-export constants as values accessible via functions is not needed;
+// we expose them through public wrapper functions for cross-module use.
+pub fn dir_row() i32 { return DIR_ROW; }
+pub fn dir_column() i32 { return DIR_COLUMN; }
+pub fn size_fixed() i32 { return SIZE_FIXED; }
+pub fn size_flex() i32 { return SIZE_FLEX; }
+pub fn size_auto() i32 { return SIZE_AUTO; }
+pub fn align_start() i32 { return ALIGN_START; }
+pub fn align_center() i32 { return ALIGN_CENTER; }
+pub fn align_end() i32 { return ALIGN_END; }
+pub fn align_stretch() i32 { return ALIGN_STRETCH; }

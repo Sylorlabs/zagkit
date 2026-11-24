@@ -1,0 +1,131 @@
+// demo/live.zag — the control centre running in a real macOS window.
+//
+//   SDK=$(xcrun --show-sdk-path)
+//   as -arch arm64 -o host/trampolines.o host/trampolines.s
+//   znc demo/live.zag host/trampolines.o --target macos-arm64 --dynamic \
+//     -F "$SDK/System/Library/Frameworks" \
+//     -framework AppKit -framework Foundation -framework CoreText \
+//     -framework CoreGraphics -framework CoreFoundation -framework QuartzCore \
+//     -o /tmp/zagkit_live
+//   /tmp/zagkit_live            # run it, from a terminal
+//
+// This is the frontend end to end: a real window, real typography, the real
+// widget kit, real mouse input, and the real glass material — every frame
+// composited by `render/hdr.zag` and presented through a CALayer.
+//
+// The input path is polled rather than event-driven (see host/macos.zag for why)
+// but its shape is exactly what `ui.ctx_begin` takes, so the widgets cannot tell
+// the difference.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/text.zag") as text
+@import("../ui/kit.zag") as ui
+@import("../render/gpu.zag") as gp
+@import("../render/draw.zag") as draw
+@import("../host/macos.zag") as host
+@import("centre.zag") as appui
+
+fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
+                mx: f64, my: f64, down: i32) void {
+    let r: f64 = 6.0 + (down as f64) * 1.5;
+    draw.fill_circle(fb, mx, my, r + 1.5, p.*.black, 0.30);
+    draw.fill_circle(fb, mx, my, r, p.*.white, 0.92);
+}
+
+// Staging caps, in pixels: the panel's sample region and its own box. Sized once
+// so a frame never allocates.
+fn BG_PX() i32 { return 700 * 520; }
+fn OUT_PX() i32 { return 560 * 400; }
+
+fn main() i32 {
+    let frames: i32 = -1;
+    if (_zag_argc() > 1) { frames = _zag_str_to_i64(_zag_arg(1)) as i32; }
+
+    let p: ui.Pal = ui.palette();
+    let a_title: text.Atlas = text.atlas_new("SF Pro Display", 26.0);
+    let a_body: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
+    let a_small: text.Atlas = text.atlas_new("SF Pro Text", 12.0);
+    let w: i32 = appui.W();
+    let h: i32 = appui.H();
+
+    // The static layer, baked once, exactly as the offline renderer does.
+    let bg: hdr.Fb = hdr.fb_new(w, h);
+    appui.wallpaper(&bg);
+    appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+
+    let fb: hdr.Fb = hdr.fb_new(w, h);
+    let app: appui.App = appui.app_new();
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX());
+    let capbuf: *u8 = _zag_malloc(256) as *u8;
+    let caplen: i32 = gp.report(&gpu, capbuf, 256);
+    _zag_println(capbuf[0..caplen]);
+    _zag_free(capbuf as *i8);
+    let ctx: ui.Ctx = ui.ctx_new();
+    let pctbuf: *u8 = _zag_malloc(8) as *u8;
+    let buf: *u8 = _zag_malloc(w * h * 3) as *u8;
+    let lut: *f64 = hdr.srgb_lut_new();
+
+    let win: host.Window = host.open("Zagkit - Control Centre", w, h, 60.0, 60.0);
+    _zag_print("window status="); print_i32(host.status(&win)); _zag_println("");
+    let t_start: i64 = _zag_clock_monotonic_ms();
+    let f: i32 = 0;
+    let keep: i32 = 1;
+    if (host.status(&win) != 0) {
+        _zag_println("could not open a window");
+        keep = 0;
+    }
+    while (keep != 0) {
+        keep = host.poll(&win);
+
+        hdr.fb_copy(&fb, &bg);
+        ui.ctx_begin(&ctx, host.mouse_x(&win), host.mouse_y(&win),
+                     host.mouse_down(&win), host.mouse_press(&win),
+                     host.mouse_release(&win),
+                     (f as f64) * 0.0166667, 0.0166667);
+        appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+        // The pointer is drawn where the host reports it, which is the same
+        // place the widget layer just hit-tested against.
+        let mx: f64 = host.mouse_x(&win);
+        let my: f64 = host.mouse_y(&win);
+        if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+            draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
+        }
+
+        // Encode on the GPU; the CPU path is the fallback when no device.
+        let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
+        if (enc_ok == 0) {
+            hdr.fb_to_rgb8_lut(&fb, buf, lut);
+        }
+        host.present(&win, buf);
+
+        // ~60 Hz. A real compositor would block on the display link.
+        host.sleep_ms(16);
+
+        f = f + 1;
+        if (frames > 0 && f >= frames) { keep = 0; }
+    }
+    let shown: i32 = host.verify(&win);
+    let t_end: i64 = _zag_clock_monotonic_ms();
+    let span: i32 = (t_end - t_start) as i32;
+    _zag_print("presented="); print_i32(shown);
+    _zag_print(" frames="); print_i32(f);
+    _zag_print(" ms="); print_i32(span);
+    _zag_print(" fps=");
+    if (span > 0) { print_i32((f * 1000) / span); } else { print_i32(0); }
+    _zag_println("");
+
+    host.close(&win);
+    gp.close(&gpu);
+    ui.ctx_free(&ctx);
+    _zag_free(buf as *i8);
+    _zag_free(pctbuf as *i8);
+    _zag_free(lut as *i8);
+    hdr.fb_free(&fb);
+    hdr.fb_free(&bg);
+    text.atlas_free(&a_title);
+    text.atlas_free(&a_body);
+    text.atlas_free(&a_small);
+    return 0;
+}

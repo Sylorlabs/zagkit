@@ -1,0 +1,361 @@
+// core/loop.zag — the single poll loop. One thread, one loop, explicit state.
+//
+// W2 item 4. Pure Zag. No async, no threads, no allocator calls, no sleeping.
+//
+// The shape is Zenith's `main_daw.zig` / `main_window.zig` loop after removing
+// everything platform-specific:
+//
+//     poll -> dispatch -> layout -> draw -> present -> repeat
+//
+// Zenith (commit 3d78af6) did exactly this in `zig/main_daw.zig` with a
+// `std.time.sleep(16 * std.time.ns_per_ms)` for pacing. That sleep is the one
+// thing NOT ported: pacing belongs to the host `poll()`, which is allowed to
+// block on the platform's own display link / event queue. This loop never
+// blocks and never spins on the clock.
+//
+// Contract for a host (see docs/w2/W2-4-event-loop.md):
+//   poll(ctx, out_slots) -> n   // n >= 0, 0 = nothing pending, < 0 = error
+//                               // fills at most out_slots.len events, oldest first
+//   present(ctx, target) -> 1|0 // target.pixels is RGBA8 straight alpha
+//   now_ns(ctx) -> i64          // monotonic ns; must be non-decreasing
+//   request_close(ctx) -> i32   // teardown request; called at most once, on close
+//   size(ctx, &w, &h, &scale) -> 1|0   // initial logical size + backing scale
+//
+// Contract for an app/widget tree:
+//   dispatch(ctx, event, input) -> 1 handled / 0 ignored / < 0 fatal
+//   resize(ctx, w, h, scale) -> 1|0    // surface size changed; reallocate here
+//   layout(ctx, w, h, scale) -> 1|0    // once per frame, after all events
+//   draw(ctx, target) -> 1|0           // fill target.pixels for this frame
+//
+// Every hook returns i32, including the "void" ones. VERIFIED language limit:
+// Zag refuses `fn(...) void` as a function VALUE (`arm64: unknown identifier`
+// for the referenced function), while `fn(...) i32` stores in a struct field
+// and calls through the field correctly. See docs/w2/W2-4-event-loop.md.
+//
+// Why the app hooks are function pointers and not a widget-tree call: item 3
+// (`core/widget.zag`) owns the tree, and this file must not depend on it. The
+// four hooks above are the complete surface the tree needs to expose; wiring
+// them to `widget_dispatch` / `layout_*` / `draw_*` is a two-line adapter and
+// keeps the loop swappable against a null host (which is exactly what
+// `tests/w2_loop_headless.zag` does).
+//
+// Frame accounting: one loop iteration == one frame == exactly one `tick`
+// dispatch, one `layout`, one `draw`, one `present`. A `close` event that
+// arrives in a frame is dispatched, and the frame still completes layout/draw/
+// present; the loop then exits with `loop_exit_close()`. That ordering means
+// "frames_ran == presents" always, with no half-frame special case.
+//
+// Allocation: ZERO. The event buffer and the pixel buffer are caller-owned
+// (`LoopConfig.events` / `LoopConfig.pixels`). The loop reads the allocator
+// counters only to fill `LoopStats`, so a fixture can prove no growth.
+
+@import("event.zag") as ev
+
+// Compiler-owned allocator telemetry (available on macos-arm64; verified in
+// tests/run_allocator_lifetime.sh). Declared here once — consumers read
+// LoopStats instead of redeclaring them.
+extern fn _zag_allocator_live_bytes() i64;
+extern fn _zag_allocator_peak_live_bytes() i64;
+extern fn _zag_allocator_allocation_count() i64;
+
+// ── exit codes ──────────────────────────────────────────────────────────────
+
+fn loop_exit_close() i32 { return 0; }            // clean: host/UI asked to close
+fn loop_exit_frame_limit() i32 { return 1; }      // clean: configured frame budget exhausted
+fn loop_exit_host_error() i32 { return 2; }       // poll/present/size/clock failure
+fn loop_exit_surface_too_small() i32 { return 3; } // resize exceeded pixel buffer
+fn loop_exit_app_error() i32 { return 4; }        // app draw/resize/dispatch failed
+
+fn loop_exit_name(code: i32) []u8 {
+    if (code == 0) { return "close"; }
+    if (code == 1) { return "frame_limit"; }
+    if (code == 2) { return "host_error"; }
+    if (code == 3) { return "surface_too_small"; }
+    if (code == 4) { return "app_error"; }
+    return "unknown";
+}
+
+// ── surface handed to draw() and present() ──────────────────────────────────
+
+struct FrameTarget {
+    pixels: *u8,      // RGBA8, straight alpha, row-major, top-left origin
+    capacity: i32,    // bytes available at `pixels`
+    width: i32,       // logical points
+    height: i32,
+    stride: i32,      // bytes per row = width * 4 (no padding)
+    scale: f64,       // backing pixels per point; backends render w*scale
+}
+
+fn target_bytes(width: i32, height: i32) i32 {
+    return width * height * 4;
+}
+
+// ── hook tables ─────────────────────────────────────────────────────────────
+
+struct AppHooks {
+    ctx: *i8,
+    dispatch: fn(*i8, ev.Event, *ev.InputState) i32,
+    resize: fn(*i8, i32, i32, f64) i32,
+    layout: fn(*i8, i32, i32, f64) i32,
+    draw: fn(*i8, *FrameTarget) i32,
+}
+
+struct HostHooks {
+    ctx: *i8,
+    poll: fn(*i8, []ev.Event) i32,
+    present: fn(*i8, *FrameTarget) i32,
+    now_ns: fn(*i8) i64,
+    request_close: fn(*i8) i32,
+    size: fn(*i8, *i32, *i32, *f64) i32,
+}
+
+struct LoopConfig {
+    max_frames: i32,           // 0 = run until close (a runaway loop then never ends)
+    max_polls_per_frame: i32,  // bounds a host that never empties its queue
+    events: *ev.Event,         // caller-owned event slot buffer
+    events_capacity: i32,
+    pixels: *u8,               // caller-owned RGBA8 surface
+    pixel_capacity: i32,
+    frame_budget_ns: i64,      // per-frame dispatch budget; 0 = unlimited drain
+}
+
+struct LoopStats {
+    frames: i32,
+    presents: i32,
+    polls: i32,
+    events: i32,
+    ticks: i32,
+    resizes: i32,
+    close_seen: i32,
+    frame_budget_hits: i32,
+    exit_code: i32,
+    last_now_ns: i64,
+    max_frame_ns: i64,
+    live_bytes_start: i64,
+    live_bytes_end: i64,
+    peak_bytes: i64,
+    allocs_start: i64,
+    allocs_end: i64,
+}
+
+fn loop_stats_init() LoopStats {
+    return LoopStats{
+        .frames = 0, .presents = 0, .polls = 0, .events = 0, .ticks = 0,
+        .resizes = 0, .close_seen = 0, .frame_budget_hits = 0, .exit_code = 0,
+        .last_now_ns = 0, .max_frame_ns = 0, .live_bytes_start = 0,
+        .live_bytes_end = 0, .peak_bytes = 0, .allocs_start = 0, .allocs_end = 0,
+    };
+}
+
+// ── the loop ────────────────────────────────────────────────────────────────
+
+fn zagkit_loop_run(app: *AppHooks, host: *HostHooks, cfg: *LoopConfig, stats: *LoopStats) i32 {
+    stats.* = loop_stats_init();
+    stats.*.live_bytes_start = _zag_allocator_live_bytes();
+    stats.*.allocs_start = _zag_allocator_allocation_count();
+
+    // Validate the caller-owned buffers before touching the host.
+    if (cfg.*.events == null as *ev.Event) {
+        stats.*.exit_code = loop_exit_app_error();
+        return stats.*.exit_code;
+    }
+    if (cfg.*.events_capacity <= 0) {
+        stats.*.exit_code = loop_exit_app_error();
+        return stats.*.exit_code;
+    }
+    if (cfg.*.pixels == null as *u8 || cfg.*.pixel_capacity <= 0) {
+        stats.*.exit_code = loop_exit_app_error();
+        return stats.*.exit_code;
+    }
+
+    let input: ev.InputState = ev.input_state_init();
+    let target: FrameTarget = FrameTarget{
+        .pixels = cfg.*.pixels,
+        .capacity = cfg.*.pixel_capacity,
+        .width = 0, .height = 0, .stride = 0, .scale = 1.0,
+    };
+
+    // Initial surface size comes from the host once; later changes arrive as
+    // `resize` events so a host needs only one extra hook.
+    let width: i32 = 0;
+    let height: i32 = 0;
+    let scale: f64 = 1.0;
+    if (host.size(host.ctx, &width, &height, &scale) != 1) {
+        stats.*.exit_code = loop_exit_host_error();
+        return stats.*.exit_code;
+    }
+    if (width <= 0 || height <= 0) {
+        stats.*.exit_code = loop_exit_host_error();
+        return stats.*.exit_code;
+    }
+    target.width = width;
+    target.height = height;
+    target.stride = width * 4;
+    target.scale = scale;
+    if (target_bytes(width, height) > cfg.*.pixel_capacity) {
+        stats.*.exit_code = loop_exit_surface_too_small();
+        return stats.*.exit_code;
+    }
+    if (app.resize(app.ctx, width, height, scale) != 1) {
+        stats.*.exit_code = loop_exit_app_error();
+        return stats.*.exit_code;
+    }
+
+    let slots: []ev.Event = (cfg.*.events)[0..cfg.*.events_capacity];
+    let max_polls: i32 = cfg.*.max_polls_per_frame;
+    if (max_polls <= 0) { max_polls = 1; }
+
+    let frames: i32 = 0;
+    let last_now: i64 = 0;
+    let exit_code: i32 = loop_exit_frame_limit();
+    let done: i32 = 0;
+
+    while (done == 0) {
+        if (cfg.*.max_frames > 0 && frames >= cfg.*.max_frames) {
+            exit_code = loop_exit_frame_limit();
+            break;
+        }
+
+        let frame_start: i64 = host.now_ns(host.ctx);
+        if (frames > 0 && frame_start < last_now) {
+            exit_code = loop_exit_host_error();   // monotonic clock regressed
+            break;
+        }
+        let dt: i64 = frame_start - last_now;
+        if (frames == 0) { dt = 0; }
+        last_now = frame_start;
+        stats.*.last_now_ns = frame_start;
+
+        // 1. tick — the loop, never the host, owns this event.
+        let tick: ev.TickEvent = ev.TickEvent{
+            .now_ns = frame_start, .frame = frames as i64, .dt_ns = dt,
+        };
+        let tick_ev: ev.Event = ev.Event{ .tick = tick };
+        ev.input_apply(&input, tick_ev);
+        stats.*.events = stats.*.events + 1;
+        stats.*.ticks = stats.*.ticks + 1;
+        if (app.dispatch(app.ctx, tick_ev, &input) < 0) {
+            exit_code = loop_exit_app_error();
+            break;
+        }
+
+        // 2. poll + dispatch, bounded by count and by wall time.
+        let close_this_frame: i32 = 0;
+        let polls: i32 = 0;
+        while (polls < max_polls) {
+            let n: i32 = host.poll(host.ctx, slots);
+            stats.*.polls = stats.*.polls + 1;
+            if (n < 0) {
+                exit_code = loop_exit_host_error();
+                done = 1;
+                break;
+            }
+            if (n == 0) { break; }
+
+            let count: i32 = n;
+            if (count > cfg.*.events_capacity) { count = cfg.*.events_capacity; }
+            let i: i32 = 0;
+            while (i < count) {
+                let e: ev.Event = slots[i];
+                ev.input_apply(&input, e);
+                stats.*.events = stats.*.events + 1;
+                if (ev.event_is_close(e) == 1) {
+                    stats.*.close_seen = 1;
+                    close_this_frame = 1;
+                }
+                // Resize is applied before dispatch so the handler observes the
+                // new surface via the app's own resize hook, not a stale size.
+                switch (e) {
+                    .resize => |r| {
+                        if (r.width <= 0 || r.height <= 0) {
+                            exit_code = loop_exit_host_error();
+                            done = 1;
+                            break;
+                        }
+                        target.width = r.width;
+                        target.height = r.height;
+                        target.stride = r.width * 4;
+                        target.scale = r.scale;
+                        stats.*.resizes = stats.*.resizes + 1;
+                        if (app.resize(app.ctx, r.width, r.height, r.scale) != 1) {
+                            exit_code = loop_exit_app_error();
+                            done = 1;
+                            break;
+                        }
+                    }
+                    .none, .close, .tick, .pointer_down, .pointer_up,
+                    .pointer_move, .scroll, .key_down, .key_up, .text_input,
+                    .focus_gained, .focus_lost => {}
+                }
+                if (done == 1) { break; }
+                if (app.dispatch(app.ctx, e, &input) < 0) {
+                    exit_code = loop_exit_app_error();
+                    done = 1;
+                    break;
+                }
+                i = i + 1;
+            }
+            if (done == 1) { break; }
+            polls = polls + 1;
+            if (close_this_frame == 1) { break; }
+            if (cfg.*.frame_budget_ns > 0) {
+                if (host.now_ns(host.ctx) - frame_start >= cfg.*.frame_budget_ns) {
+                    stats.*.frame_budget_hits = stats.*.frame_budget_hits + 1;
+                    break;
+                }
+            }
+        }
+        if (done == 1) { break; }
+
+        // 3. the surface must still hold the (possibly resized) frame.
+        if (target.width <= 0 || target.height <= 0) {
+            exit_code = loop_exit_host_error();
+            break;
+        }
+        if (target_bytes(target.width, target.height) > cfg.*.pixel_capacity) {
+            exit_code = loop_exit_surface_too_small();
+            break;
+        }
+        target.stride = target.width * 4;
+
+        // 4. layout, 5. draw, 6. present — exactly once each, every frame.
+        if (app.layout(app.ctx, target.width, target.height, target.scale) != 1) {
+            exit_code = loop_exit_app_error();
+            break;
+        }
+        if (app.draw(app.ctx, &target) != 1) {
+            exit_code = loop_exit_app_error();
+            break;
+        }
+        if (host.present(host.ctx, &target) != 1) {
+            exit_code = loop_exit_host_error();
+            break;
+        }
+
+        frames = frames + 1;
+        stats.*.frames = frames;
+        stats.*.presents = stats.*.presents + 1;
+        let frame_ns: i64 = host.now_ns(host.ctx) - frame_start;
+        if (frame_ns > stats.*.max_frame_ns) { stats.*.max_frame_ns = frame_ns; }
+
+        if (close_this_frame == 1) {
+            host.request_close(host.ctx);
+            exit_code = loop_exit_close();
+            break;
+        }
+    }
+
+    stats.*.exit_code = exit_code;
+    stats.*.live_bytes_end = _zag_allocator_live_bytes();
+    stats.*.allocs_end = _zag_allocator_allocation_count();
+    stats.*.peak_bytes = _zag_allocator_peak_live_bytes();
+    return exit_code;
+}
+
+// Honest reporting for the app: the loop never allocated, so growth must be 0.
+// Exposed as a function so fixtures do not re-derive the rule.
+fn loop_no_allocation_growth(stats: LoopStats) i32 {
+    if (stats.live_bytes_end != stats.live_bytes_start) { return 0; }
+    if (stats.allocs_end != stats.allocs_start) { return 0; }
+    return 1;
+}

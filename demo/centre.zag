@@ -1,0 +1,462 @@
+// demo/centre.zag — the control-centre UI, host-agnostic.
+//
+// This is the whole application minus its entry point: layout, state, the baked
+// background, and the per-frame draw. `demo/app.zag` renders it to PNG frames and
+// `demo/live.zag` runs it in a real window, which is the point of splitting it —
+// the same UI code drives both, so "it looks right in the frames" and "it works
+// in the window" cannot drift apart.
+
+// demo/app.zag — the control-centre app: a fully interactive UI end to end.
+//
+//   znc demo/app.zag --target macos-arm64 --dynamic -F $SDK/... \
+//     -framework CoreText -framework CoreGraphics -framework CoreFoundation \
+//     -o /tmp/zagapp
+//   /tmp/zagapp still  /tmp/still.png          # one frame, hero framing
+//   /tmp/zagapp frames /tmp/frames 24 200      # frames [24, 200) at 30 fps
+//
+// WHAT THIS PROVES
+// ----------------
+// Everything below is driven by one event stream (pointer + buttons) in the same
+// way a window host would drive it: `app_step` consumes input, `app_draw` paints.
+// Swapping the scripted input for a real window's events is the entire change
+// needed to make this a desktop app — that adapter is the next piece of work and
+// it is where the GPU path lands (see docs/w3/UI-STATUS.md).
+//
+// The layout is a real app: a window with a title bar and a list, and a glass
+// control panel laid across the window's bottom-right corner so it refracts two
+// kinds of content at once — the window's own text and the wallpaper's rings.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/sdf.zag") as sdf
+@import("../render/draw.zag") as draw
+@import("../render/glass.zag") as glass
+@import("../render/text.zag") as text
+@import("../ui/anim.zag") as anim
+@import("../ui/kit.zag") as ui
+@import("../render/gpu.zag") as gp
+@import("../render/glass.zag") as glass
+
+pub fn lin(c: f64) f64 {
+    return m.pow_d(m.saturate(c), 2.2);
+}
+
+pub fn W() i32 { return 1100; }
+pub fn H() i32 { return 720; }
+
+// ── layout, in one place so the script can aim at widgets ───────────────────
+
+pub fn card_x() f64 { return 60.0; }
+pub fn card_y() f64 { return 52.0; }
+pub fn card_w() f64 { return 980.0; }
+pub fn card_h() f64 { return 566.0; }
+
+pub fn panel_x() f64 { return 556.0; }
+pub fn panel_y() f64 { return 322.0; }
+pub fn panel_w() f64 { return 508.0; }
+pub fn panel_h() f64 { return 348.0; }
+
+pub fn content_x() f64 { return panel_x() + 30.0; }
+pub fn content_w() f64 { return panel_w() - 60.0; }
+
+pub fn seg_y() f64 { return panel_y() + 108.0; }
+pub fn slider_y() f64 { return panel_y() + 150.0; }
+pub fn toggle1_y() f64 { return panel_y() + 206.0; }
+pub fn toggle2_y() f64 { return panel_y() + 248.0; }
+pub fn apply_btn_y() f64 { return panel_y() + 296.0; }
+
+pub fn row_x() f64 { return card_x() + 40.0; }
+pub fn row_y(i: i32) f64 { return card_y() + 128.0 + (i as f64) * 84.0; }
+pub fn row_w() f64 { return 460.0; }
+pub fn row_h() f64 { return 76.0; }
+
+pub fn dock_x(i: i32) f64 { return 132.0 + (i as f64) * 88.0; }
+pub fn dock_y() f64 { return 640.0; }
+
+// ── persistent app state ───────────────────────────────────────────────────
+
+pub struct App {
+    night: i32,
+    truetone: i32,
+    motion: i32,
+    brightness: f64,
+    appearance: i32,
+    clicked_row: i32,
+    applied: i32,
+    apply_flash: f64,
+}
+
+pub fn app_new() App {
+    return App{
+        .night = 1, .truetone = 0, .motion = 1, .brightness = 0.62,
+        .appearance = 1, .clicked_row = 0, .applied = 0, .apply_flash = 0.0,
+    };
+}
+
+// ── the wallpaper, baked once ──────────────────────────────────────────────
+
+fn rings(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, rmax: f64) void {
+    let x0: i32 = m.floor_d(cx - rmax) as i32;
+    let x1: i32 = m.ceil_d(cx + rmax) as i32;
+    let y0: i32 = m.floor_d(cy - rmax) as i32;
+    let y1: i32 = m.ceil_d(cy + rmax) as i32;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = m.len2(fx - cx, fy - cy);
+            if (d < rmax) {
+                let band: f64 = m.frac_d(d / 20.0);
+                let on: f64 = m.smoothstep(0.30, 0.36, band) * (1.0 - m.smoothstep(0.80, 0.86, band));
+                let hue: f64 = m.frac_d(d / 240.0);
+                let cr: f64 = lin(0.14) + lin(0.60) * on * (0.4 + 0.6 * hue);
+                let cg: f64 = lin(0.30) + on * lin(0.50) * 0.7;
+                let cb: f64 = lin(0.42) + on * lin(0.58) * (0.8 - 0.4 * hue);
+                let a: f64 = 0.38 + 0.34 * on;
+                let c: m.V3 = m.v3(cr, cg, cb);
+                hdr.fb_blend(fb, px, py, c, a);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void {
+    let w: f64 = W() as f64;
+    let h: f64 = H() as f64;
+    let top: m.V3 = m.v3(lin(0.075), lin(0.090), lin(0.150));
+    let bot: m.V3 = m.v3(lin(0.012), lin(0.014), lin(0.032));
+    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0, top, bot, 1.0, 2.2);
+    let warm: m.V3 = m.v3(lin(1.0), lin(0.60), lin(0.28));
+    draw.glow(fb, 190.0, 60.0, 780.0, warm, 0.20, 2.8);
+    let cool: m.V3 = m.v3(lin(0.18), lin(0.80), lin(0.95));
+    draw.glow(fb, 1180.0, 820.0, 820.0, cool, 0.20, 2.6);
+    rings(fb, 1160.0, 300.0, 210.0);
+    rings(fb, 180.0, 690.0, 170.0);
+    let red: m.V3 = m.v3(lin(1.0), lin(0.44), lin(0.32));
+    draw.fill_circle(fb, 1190.0, 620.0, 74.0, red, 1.0);
+    let yellow: m.V3 = m.v3(lin(1.0), lin(0.88), lin(0.42));
+    draw.fill_circle(fb, 1244.0, 668.0, 48.0, yellow, 0.95);
+    let blue: m.V3 = m.v3(lin(0.38), lin(0.56), lin(1.0));
+    draw.fill_circle(fb, 1112.0, 680.0, 34.0, blue, 0.95);
+
+    // soft diagonal bands over everything
+    let py: i32 = 0;
+    while (py < H()) {
+        let px: i32 = 0;
+        while (px < W()) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let t: f64 = (fx * 0.86 + fy * 0.5) / 150.0;
+            let f: f64 = t - m.floor_d(t);
+            let band: f64 = m.smoothstep(0.0, 0.16, f) * (1.0 - m.smoothstep(0.5, 0.66, f));
+            let a: f64 = band * 0.04;
+            if (a > 0.001) {
+                let c: m.V3 = m.v3(lin(0.35), lin(0.55), lin(0.85));
+                hdr.fb_blend(fb, px, py, c, a);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    // grain
+    let y: i32 = 0;
+    while (y < H()) {
+        let x: i32 = 0;
+        while (x < W()) {
+            let n: f64 = m.hash2(x, y) - 0.5;
+            let g: f64 = n * 0.0045;
+            let c: m.V3 = m.v3(g, g, g);
+            hdr.fb_add(fb, x, y, c, 1.0);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// ── the window, also baked (it does not move) ──────────────────────────────
+
+pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
+                 a_title: @borrows *text.Atlas, a_body: @borrows *text.Atlas,
+                 a_small: @borrows *text.Atlas) void {
+    ui.card_direct(fb, card_x(), card_y(), card_w(), card_h(), 26.0);
+    // title bar
+    let hx: f64 = card_x();
+    let hy: f64 = card_y();
+    draw.fill_box(fb, hx, hy, card_w(), 62.0, 26.0, m.v3(lin(0.24), lin(0.26), lin(0.34)), 0.60);
+    draw.fill_box(fb, hx, hy + 46.0, card_w(), 16.0, 0.0, m.v3(lin(0.24), lin(0.26), lin(0.34)), 0.60);
+    let dot_r: m.V3 = m.v3(lin(1.0), lin(0.42), lin(0.42));
+    let dot_y: m.V3 = m.v3(lin(1.0), lin(0.80), lin(0.32));
+    let dot_g: m.V3 = m.v3(lin(0.32), lin(0.90), lin(0.50));
+    draw.fill_circle(fb, hx + 26.0, hy + 31.0, 6.0, dot_r, 0.95);
+    draw.fill_circle(fb, hx + 47.0, hy + 31.0, 6.0, dot_y, 0.95);
+    draw.fill_circle(fb, hx + 68.0, hy + 31.0, 6.0, dot_g, 0.95);
+    let _e: f64 = text.draw(fb, a_title, hx + 96.0, hy + 40.0, "Control Centre", p.*.text, 0.95);
+    let _e2: f64 = text.draw(fb, a_body, hx + 96.0, hy + 58.0, "Zagkit - liquid glass interface", p.*.dim, 0.55);
+    // section heading
+    let _e3: f64 = text.draw(fb, a_body, row_x(), row_y(0) - 26.0, "CONNECTED", p.*.faint, 0.65);
+
+    // "Now playing" block: the panel's top-left corner crosses its bottom edge,
+    // so the glass refracts live text and a live progress bar — the cheapest
+    // possible proof that it is a lens and not a blur.
+    draw.hgrad_box(fb, 560.0, 96.0, 440.0, 300.0, 22.0,
+                   m.v3(lin(0.62), lin(0.36), lin(0.86)), m.v3(lin(0.20), lin(0.55), lin(0.72)), 0.85);
+    let _m1: f64 = text.draw(fb, a_small, 588.0, 146.0, "NOW PLAYING", p.*.text, 0.55);
+    let _m2: f64 = text.draw(fb, a_title, 588.0, 186.0, "Liquid Motion", p.*.text, 0.95);
+    let _m3: f64 = text.draw(fb, a_body, 588.0, 210.0, "Zagkit Sessions", p.*.text, 0.62);
+    draw.fill_box(fb, 588.0, 266.0, 384.0, 5.0, 2.5, p.*.white, 0.22);
+    draw.fill_box(fb, 588.0, 266.0, 236.0, 5.0, 2.5, p.*.white, 0.85);
+    let _m4: f64 = text.draw(fb, a_small, 588.0, 294.0, "1:42", p.*.text, 0.55);
+    let _m5: f64 = text.draw(fb, a_small, 908.0, 294.0, "4:08", p.*.text, 0.55);
+    draw.fill_circle(fb, 950.0, 352.0, 22.0, p.*.white, 0.85);
+    draw.fill_box(fb, 946.0, 344.0, 8.0, 16.0, 2.0, m.v3(lin(0.10), lin(0.12), lin(0.16)), 0.85);
+    draw.fill_box(fb, 958.0, 344.0, 8.0, 16.0, 2.0, m.v3(lin(0.10), lin(0.12), lin(0.16)), 0.85);
+}
+
+// ── per-frame drawing ─────────────────────────────────────────────────────
+
+pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
+            gpu: @borrows_mut *gp.Gpu, p: @borrows *ui.Pal,
+            app: @borrows_mut *App,
+            a_title: @borrows *text.Atlas, a_body: @borrows *text.Atlas,
+            a_small: @borrows *text.Atlas, a_small_scratch: @borrows_mut *u8) void {
+    // ── the glass control panel, laid across the window's corner ──
+    //
+    // This is the one surface big enough that the per-pixel material dominates a
+    // frame, so it is the one that goes to the GPU. `gp.panel` renders it on the
+    // GPU when a device is available and falls back to the CPU material
+    // otherwise, and both paths take the same parameters.
+    // The material runs on the GPU when one is available. `gp.panel` owns that
+    // decision (see render/gpu.zag) and falls back to the CPU material.
+    // The material runs on the GPU when one is available; `gp.panel` owns that
+    // decision and falls back to the CPU material.
+    let _used_gpu: i32 = gp.panel(gpu, fb, panel_x(), panel_y(), panel_w(), panel_h(),
+                                  30.0, 34.0, 7.0, 0.0);
+
+    let _t1: f64 = text.draw(fb, a_title, content_x(), panel_y() + 50.0,
+                             "Display", p.*.text, 0.96);
+    let _t2: f64 = text.draw(fb, a_small, content_x(), panel_y() + 70.0,
+                             "Appearance, brightness and comfort", p.*.dim, 0.60);
+
+    let _l0: f64 = text.draw(fb, a_small, content_x(), seg_y() - 8.0,
+                             "APPEARANCE", p.*.faint, 0.70);
+    // Mutable values go through plain locals and are written back: taking the
+    // address of a field through a borrowed pointer is a *shared* borrow in
+    // edition 2027, and the widget needs to write.
+    let appearance: i32 = app.*.appearance;
+    let seg_changed: i32 = ui.segmented3(c, fb, p, 4, a_body, content_x(), seg_y(),
+                                         content_w(), 38.0, "Light", "Dark", "Auto", &appearance);
+    app.*.appearance = appearance;
+
+    // Brightness: the value text is rebuilt from the live number each frame,
+    // formatted by hand into a fixed buffer so a frame allocates nothing.
+    let pv: i32 = (app.*.brightness * 100.0 + 0.5) as i32;
+    let plen: i32 = fmt_pct(pv, a_small_scratch);
+    let pct: []u8 = a_small_scratch[0..plen];
+    let bright: f64 = app.*.brightness;
+    ui.slider_row(c, fb, p, 8, a_body, content_x(), slider_y(), content_w(), 52.0,
+                  "Brightness", &bright, pct);
+    if (bright != app.*.brightness) { app.*.brightness = bright; }
+
+    if (ui.toggle_row(c, fb, p, 12, a_body, content_x(), toggle1_y(), content_w(), 40.0,
+                      "Night Shift", app.*.night) != 0) {
+        app.*.night = 1 - app.*.night;
+    }
+    if (ui.toggle_row(c, fb, p, 16, a_body, content_x(), toggle2_y(), content_w(), 40.0,
+                      "True Tone", app.*.truetone) != 0) {
+        app.*.truetone = 1 - app.*.truetone;
+    }
+
+    let accent: m.V3 = p.*.accent;
+    if (ui.button(c, fb, p, 24, a_body, content_x(), apply_btn_y(), 160.0, 42.0,
+                  "Apply to All", accent) != 0) {
+        app.*.applied = 1;
+        app.*.apply_flash = 1.0;
+    }
+    if (app.*.apply_flash > 0.0) {
+        let _fl: f64 = text.draw(fb, a_small, content_x() + 176.0, apply_btn_y() + 26.0,
+                                 "Applied", p.*.accent, app.*.apply_flash * 0.9);
+        app.*.apply_flash = app.*.apply_flash - c.*.dt * 1.4;
+        if (app.*.apply_flash < 0.0) { app.*.apply_flash = 0.0; }
+    }
+
+    // ── list rows (drawn under the panel's right edge on purpose) ──
+    let r: i32 = 0;
+    while (r < 4) {
+        let id: i32 = 30 + r * 3;
+        let sel: i32 = ui.list_row(c, fb, p, id, a_body, row_x(), row_y(r), row_w(), row_h(),
+                                   row_title(r), row_sub(r), row_dot(p, r));
+        if (sel != 0) { app.*.clicked_row = r + 1; }
+        r = r + 1;
+    }
+    if (app.*.clicked_row > 0) {
+        let rr: i32 = app.*.clicked_row - 1;
+        let _e: f64 = text.draw(fb, a_small, row_x(), row_y(3) + row_h() + 30.0,
+                                "Selected: connected device", p.*.faint, 0.5);
+        let _e2: i64 = rr as i64;
+    }
+
+    // ── dock ──
+    let d: i32 = 0;
+    while (d < 5) {
+        let dx: f64 = dock_x(d);
+        // Dock tiles go through the same GPU material path as the hero panel;
+        // `panel_fx` decides (small panels still take the CPU material).
+        let tg: glass.Glass = glass.glass_default(dx, dock_y(), 72.0, 72.0);
+        tg.expn = 4.2;
+        tg.bevel = 13.0;
+        tg.thickness = 72.0 * 0.42;
+        tg.blur = 2.0;
+        tg.dispersion = 0.03;
+        tg.rim = 0.9;
+        let _tile: i32 = gp.panel_fx(gpu, fb, tg, 0.0, 8.0, 16.0, 0.34, 4.0, 0.24);
+        let hue: f64 = (d as f64) * 0.2;
+        let cr: f64 = m.mix_d(0.95, 0.55, hue);
+        let cg: f64 = m.mix_d(0.55, 0.85, hue);
+        let cb: f64 = m.mix_d(0.35, 0.95, hue);
+        let ic: m.V3 = m.v3(lin(cr), lin(cg), lin(cb));
+        draw.fill_box(fb, dx + 20.0, dock_y() + 20.0, 32.0, 32.0, 10.0, ic, 0.85);
+        d = d + 1;
+    }
+}
+
+// "62%" without touching the allocator.
+pub fn fmt_pct(v: i32, buf: @borrows_mut *u8) i32 {
+    let n: i32 = v;
+    if (n < 0) { n = 0; }
+    if (n > 100) { n = 100; }
+    let i: i32 = 0;
+    if (n >= 100) {
+        buf[0] = 49; buf[1] = 48; buf[2] = 48; i = 3;
+    } else if (n >= 10) {
+        buf[0] = (48 + n / 10) as u8;
+        buf[1] = (48 + n - (n / 10) * 10) as u8;
+        i = 2;
+    } else {
+        buf[0] = (48 + n) as u8;
+        i = 1;
+    }
+    buf[i] = 37;
+    return i + 1;
+}
+
+pub fn row_title(r: i32) []u8 {
+    if (r == 0) { return "Studio Display"; }
+    if (r == 1) { return "AirPods Max"; }
+    if (r == 2) { return "Keyboard"; }
+    return "Trackpad";
+}
+
+pub fn row_sub(r: i32) []u8 {
+    if (r == 0) { return "Connected / 5K / 60 Hz"; }
+    if (r == 1) { return "Connected / 82%"; }
+    if (r == 2) { return "Connected / 100%"; }
+    return "Connected / 74%";
+}
+
+pub fn row_dot(p: @borrows *ui.Pal, r: i32) m.V3 {
+    if (r == 0) { return p.*.accent; }
+    if (r == 1) { return p.*.warn; }
+    if (r == 2) { return p.*.accent; }
+    return p.*.faint;
+}
+
+// ── the scripted pointer ──────────────────────────────────────────────────
+//
+// A timeline of pointer positions and button edges, in the same shape a real
+// window host delivers them. Coordinates come from the layout functions above,
+// so moving a control moves the script with it.
+
+pub fn lerp_at(f: i32, f0: i32, f1: i32, a: f64, b: f64) f64 {
+    if (f <= f0) { return a; }
+    if (f >= f1) { return b; }
+    let t: f64 = ((f - f0) as f64) / ((f1 - f0) as f64);
+    return m.mix_d(a, b, anim.ease_in_out(t));
+}
+
+pub fn script_x(f: i32) f64 {
+    // idle -> night shift -> brightness knob -> segmented -> apply -> row
+    let p0x: f64 = 300.0;
+    let p1x: f64 = content_x() + content_w() - 60.0;
+    let p2x: f64 = content_x() + content_w() * 0.62;
+    let p3x: f64 = content_x() + content_w() * 0.75;
+    let p4x: f64 = content_x() + 84.0;
+    let p5x: f64 = row_x() + 120.0;
+    if (f < 18) { return p0x; }
+    if (f < 46) { return lerp_at(f, 18, 46, p0x, p1x); }
+    if (f < 78) { return p1x; }
+    if (f < 96) { return lerp_at(f, 78, 96, p1x, p2x); }
+    if (f < 132) { return lerp_at(f, 96, 132, p2x, content_x() + content_w() * 0.80); }
+    if (f < 150) { return lerp_at(f, 132, 150, content_x() + content_w() * 0.80, p3x); }
+    if (f < 172) { return p3x; }
+    if (f < 194) { return lerp_at(f, 172, 194, p3x, p4x); }
+    if (f < 212) { return p4x; }
+    if (f < 238) { return lerp_at(f, 212, 238, p4x, p5x); }
+    return p5x;
+}
+
+pub fn script_y(f: i32) f64 {
+    let y0: f64 = 640.0;
+    let y1: f64 = toggle1_y() + 22.0;
+    let y2: f64 = slider_y() + 34.0;
+    let y3: f64 = seg_y() + 19.0;
+    let y4: f64 = apply_btn_y() + 22.0;
+    let y5: f64 = row_y(1) + 38.0;
+    if (f < 18) { return y0; }
+    if (f < 46) { return lerp_at(f, 18, 46, y0, y1); }
+    if (f < 78) { return y1; }
+    if (f < 96) { return lerp_at(f, 78, 96, y1, y2); }
+    if (f < 132) { return y2; }
+    if (f < 150) { return lerp_at(f, 132, 150, y2, y3); }
+    if (f < 172) { return y3; }
+    if (f < 194) { return lerp_at(f, 172, 194, y3, y4); }
+    if (f < 212) { return y4; }
+    if (f < 238) { return lerp_at(f, 212, 238, y4, y5); }
+    return y5;
+}
+
+pub fn script_down(f: i32) i32 {
+    if (f >= 54 && f < 62) { return 1; }    // click Night Shift
+    if (f >= 100 && f < 124) { return 1; }  // drag brightness
+    if (f >= 158 && f < 164) { return 1; }  // click Auto
+    if (f >= 198 && f < 206) { return 1; }  // click Apply
+    return 0;
+}
+
+// "<dir>/f<number>.png", built by hand into a fixed buffer.
+pub fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
+    let i: i32 = 0;
+    while (i < dir.len && i < 80) {
+        buf[i] = dir[i];
+        i = i + 1;
+    }
+    buf[i] = 47; i = i + 1;      // '/'
+    buf[i] = 102; i = i + 1;     // 'f'
+    let digits: i32 = 0;
+    let t: i32 = f;
+    if (t == 0) { digits = 1; }
+    while (t > 0) {
+        digits = digits + 1;
+        t = t / 10;
+    }
+    let pos: i32 = i + digits;
+    let end: i32 = pos;
+    let n: i32 = f;
+    let k: i32 = 0;
+    while (k < digits) {
+        buf[end - 1 - k] = (48 + n - (n / 10) * 10) as u8;
+        n = n / 10;
+        k = k + 1;
+    }
+    i = end;
+    buf[i] = 46; i = i + 1;      // '.'
+    buf[i] = 112; i = i + 1;     // 'p'
+    buf[i] = 110; i = i + 1;     // 'n'
+    buf[i] = 103; i = i + 1;     // 'g'
+    return i;
+}
+

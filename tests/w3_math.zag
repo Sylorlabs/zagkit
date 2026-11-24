@@ -1,0 +1,173 @@
+// tests/w3_math.zag — W3 item 1 fixture: the numeric kernel.
+//
+// Build:
+//   /Users/Shared/micah/Documents/zag/zag-poc/znc-macos-arm64 tests/w3_math.zag \
+//     --no-zagd --no-analyze -o /tmp/w3_math
+// Run: /tmp/w3_math
+
+@import("std:rt")
+@import("../core/math.zag") as m
+
+fn close(a: f64, b: f64, tol: f64) bool {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d <= tol;
+}
+
+fn check(cond: bool, code: i32, fails: *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(_zag_i64_to_str(code as i64));
+        fails.* = fails.* + 1;
+    }
+}
+
+// |a - b| <= tol
+fn chk(a: f64, b: f64, tol: f64, code: i32, fails: *i32) void {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    check(d <= tol, code, fails);
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fp: *i32 = &fails;
+
+    // ── sqrt over the full scale range, against exact squares ──
+    chk(m.sqrt_d(0.0), 0.0, 0.0, 100, fp);
+    chk(m.sqrt_d(1.0), 1.0, 1e-9, 101, fp);
+    chk(m.sqrt_d(2.0), 1.4142135623730951, 1e-9, 102, fp);
+    chk(m.sqrt_d(9.0), 3.0, 1e-9, 103, fp);
+    chk(m.sqrt_d(1024.0), 32.0, 1e-9, 104, fp);
+    chk(m.sqrt_d(0.0625), 0.25, 1e-9, 105, fp);
+    chk(m.sqrt_d(1e6), 1000.0, 1e-6, 106, fp);
+    chk(m.sqrt_d(3.7e-5), 0.006082762530298219, 1e-9, 107, fp);
+    chk(m.sqrt_fast(2.0), 1.4142135623730951, 1e-5, 108, fp);
+    chk(m.inv_sqrt(4.0), 0.5, 1e-9, 109, fp);
+
+    // ── exp / log round trip ──
+    chk(m.exp_d(0.0), 1.0, 1e-9, 110, fp);
+    chk(m.exp_d(1.0), 2.718281828459045, 1e-7, 111, fp);
+    chk(m.exp_d(-1.0), 0.36787944117144233, 1e-7, 112, fp);
+    chk(m.exp2_d(10.0), 1024.0, 1e-6, 113, fp);
+    chk(m.exp2_d(-3.0), 0.125, 1e-9, 114, fp);
+    chk(m.log2_d(8.0), 3.0, 1e-7, 115, fp);
+    chk(m.log2_d(0.5), -1.0, 1e-7, 116, fp);
+    chk(m.ln_d(2.718281828459045), 1.0, 1e-7, 117, fp);
+    // exp(log(x)) == x across four decades
+    chk(m.exp_d(m.ln_d(0.001)), 0.001, 1e-9, 118, fp);
+    chk(m.exp_d(m.ln_d(1234.5)), 1234.5, 1e-6, 119, fp);
+
+    // ── pow ──
+    chk(m.pow_d(2.0, 10.0), 1024.0, 1e-6, 120, fp);
+    chk(m.pow_d(9.0, 0.5), 3.0, 1e-9, 121, fp);
+    chk(m.pow_d(2.0, -2.0), 0.25, 1e-6, 122, fp);
+    chk(m.pow_d(0.0, 3.0), 0.0, 0.0, 123, fp);
+    chk(m.powi_d(1.5, 4), 5.0625, 1e-9, 124, fp);
+    chk(m.powi_d(2.0, -3), 0.125, 1e-9, 125, fp);
+
+    // ── trig ──
+    chk(m.sin_d(0.0), 0.0, 0.0, 130, fp);
+    chk(m.sin_d(m.half_pi()), 1.0, 1e-6, 131, fp);
+    chk(m.sin_d(m.pi()), 0.0, 1e-4, 132, fp);
+    chk(m.sin_d(m.pi() * 1.5), -1.0, 1e-4, 133, fp);
+    chk(m.sin_d(m.tau() * 3.0 + 0.3), m.sin_d(0.3), 1e-4, 134, fp);
+    chk(m.cos_d(0.0), 1.0, 1e-6, 135, fp);
+    chk(m.cos_d(m.pi()), -1.0, 1e-4, 136, fp);
+    // sin^2 + cos^2 == 1 over a sweep
+    let a: f64 = -6.0;
+    let worst: f64 = 0.0;
+    while (a < 6.0) {
+        let s: f64 = m.sin_d(a);
+        let c: f64 = m.cos_d(a);
+        let e: f64 = m.abs_d(s * s + c * c - 1.0);
+        if (e > worst) { worst = e; }
+        a = a + 0.0173;
+    }
+    check(worst < 1e-5, 137, fp);
+
+    // ── ramps ──
+    chk(m.smoothstep(0.0, 1.0, 0.5), 0.5, 1e-9, 140, fp);
+    chk(m.smoothstep(0.0, 1.0, 0.0), 0.0, 0.0, 141, fp);
+    chk(m.smoothstep(0.0, 1.0, 1.0), 1.0, 0.0, 142, fp);
+    chk(m.smootherstep(0.0, 1.0, 0.5), 0.5, 1e-9, 143, fp);
+    check(m.smootherstep(0.0, 1.0, -1.0) == 0.0, 144, fp);
+    check(m.smootherstep(0.0, 1.0, 2.0) == 1.0, 145, fp);
+    // C2 at the ends. Both ramps have f'(0) = 0, so their second difference is
+    // O(h^3): smootherstep also has f''(0) = 0 (cubic scaling, ratio 1/8),
+    // while smoothstep has f''(0) = 6 (only quadratic scaling, ratio 1/4). The
+    // check discriminates on that, which is exactly the curvature crease the
+    // glass bevel must not have.
+    let h: f64 = 1e-3;
+    let q1: f64 = m.smootherstep(0.0, 1.0, h) - 2.0 * m.smootherstep(0.0, 1.0, 2.0 * h) + m.smootherstep(0.0, 1.0, 3.0 * h);
+    let q2: f64 = m.smootherstep(0.0, 1.0, h * 0.5) - 2.0 * m.smootherstep(0.0, 1.0, h) + m.smootherstep(0.0, 1.0, h * 1.5);
+    check(m.abs_d(q2 / q1 - 0.125) < 0.005, 146, fp);
+    let p1: f64 = m.smoothstep(0.0, 1.0, h) - 2.0 * m.smoothstep(0.0, 1.0, 2.0 * h) + m.smoothstep(0.0, 1.0, 3.0 * h);
+    let p2: f64 = m.smoothstep(0.0, 1.0, h * 0.5) - 2.0 * m.smoothstep(0.0, 1.0, h) + m.smoothstep(0.0, 1.0, h * 1.5);
+    check(m.abs_d(p2 / p1 - 0.25) < 0.01, 147, fp);
+
+    // exp/log must be total: a degenerate distance can hand them ±1e9.
+    // Built at runtime: the arm64 backend rejects float literals this large.
+    let huge: f64 = 1000.0 * 1000.0 * 1000.0;
+    let neg_huge: f64 = 0.0 - huge;
+    chk(m.exp_d(neg_huge), 0.0, 0.0, 148, fp);
+    // Saturation is monotone: the clamped top is above anything real.
+    check(m.exp_d(huge) > m.exp_d(1.0), 149, fp);
+    check(m.exp_d(huge) > 1000000.0, 1491, fp);
+    check(m.pow2i(-60) > 0.0 && m.pow2i(-60) < 0.000000000001, 1492, fp);
+
+    // ── integers / powers of two ──
+    check(m.pow2i(0) == 1.0, 150, fp);
+    check(m.pow2i(10) == 1024.0, 151, fp);
+    chk(m.pow2i(-2), 0.25, 1e-12, 152, fp);
+    check(m.floor_d(-1.5) == -2.0, 153, fp);
+    check(m.ceil_d(-1.5) == -1.0, 154, fp);
+    chk(m.frac_d(2.25), 0.25, 1e-12, 155, fp);
+
+    // ── noise: range, determinism, lattice continuity ──
+    let n: f64 = m.value_noise2(3.25, 7.75);
+    check(n >= 0.0 && n < 1.0, 160, fp);
+    check(n == m.value_noise2(3.25, 7.75), 161, fp);
+    // value noise is exactly the lattice hash at integer coordinates
+    chk(m.value_noise2(4.0, 9.0), m.hash2(4, 9), 1e-12, 162, fp);
+    // and it is continuous across a cell boundary
+    let la: f64 = m.value_noise2(1.9999, 0.5);
+    let lb: f64 = m.value_noise2(2.0001, 0.5);
+    check(m.abs_d(la - lb) < 1e-3, 163, fp);
+    let f1: f64 = m.fbm2(0.5, 0.5, 4);
+    check(f1 >= 0.0 && f1 <= 1.0, 164, fp);
+
+    // ── vectors ──
+    let ax: m.V3 = m.v3(1.0, 0.0, 0.0);
+    let ay: m.V3 = m.v3(0.0, 1.0, 0.0);
+    let cr: m.V3 = m.v3_cross(ax, ay);
+    check(cr.z == 1.0 && cr.x == 0.0, 170, fp);
+    chk(m.v3_dot(ax, ay), 0.0, 1e-12, 171, fp);
+    let nn: m.V3 = m.v3_norm(m.v3(3.0, 4.0, 0.0));
+    chk(nn.x, 0.6, 1e-9, 172, fp);
+    chk(nn.y, 0.8, 1e-9, 173, fp);
+    // reflect a ray straight down off a flat up normal: it must come back up
+    let rf: m.V3 = m.v3_reflect(m.v3(0.0, -1.0, 0.0), m.v3(0.0, 1.0, 0.0));
+    chk(rf.y, 1.0, 1e-12, 174, fp);
+
+    // ── Fresnel ──
+    // normal incidence reflects F0
+    chk(m.fresnel_schlick(1.0, 0.0425), 0.0425, 1e-12, 180, fp);
+    // grazing incidence reflects everything
+    check(m.fresnel_schlick(0.0, 0.0425) > 0.99, 181, fp);
+    // monotone: reflectance must rise as the angle steepens
+    check(m.fresnel_schlick(0.3, 0.0425) > m.fresnel_schlick(0.9, 0.0425), 182, fp);
+    // exact dielectric: 0.02 at normal incidence for IOR 1.5 ((0.5/2.5)^2 * 2)
+    chk(m.fresnel_dielectric(1.0, 1.5), 0.04000000000000001, 1e-6, 183, fp);
+    check(m.fresnel_dielectric(0.0, 1.5) > 0.999, 184, fp);
+
+    _zag_print("W3-1 MATH failures=");
+    _zag_println(_zag_i64_to_str(fails as i64));
+
+    if (fails != 0) {
+        _zag_println("W3-1 MATH: FAIL");
+        return 1;
+    }
+    _zag_println("W3-1 MATH: PASS");
+    return 0;
+}

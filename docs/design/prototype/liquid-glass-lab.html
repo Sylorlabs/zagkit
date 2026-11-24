@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zagkit — liquid glass with real refraction</title>
+<!--
+  Zagkit liquid-glass study.
+
+  Apple-class Liquid Glass is not backdrop-filter: the rim refracts, magnifies,
+  splits into colour, and deforms with the gesture. That requires
+  1. a backdrop capture (render content to a texture),
+  2. a separable blur of that capture,
+  3. a lens model: signed-distance bevel -> surface normal -> UV displacement,
+  4. dispersion (per-channel displacement), fresnel rim, one-light specular,
+  5. an adaptive tint that protects text contrast.
+
+  This is hand-written WebGL2 + GLSL. No three.js, no framework, no CDN.
+  Everything is a Zagkit token. It proves the target; Zagkit's renderer must
+  later produce this from its own IR with a recorded CPU fallback.
+-->
+<style>
+.lab{
+  --canvas:#0B0E14; --base:#12161F; --panel:#171C27; --raised:#1E2431; --inset:#0D1018;
+  --border:rgba(54,86,140,.27); --border-strong:rgba(125,184,255,.34);
+  --text:#F0F4FC; --text2:#A9B4C8; --text3:rgba(150,166,190,.62);
+  --accent:#5B5BF0; --focus:#37D6EE; --ok:#3FBF7A; --warn:#E8A13D;
+  --font:"Inter",-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,monospace;
+  font-family:var(--font);color:var(--text);-webkit-font-smoothing:antialiased;
+  background:var(--canvas);border:1px solid var(--border);border-radius:20px;padding:18px;
+  box-shadow:0 2px 6px rgba(2,6,16,.34),0 10px 28px rgba(2,6,16,.20);
+}
+*{box-sizing:border-box}
+body{margin:0;background:transparent}
+h2{font-size:11px;letter-spacing:.1em;text-transform:uppercase;font-weight:600;color:var(--text2);margin:0}
+.sub{font-size:12px;line-height:1.5;color:var(--text3);margin:4px 0 0;max-width:72ch}
+.sub b{color:var(--text2);font-weight:550}
+code{font-family:var(--mono);font-size:.94em;color:var(--text2)}
+.hd{display:flex;align-items:flex-start;gap:10px;margin:0 0 10px}
+.hd .n{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);
+  border:1px solid var(--border);border-radius:999px;padding:2px 8px;white-space:nowrap}
+
+.stage{position:relative;border-radius:16px;overflow:hidden;border:1px solid var(--border);background:#05070C}
+.stage canvas{display:block;width:100%;height:470px;touch-action:none;cursor:grab}
+.stage canvas:active{cursor:grabbing}
+.hud{position:absolute;left:12px;top:10px;display:flex;flex-direction:column;gap:2px;pointer-events:none}
+.hud .t{font-size:12px;font-weight:550}
+.hud .d{font-family:var(--mono);font-size:10px;color:var(--text3)}
+.pill{position:absolute;right:12px;top:10px;font-family:var(--mono);font-size:10px;
+  color:var(--focus);background:rgba(6,10,18,.6);border:1px solid rgba(55,214,238,.4);
+  border-radius:6px;padding:2px 7px;pointer-events:none}
+.hint{position:absolute;left:12px;bottom:10px;font-size:10.5px;color:rgba(240,244,252,.5);
+  pointer-events:none}
+
+.controls{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin:16px 0 0}
+@media (max-width:720px){ .controls{grid-template-columns:repeat(2,minmax(0,1fr))} }
+.ctl{display:flex;flex-direction:column;gap:5px}
+.ctl label{font-size:10.5px;letter-spacing:.02em;color:var(--text3);display:flex;gap:6px}
+.ctl label b{margin-left:8px;font-family:var(--mono);color:var(--text2);font-weight:400}
+.ctl input[type=range]{
+  -webkit-appearance:none;appearance:none;height:3px;border-radius:99px;background:var(--inset);outline:none;
+}
+.ctl input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:12px;height:12px;border-radius:50%;background:var(--text);
+  border:1px solid var(--border-strong);box-shadow:0 1px 3px rgba(0,0,0,.5);cursor:ew-resize;
+}
+.toggles{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 0}
+.tgl{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:10px;
+  font-size:11.5px;color:var(--text2);background:var(--panel);border:1px solid var(--border);cursor:pointer}
+.tgl:hover{color:var(--text)}
+.tgl[aria-pressed="true"]{background:var(--raised);color:var(--text);border-color:var(--border-strong)}
+.tgl .dot{width:6px;height:6px;border-radius:50%;background:var(--text3)}
+.tgl[aria-pressed="true"] .dot{background:var(--focus);box-shadow:0 0 8px var(--focus)}
+.readout{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 0;padding:9px 11px;border-radius:12px;
+  background:var(--base);border:1px solid var(--border);font-family:var(--mono);font-size:10.5px;color:var(--text2)}
+.readout span b{color:var(--text);font-weight:500}
+#roVerdict{flex:0 0 100%;margin-top:2px}
+.readout .pass{color:var(--ok)}
+.readout .fail{color:var(--warn)}
+</style>
+</head>
+<body>
+<div class="lab" id="lab">
+
+  <div class="hd">
+    <div>
+      <h2>Liquid glass, actually refracting</h2>
+      <p class="sub">A rounded-rect bevel becomes a surface normal, the normal displaces the captured backdrop,
+      and the three channels displace by slightly different amounts — that is the lens. Then one-light specular
+      on the bevel, a fresnel rim, an inner shadow on the dark side, and a tint that adapts to the luminance it
+      is floating over so the label keeps its contrast. Drag the panel: it flexes, and the lens flexes with it.</p>
+    </div>
+    <span class="n">backdrop capture + lens model</span>
+  </div>
+
+  <div class="stage" id="stage">
+    <canvas id="gl" aria-label="Liquid glass panel refracting the content behind it"></canvas>
+    <div class="hud">
+      <div class="t">photo-pcu · command palette</div>
+      <div class="d" id="hudInfo">1 live glass layer</div>
+    </div>
+    <span class="pill" id="perfPill">—</span>
+    <div class="hint">Drag the glass · it squishes and the refraction deforms with it</div>
+  </div>
+
+  <div class="controls">
+    <div class="ctl">
+      <label>Bevel width <b id="vEdge">46 px</b></label>
+      <input type="range" id="edge" min="6" max="80" value="46">
+    </div>
+    <div class="ctl">
+      <label>Refraction <b id="vRefr">42 px</b></label>
+      <input type="range" id="refr" min="0" max="60" value="42">
+    </div>
+    <div class="ctl">
+      <label>Dispersion <b id="vDisp">0.55</b></label>
+      <input type="range" id="disp" min="0" max="100" value="55">
+    </div>
+    <div class="ctl">
+      <label>Blur <b id="vBlur">4 px</b></label>
+      <input type="range" id="blur" min="0" max="20" value="4">
+    </div>
+  </div>
+
+  <div class="toggles">
+    <button class="tgl" id="adaptBtn" aria-pressed="true"><span class="dot"></span>Adaptive tint</button>
+    <button class="tgl" id="liquidBtn" aria-pressed="true"><span class="dot"></span>Liquid flex</button>
+    <button class="tgl" id="transBtn" aria-pressed="false"><span class="dot"></span>Reduced transparency</button>
+  </div>
+
+  <div class="readout">
+    <span>backdrop under label <b id="roLum">—</b></span>
+    <span>label contrast <b id="roContrast">—</b></span>
+    <span>tint applied <b id="roTint">—</b></span>
+    <span id="roVerdict" class="">—</span>
+    <span>passes <b id="roPasses">capture 1 · blur 2 · composite 1</b></span>
+  </div>
+
+</div>
+
+<script>
+(() => {
+"use strict";
+
+window.addEventListener('error', e => {
+  const el = document.getElementById('hudInfo');
+  if (el) el.textContent = 'ERR: ' + (e.message || e.error);
+});
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false });
+if (!gl) { document.getElementById('hudInfo').textContent = 'WebGL2 unavailable'; return; }
+
+/* ------------------------------------------------------------ backdrop art
+   A 2D canvas gives us the "content behind the glass": type, rules, stripes,
+   colour fields. Stripes and type are what make refraction visible at all.   */
+function makeBackdrop(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const x = c.getContext('2d');
+
+  x.fillStyle = '#0A0D12';
+  x.fillRect(0, 0, w, h);
+
+  // colour fields
+  const g1 = x.createRadialGradient(w*0.22, h*0.28, 10, w*0.22, h*0.28, w*0.45);
+  g1.addColorStop(0, 'rgba(58,187,255,.85)'); g1.addColorStop(1, 'rgba(58,187,255,0)');
+  x.fillStyle = g1; x.fillRect(0, 0, w, h);
+  const g2 = x.createRadialGradient(w*0.78, h*0.30, 10, w*0.78, h*0.30, w*0.40);
+  g2.addColorStop(0, 'rgba(160,140,255,.80)'); g2.addColorStop(1, 'rgba(160,140,255,0)');
+  x.fillStyle = g2; x.fillRect(0, 0, w, h);
+  const g3 = x.createRadialGradient(w*0.52, h*0.92, 10, w*0.52, h*0.92, w*0.42);
+  g3.addColorStop(0, 'rgba(232,161,61,.72)'); g3.addColorStop(1, 'rgba(232,161,61,0)');
+  x.fillStyle = g3; x.fillRect(0, 0, w, h);
+
+  // fine grid: the refractive displacement is legible on straight lines
+  x.strokeStyle = 'rgba(255,255,255,.10)';
+  x.lineWidth = 1;
+  for (let gx = 0; gx < w; gx += 22) { x.beginPath(); x.moveTo(gx, 0); x.lineTo(gx, h); x.stroke(); }
+  for (let gy = 0; gy < h; gy += 22) { x.beginPath(); x.moveTo(0, gy); x.lineTo(w, gy); x.stroke(); }
+
+  // high-contrast stripes: the clearest refraction tell
+  x.save();
+  x.translate(0, h * 0.62);
+  for (let i = -w; i < w * 2; i += 26) {
+    x.fillStyle = i % 52 === 0 ? 'rgba(255,255,255,.16)' : 'rgba(0,0,0,.22)';
+    x.beginPath();
+    x.moveTo(i, 0); x.lineTo(i + 13, 0); x.lineTo(i + 13 + h * 0.5, h * 0.36); x.lineTo(i + h * 0.5, h * 0.36);
+    x.closePath(); x.fill();
+  }
+  x.restore();
+
+  // type behind the glass
+  x.fillStyle = 'rgba(240,244,252,.92)';
+  x.font = '600 34px Inter, -apple-system, sans-serif';
+  x.fillText('PRISMSTUDIO', w * 0.06, h * 0.20);
+  x.font = '400 13px Inter, -apple-system, sans-serif';
+  x.fillStyle = 'rgba(240,244,252,.62)';
+  x.fillText('spatial balanced-ternary photonic workbench', w * 0.06, h * 0.245);
+  x.fillStyle = 'rgba(240,244,252,.34)';
+  const lines = [
+    'deterministic voxel design-rule engine',
+    'symbolic phase-aware simulator · clock 50 GHz',
+    'schema v2 · 25 provenance-bearing parameters',
+    'aggressive dark X11 desktop server'
+  ];
+  lines.forEach((t, i) => x.fillText(t, w * 0.06, h * 0.30 + i * 20));
+
+  return c;
+}
+
+function makeLabel(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  x.clearRect(0, 0, w, h);
+  x.fillStyle = '#F0F4FC';
+  x.font = '600 17px Inter, -apple-system, sans-serif';
+  x.fillText('Material stack', 26, 38);
+  x.font = '400 12.5px Inter, -apple-system, sans-serif';
+  const rows = [
+    ['#2FB7FF', 'Chamber', 'fresnel glass · .08'],
+    ['#A08CFF', 'SoM tile', 'matte solid · .35'],
+    ['#E8A13D', 'Emitter', 'emissive · ×2.4']
+  ];
+  rows.forEach((r, i) => {
+    const y = 74 + i * 30;
+    x.fillStyle = r[0];
+    x.beginPath(); x.roundRect(26, y - 9, 9, 9, 2); x.fill();
+    x.fillStyle = 'rgba(240,244,252,.92)';
+    x.fillText(r[1], 44, y);
+    x.fillStyle = 'rgba(240,244,252,.55)';
+    x.textAlign = 'right';
+    x.fillText(r[2], w - 26, y);
+    x.textAlign = 'left';
+  });
+  return c;
+}
+
+/* ------------------------------------------------------------ GL plumbing */
+const VS_QUAD = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const FS_BLIT = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uOffset;
+out vec4 frag;
+void main(){ frag = texture(uTex, vUv + uOffset); }`;
+
+const FS_BLUR = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uDir;        // texel-sized step * direction
+out vec4 frag;
+void main(){
+  // 9-tap gaussian, run twice (separable)
+  float w[5];
+  w[0]=0.227027; w[1]=0.194594; w[2]=0.121622; w[3]=0.054054; w[4]=0.016216;
+  vec3 sum = texture(uTex, vUv).rgb * w[0];
+  for (int i = 1; i < 5; i++){
+    vec2 o = uDir * float(i);
+    sum += texture(uTex, vUv + o).rgb * w[i];
+    sum += texture(uTex, vUv - o).rgb * w[i];
+  }
+  frag = vec4(sum, 1.0);
+}`;
+
+const FS_GLASS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uSharp;      // unblurred backdrop
+uniform sampler2D uBlur;       // blurred backdrop
+uniform vec2  uRes;            // canvas pixels
+uniform vec2  uCenter;         // panel centre, pixels
+uniform vec2  uHalf;           // panel half size, pixels
+uniform float uRadius;
+uniform float uEdge;           // bevel width, pixels
+uniform float uRefr;           // refraction strength, pixels
+uniform float uDisp;           // dispersion 0..1
+uniform vec3  uTint;
+uniform float uTintAlpha;
+uniform float uAdaptive;       // 0/1
+uniform float uTargetL;        // luminance cap for white body text
+uniform vec2  uLight;          // screen-space light direction
+uniform float uSolid;          // reduced-transparency fallback
+out vec4 frag;
+
+float sdRoundBox(vec2 p, vec2 b, float r){
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+void main(){
+  vec2 px = vUv * uRes;
+  vec2 p  = px - uCenter;
+
+  float d  = sdRoundBox(p, uHalf, uRadius);       // <0 inside
+  float inside = -d;
+
+  /* --- drop shadow, cast onto the backdrop (analytic pair, one light) */
+  vec2 so = uLight * 9.0;
+  float ds = sdRoundBox(p - so, uHalf, uRadius);
+  float shadow = 1.0 - smoothstep(-14.0, 12.0, ds);
+  vec3 base = texture(uSharp, vUv).rgb;
+  base *= 1.0 - 0.34 * shadow - 0.16 * (1.0 - smoothstep(0.0, 5.0, abs(ds)));
+
+  float aa = 1.2;
+  float cov = 1.0 - smoothstep(-aa, aa, d);
+  if (cov <= 0.001) { frag = vec4(base, 1.0); return; }
+
+  /* --- bevel normal: gradient of the SDF, thicker near the rim */
+  float e = 1.5;
+  vec2 grad = normalize(vec2(
+    sdRoundBox(p + vec2(e, 0.0), uHalf, uRadius) - sdRoundBox(p - vec2(e, 0.0), uHalf, uRadius),
+    sdRoundBox(p + vec2(0.0, e), uHalf, uRadius) - sdRoundBox(p - vec2(0.0, e), uHalf, uRadius)
+  ) + 1e-5);
+
+  float t = 1.0 - smoothstep(0.0, uEdge, inside);   // 1 at the rim, 0 in the body
+  float bend = pow(t, 1.7);
+
+  /* --- lens: displace inward along the bevel normal, per channel */
+  vec2 dir = -grad * bend * uRefr / uRes;
+  float dis = uDisp * 0.55;
+
+  vec2 uvR = vUv + dir * (1.0 + dis);
+  vec2 uvG = vUv + dir;
+  vec2 uvB = vUv + dir * (1.0 - dis);
+  vec3 refr;
+  refr.r = texture(uBlur, uvR).r;
+  refr.g = texture(uBlur, uvG).g;
+  refr.b = texture(uBlur, uvB).b;
+
+  /* --- adaptive tint: sample what is actually behind, tint to protect text */
+  float lum = dot(refr, vec3(0.2126, 0.7152, 0.0722));
+  // Legibility by construction: how much tint is needed to bring the surface
+  // under the label down to a luminance cap for the text colour?
+  float tintL = dot(uTint, vec3(0.2126, 0.7152, 0.0722));
+  float denom = tintL - lum;
+  if (abs(denom) < 1e-4) denom = 1e-4;      // guard magnitude, keep the sign
+  float need  = (uTargetL - lum) / denom;
+  float tintBase = uTintAlpha * mix(0.42, 1.45, bend);       // clear body, tinted bevel
+  float TINT_BUDGET = 0.60;
+  float tintAmt = uAdaptive > 0.5 ? max(tintBase, min(need, TINT_BUDGET)) : tintBase;
+  vec3 col = mix(refr, uTint, clamp(tintAmt, 0.0, TINT_BUDGET));
+
+  /* --- one-light bevel response: specular on the lit rim, inner shadow opposite */
+  float spec = pow(max(dot(normalize(vec3(grad, 0.55)), normalize(vec3(uLight, 0.85))), 0.0), 16.0);
+  float lit  = max(dot(grad, uLight), 0.0);
+  float unlit = max(-dot(grad, uLight), 0.0);
+  col += vec3(1.0) * spec * bend * 0.85;
+  col += vec3(0.92, 0.96, 1.0) * bend * lit * 0.20;
+  col *= 1.0 - bend * unlit * 0.26;
+
+  /* --- thin bright rim right at the edge (the "glass skin") */
+  float rim = smoothstep(0.72, 1.0, t);
+  col += vec3(1.0) * rim * 0.16 * (0.35 + 0.65 * lit);
+
+  /* --- internal reflection on the far edge: glass thickness */
+  col += vec3(0.85, 0.90, 1.0) * rim * unlit * 0.07;
+
+  /* --- top sheen band, subtle */
+  float band = smoothstep(uHalf.y * 0.15, uHalf.y * 1.05, p.y);
+  col += vec3(1.0) * band * 0.035;
+
+  /* --- reduced transparency: an opaque raised surface, no lens at all */
+  if (uSolid > 0.5) {
+    col = uTint * 0.92 + vec3(0.02);
+    col += vec3(1.0) * rim * 0.10 * lit;
+  }
+
+  frag = vec4(mix(base, col, cov), 1.0);
+}`;
+
+function sh(t, src) {
+  const s = gl.createShader(t);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function prog(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const pBlit = prog(VS_QUAD, FS_BLIT);
+const pBlur = prog(VS_QUAD, FS_BLUR);
+const pGlass = prog(VS_QUAD, FS_GLASS);
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const vb = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+function texFrom(canvasEl, mip = false) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasEl);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+}
+function target(w, h) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { t, f, w, h };
+}
+
+const backdropTex = texFrom(makeBackdrop(1024, 640));
+const labelTex = texFrom(makeLabel(560, 190));
+
+let sharp, blurA, blurB;
+function allocTargets() {
+  const W = canvas.width, H = canvas.height;
+  const hw = Math.max(2, W >> 1), hh = Math.max(2, H >> 1);
+  sharp = target(W, H);
+  blurA = target(hw, hh);
+  blurB = target(hw, hh);
+}
+
+/* ------------------------------------------------------------ panel state */
+const RES = { edge: 34, refr: 26, disp: 0.35, blur: 7,
+  adaptive: true, liquid: true, solid: false };
+const panel = {
+  x: 0, y: 0, tx: 0, ty: 0, vx: 0, vy: 0,
+  sx: 1, sy: 1, tvx: 0, tvy: 0,   // squish
+  half: [186, 108], radius: 30
+};
+let drag = null;
+
+/* ------------------------------------------------------------ frame loop */
+let frameNo = 0, acc = 0, lastReadout = -1e9;
+const start = performance.now();
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    allocTargets();
+    panel.x = panel.tx = w / 2;
+    panel.y = panel.ty = h / 2;
+  }
+}
+
+function spring(o, key, dt, k, c) {
+  const a = -k * (o[key] - o['t' + key[0] + key.slice(1)]) - c * o['v' + key.slice(1)];
+  o['v' + key.slice(1)] += a * dt;
+  o[key] += o['v' + key.slice(1)] * dt;
+}
+
+function render(now) {
+  resize();
+  const W = canvas.width, H = canvas.height;
+  const dt = Math.min(0.033, (now - (render.prev || now)) / 1000);
+  render.prev = now;
+  if (!W || !H) return;
+  applyOverrides();
+
+  /* --- panel spring (position and squish) */
+  const k = RES.liquid ? 180 : 420, c = RES.liquid ? 22 : 42;
+  const tp = { tx: panel.tx, ty: panel.ty };
+  panel.vx += (-k * (panel.x - panel.tx) - c * panel.vx) * dt; panel.x += panel.vx * dt;
+  panel.vy += (-k * (panel.y - panel.ty) - c * panel.vy) * dt; panel.y += panel.vy * dt;
+  panel.tvx += (-k * (panel.sx - 1) - c * panel.tvx) * dt; panel.sx += panel.tvx * dt;
+  panel.tvy += (-k * (panel.sy - 1) - c * panel.tvy) * dt; panel.sy += panel.tvy * dt;
+  if (RES.liquid && !drag) {
+    const sp = Math.hypot(panel.vx, panel.vy) / 900;
+    panel.sx += sp * 0.05; panel.sy -= sp * 0.04;
+  }
+
+  const drift = (now - start) / 1000 * 0.006;
+  const dpr = canvas.width / Math.max(1, canvas.clientWidth);
+  const halfX = panel.half[0] * panel.sx * dpr, halfY = panel.half[1] * panel.sy * dpr;
+
+  gl.bindVertexArray(vao);
+
+  /* --- 1. backdrop capture */
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sharp.f);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(pBlit);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, backdropTex);
+  gl.uniform1i(gl.getUniformLocation(pBlit, 'uTex'), 0);
+  gl.uniform2f(gl.getUniformLocation(pBlit, 'uOffset'), drift, drift * 0.45);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  /* --- 2. separable blur of the capture */
+  const hw = blurA.w, hh = blurA.h;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, blurA.f);
+  gl.viewport(0, 0, hw, hh);
+  gl.useProgram(pBlur);
+  gl.bindTexture(gl.TEXTURE_2D, sharp.t);
+  gl.uniform1i(gl.getUniformLocation(pBlur, 'uTex'), 0);
+  gl.uniform2f(gl.getUniformLocation(pBlur, 'uDir'), (RES.blur + 0.5) / hw, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, blurB.f);
+  gl.viewport(0, 0, hw, hh);
+  gl.bindTexture(gl.TEXTURE_2D, blurA.t);
+  gl.uniform2f(gl.getUniformLocation(pBlur, 'uDir'), 0, (RES.blur + 0.5) / hh);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  /* --- 3. composite */
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(pGlass);
+  const U = n => gl.getUniformLocation(pGlass, n);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sharp.t);
+  gl.uniform1i(U('uSharp'), 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, blurB.t);
+  gl.uniform1i(U('uBlur'), 1);
+
+  gl.uniform2f(U('uRes'), W, H);
+  gl.uniform2f(U('uCenter'), panel.x, panel.y);
+  gl.uniform2f(U('uHalf'), halfX, halfY);
+  gl.uniform1f(U('uRadius'), panel.radius * dpr * Math.min(panel.sx, panel.sy));
+  gl.uniform1f(U('uEdge'), RES.edge * dpr);
+  gl.uniform1f(U('uRefr'), RES.refr * dpr);
+  gl.uniform1f(U('uDisp'), RES.disp);
+  gl.uniform3f(U('uTint'), 0.10, 0.12, 0.17);
+  gl.uniform1f(U('uTintAlpha'), 0.34);
+  gl.uniform1f(U('uAdaptive'), RES.adaptive ? 1 : 0);
+  gl.uniform1f(U('uTargetL'), 0.14);
+  gl.uniform2f(U('uLight'), -0.55, 0.83);
+  gl.uniform1f(U('uSolid'), RES.solid ? 1 : 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  /* --- 4. label inside the glass */
+  gl.useProgram(pBlit);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, labelTex);
+  gl.uniform1i(gl.getUniformLocation(pBlit, 'uTex'), 0);
+  gl.uniform2f(gl.getUniformLocation(pBlit, 'uOffset'), 0, 0);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  const lw = 2 * halfX * 0.86, lh = lw * (190 / 560);
+  gl.viewport(Math.round(panel.x - lw / 2), Math.round(H - (panel.y + lh / 2)),
+              Math.round(lw), Math.round(lh));
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.viewport(0, 0, W, H);
+  gl.disable(gl.BLEND);
+
+  /* --- readouts: what is actually under the label */
+  if (now - lastReadout > 350) {
+    lastReadout = now;
+    const buf = new Uint8Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, blurB.f);
+    const sx = Math.round(Math.min(hw - 1, Math.max(0, panel.x / W * hw)));
+    const sy = Math.round(Math.min(hh - 1, Math.max(0, (1 - panel.y / H) * hh)));
+    gl.readPixels(sx, sy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    reportContrast(buf[0], buf[1], buf[2]);
+  }
+
+  frameNo++;
+  requestAnimationFrame(render);
+}
+
+/* WCAG relative luminance + contrast against the label colour (#F0F4FC) */
+function srgbToLin(v) { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }
+function lum(r, g, b) { return 0.2126 * srgbToLin(r) + 0.7152 * srgbToLin(g) + 0.0722 * srgbToLin(b); }
+function reportContrast(r, g, b) {
+  // blend the sampled backdrop toward the tint the way the shader does
+  const ta = 0.55 * Math.min(1.35, Math.max(0.45, 0.55 + lum(r, g, b) * 0.9));
+  const mixCh = (c, t) => c * (1 - ta) + t * 255 * ta;
+  const fg = lum(240, 244, 252);
+  const TARGET = 0.14, BASE = 0.34, TINT = [0.10, 0.12, 0.17];
+  const gLum = (c) => 0.2126 * (c[0]/255) + 0.7152 * (c[1]/255) + 0.0722 * (c[2]/255);
+  const tintL = 0.2126 * TINT[0] + 0.7152 * TINT[1] + 0.0722 * TINT[2];
+  const curL = gLum([r, g, b]);
+  const denom = Math.abs(tintL - curL) < 1e-4 ? 1e-4 : (tintL - curL);
+  const need = (TARGET - curL) / denom;
+  const TINT_BUDGET = 0.60;
+  const aUsed = RES.adaptive ? Math.min(TINT_BUDGET, Math.max(BASE, need)) : BASE;
+  const overBudget = RES.adaptive && need > TINT_BUDGET;
+  const mixed = TINT.map((t, i) => ([r, g, b][i] / 255) * (1 - aUsed) + t * aUsed);
+  const bg = lum(mixed[0] * 255, mixed[1] * 255, mixed[2] * 255);
+  const ratio = (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+
+  document.getElementById('roLum').textContent = curL.toFixed(2);
+  document.getElementById('roContrast').textContent = ratio.toFixed(1) + ':1';
+  document.getElementById('roTint').textContent = RES.solid ? 'n/a (opaque)' : aUsed.toFixed(2);
+  const v = document.getElementById('roVerdict');
+  const raised = aUsed > BASE + 0.005;
+  if (RES.solid) {
+    v.textContent = 'opaque fallback · contrast set by the surface, not the lens'; v.className = '';
+  } else if (overBudget) {
+    v.textContent = '✗ needs ' + aUsed.toFixed(2) + '→' + need.toFixed(2) + ' tint, over the 0.60 budget — demote to solid';
+    v.className = 'fail';
+  } else if (ratio >= 4.5) {
+    v.textContent = '✓ tint ' + aUsed.toFixed(2) + (raised
+      ? ' solved up to hold 4.5:1' : ' (base) · backdrop already quiet');
+    v.className = 'pass';
+  } else {
+    v.textContent = '✗ below 4.5:1 — demote to solid'; v.className = 'fail';
+  }
+}
+
+/* ------------------------------------------------------------ input */
+canvas.addEventListener('pointerdown', e => {
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (canvas.width / r.width);
+  const y = (e.clientY - r.top) * (canvas.height / r.height);
+  const dpr0 = canvas.width / Math.max(1, canvas.clientWidth);
+  if (Math.abs(x - panel.x) < panel.half[0] * dpr0 && Math.abs(y - panel.y) < panel.half[1] * dpr0) {
+    drag = { dx: x - panel.x, dy: y - panel.y, px: x, py: y };
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (canvas.width / r.width);
+  const y = (e.clientY - r.top) * (canvas.height / r.height);
+  panel.tx = x - drag.dx; panel.ty = y - drag.dy;
+  if (RES.liquid) {
+    // stretch along the drag, like a gel: the lens deforms with the gesture
+    const vx = x - drag.px, vy = y - drag.py;
+    panel.tvx += vx * 0.0016; panel.tvy += vy * 0.0016;
+    const dpr1 = canvas.width / Math.max(1, canvas.clientWidth);
+    panel.tx = Math.max(panel.half[0] * dpr1, Math.min(canvas.width - panel.half[0] * dpr1, panel.tx));
+    panel.ty = Math.max(panel.half[1] * dpr1, Math.min(canvas.height - panel.half[1] * dpr1, panel.ty));
+  }
+  drag.px = x; drag.py = y;
+});
+canvas.addEventListener('pointerup', e => {
+  drag = null;
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+
+/* ------------------------------------------------------------ controls */
+const bind = (id, out, key, scale, fmt) => {
+  const el = document.getElementById(id), lab = document.getElementById(out);
+  const apply = () => {
+    RES[key] = +el.value * scale;
+    lab.textContent = fmt(RES[key]);
+  };
+  el.addEventListener('input', apply); apply();
+};
+bind('edge', 'vEdge', 'edge', 1, v => v.toFixed(0) + ' px');
+bind('refr', 'vRefr', 'refr', 1, v => v.toFixed(0) + ' px');
+bind('disp', 'vDisp', 'disp', 0.01, v => v.toFixed(2));
+bind('blur', 'vBlur', 'blur', 1, v => v.toFixed(0) + ' px');
+
+const adaptBtn = document.getElementById('adaptBtn');
+adaptBtn.addEventListener('click', () => {
+  RES.adaptive = !RES.adaptive;
+  adaptBtn.setAttribute('aria-pressed', String(RES.adaptive));
+});
+const liquidBtn = document.getElementById('liquidBtn');
+liquidBtn.addEventListener('click', () => {
+  RES.liquid = !RES.liquid;
+  liquidBtn.setAttribute('aria-pressed', String(RES.liquid));
+});
+const transBtn = document.getElementById('transBtn');
+transBtn.addEventListener('click', () => {
+  RES.solid = !RES.solid;
+  transBtn.setAttribute('aria-pressed', String(RES.solid));
+  document.getElementById('hudInfo').textContent = RES.solid
+    ? 'material.solid · surface.raised (recorded fallback)'
+    : '1 live glass layer · capture + 2 blur passes';
+  document.getElementById('roPasses').textContent = RES.solid
+    ? 'capture 0 · blur 0 · composite 1'
+    : 'capture 1 · blur 2 · composite 1';
+});
+
+// deterministic capture state: ?px=...&py=...&sx=...&sy=...&solid=1&adapt=0
+const QP = new URLSearchParams(location.search);
+let applied = false;
+function applyOverrides() {
+  if (applied || !canvas.width) return;
+  applied = true;
+  const k = canvas.width / Math.max(1, canvas.clientWidth);
+  if (QP.get('px')) panel.x = panel.tx = +QP.get('px') * k;
+  if (QP.get('py')) panel.y = panel.ty = +QP.get('py') * k;
+  if (QP.get('sx')) panel.sx = +QP.get('sx');
+  if (QP.get('sy')) panel.sy = +QP.get('sy');
+  if (QP.get('solid') === '1') transBtn.click();
+  if (QP.get('adapt') === '0') adaptBtn.click();
+}
+requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

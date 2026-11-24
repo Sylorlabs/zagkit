@@ -1,0 +1,381 @@
+// tests/w2_render_iface.zag — witness for W2 item 8.
+//
+// (a) the interface compiles and a null backend satisfies the vtable
+// (b) a command list round-trips through submit
+// (c) clip push/pop is balanced and a malformed list is rejected
+// (d) diffing an identical list yields zero dirty rects
+// (e) diffing a one-rect change yields exactly that rect
+// (f) overlapping dirty rects coalesce
+// (g) past the cap it falls back to one full-screen rect
+//
+// Exit 0 on success; a nonzero exit code names the first failed assertion.
+
+@import("../render/iface.zag") as iface
+@import("../core/diff.zag") as diff
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+extern fn _zag_free(p: @consumes *i8) void @alloc;
+
+fn mk_cmd_list(cap: i32) iface.CmdList {
+    let c: i32 = cap;
+    if (c < 1) { c = 1; }
+    let bytes: i32 = c * (@sizeOf[iface.Cmd]() as i32);
+    let data: *iface.Cmd = _zag_malloc(bytes) as *iface.Cmd;
+    return iface.cmd_list_init(data, c);
+}
+
+fn free_cmd_list(xs: *iface.CmdList) void {
+    let raw: *i8 = xs.*.data as *i8;
+    _zag_free(raw);
+    xs.*.data = (0 as i64) as *iface.Cmd;
+    xs.*.len = 0;
+    xs.*.cap = 0;
+}
+
+// ── null backend ────────────────────────────────────────────────────────────
+
+struct NullBackend {
+    init_called: i32,
+    deinit_called: i32,
+    resize_calls: i32,
+    begin_calls: i32,
+    submit_calls: i32,
+    end_calls: i32,
+    present_calls: i32,
+    width: i32,
+    height: i32,
+    last_validate: i32,
+    last_bg: iface.Color,
+    recorded: iface.CmdList,
+}
+
+fn null_init(ctx: *u8, w: i32, h: i32) i32 {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.init_called = s.*.init_called + 1;
+    s.*.width = w;
+    s.*.height = h;
+    return 0;
+}
+
+fn null_deinit(ctx: *u8) void {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.deinit_called = s.*.deinit_called + 1;
+}
+
+fn null_resize(ctx: *u8, w: i32, h: i32) i32 {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.resize_calls = s.*.resize_calls + 1;
+    s.*.width = w;
+    s.*.height = h;
+    return 0;
+}
+
+fn null_begin_frame(ctx: *u8, bg: iface.Color) i32 {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.begin_calls = s.*.begin_calls + 1;
+    s.*.last_bg = bg;
+    return 0;
+}
+
+fn null_submit(ctx: *u8, cmds: []iface.Cmd) i32 {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.submit_calls = s.*.submit_calls + 1;
+    let rc: i32 = iface.validate(cmds);
+    s.*.last_validate = rc;
+    if (rc != iface.OK) { return rc; }
+    let i: i32 = 0;
+    while (i < cmds.len) {
+        iface.cmd_list_push(&s.*.recorded, cmds[i]);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn null_end_frame(ctx: *u8) i32 {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.end_calls = s.*.end_calls + 1;
+    return 0;
+}
+
+fn null_present(ctx: *u8, pixels: []u8) i32 {
+    let s: *NullBackend = ctx as *NullBackend;
+    s.*.present_calls = s.*.present_calls + 1;
+    if (pixels.len == 0) { return -1; }
+    return 0;
+}
+
+fn null_backend(ctx: *u8) iface.Backend {
+    return iface.Backend{
+        .ctx = ctx,
+        .name = "null",
+        .init = null_init,
+        .deinit = null_deinit,
+        .resize = null_resize,
+        .begin_frame = null_begin_frame,
+        .submit = null_submit,
+        .end_frame = null_end_frame,
+        .present = null_present,
+    };
+}
+
+// ── helpers ─────────────────────────────────────────────────────────────────
+
+fn fail(code: i32) i32 {
+    print_i32(code);
+    return code;
+}
+
+fn chan(v: i32) u8 {
+    return v as u8;
+}
+
+fn rect_eq(a: iface.Rect, b: iface.Rect) bool {
+    return iface.rect_eq(a, b);
+}
+
+fn reset_recording(s: *NullBackend) void {
+    s.*.recorded.len = 0;
+}
+
+// Scene used by the diff tests.  `a`/`b`/`c`/`d` are color deltas; 0 means
+// unchanged.  A and B overlap; C and D are disjoint from everything.
+fn scene(a: i32, b: i32, c: i32, d: i32) iface.CmdList {
+    let l: iface.CmdList = mk_cmd_list(8);
+    iface.cmd_list_push(&l, iface.rect_cmd(
+        iface.rect(0.0, 0.0, 400.0, 300.0),
+        iface.color_rgb(20, 20, 20)));
+    iface.cmd_list_push(&l, iface.rect_cmd(
+        iface.rect(10.0, 10.0, 50.0, 50.0),
+        iface.color(chan(200 + a), chan(40), chan(40), chan(255))));
+    iface.cmd_list_push(&l, iface.rect_cmd(
+        iface.rect(40.0, 40.0, 50.0, 50.0),
+        iface.color(chan(40), chan(200 + b), chan(40), chan(255))));
+    iface.cmd_list_push(&l, iface.rect_cmd(
+        iface.rect(200.0, 200.0, 10.0, 10.0),
+        iface.color(chan(40), chan(40), chan(200 + c), chan(255))));
+    iface.cmd_list_push(&l, iface.rect_cmd(
+        iface.rect(300.0, 10.0, 10.0, 10.0),
+        iface.color(chan(40), chan(40), chan(200 + d), chan(255))));
+    return l;
+}
+
+fn has_rect(rs: []iface.Rect, n: i32, want: iface.Rect) bool {
+    let i: i32 = 0;
+    while (i < n) {
+        if (rect_eq(rs[i], want)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ── main ────────────────────────────────────────────────────────────────────
+
+fn main() i32 {
+    let state: NullBackend = NullBackend{
+        .init_called = 0, .deinit_called = 0, .resize_calls = 0,
+        .begin_calls = 0, .submit_calls = 0, .end_calls = 0,
+        .present_calls = 0, .width = 0, .height = 0, .last_validate = 0,
+        .last_bg = iface.color_rgb(0, 0, 0), .recorded = mk_cmd_list(16),
+    };
+    let sp: *NullBackend = &state;
+    let ctx: *u8 = sp as *u8;
+    let be: iface.Backend = null_backend(ctx);
+
+    // ── (a) vtable dispatch through a null backend ─────────────────────────
+    if (be.init(be.ctx, 400, 300) != 0) { return fail(1); }
+    if (state.init_called != 1 || state.width != 400 || state.height != 300) {
+        return fail(2);
+    }
+    if (be.resize(be.ctx, 320, 240) != 0 || state.resize_calls != 1 ||
+        state.width != 320 || state.height != 240) { return fail(3); }
+
+    let empty: iface.CmdList = mk_cmd_list(1);
+    let bg: iface.Color = iface.color_rgb(1, 2, 3);
+    if (be.begin_frame(be.ctx, bg) != 0) { return fail(4); }
+    if (be.submit(be.ctx, iface.cmd_list_view(empty)) != 0) { return fail(5); }
+    if (be.end_frame(be.ctx) != 0) { return fail(6); }
+    if (be.present(be.ctx, "rgba") != 0) { return fail(7); }
+    if (state.begin_calls != 1 || state.submit_calls != 1 ||
+        state.end_calls != 1 || state.present_calls != 1) { return fail(8); }
+    if (!iface.color_eq(state.last_bg, bg)) { return fail(9); }
+    free_cmd_list(&empty);
+    print_i32(100); // (a) ok
+
+    // ── (b) command list round-trips through submit ────────────────────────
+    reset_recording(&state);
+    let round: iface.CmdList = mk_cmd_list(16);
+    iface.cmd_list_push(&round, iface.rect_cmd(
+        iface.rect(1.0, 2.0, 30.0, 40.0), iface.color_rgb(10, 20, 30)));
+    iface.cmd_list_push(&round, iface.rounded_rect_cmd(
+        iface.rect(3.0, 4.0, 50.0, 60.0), 8.0, iface.color_rgb(40, 50, 60)));
+    iface.cmd_list_push(&round, iface.glyph_run_cmd(
+        iface.rect(5.0, 6.0, 70.0, 12.0), 2, "AB", 2.0,
+        iface.color_rgb(70, 80, 90)));
+    iface.cmd_list_push(&round, iface.image_cmd(
+        iface.rect(7.0, 8.0, 90.0, 10.0), iface.rect(0.0, 0.0, 1.0, 1.0), 3));
+    iface.cmd_list_push(&round, iface.push_clip_cmd(
+        iface.rect(0.0, 0.0, 320.0, 240.0)));
+    iface.cmd_list_push(&round, iface.pop_clip_cmd());
+    iface.cmd_list_push(&round, iface.push_transform_cmd(
+        iface.transform_translate(4.0, 8.0)));
+    iface.cmd_list_push(&round, iface.pop_transform_cmd());
+
+    if (be.submit(be.ctx, iface.cmd_list_view(round)) != 0) {
+        return fail(20);
+    }
+    if (state.recorded.len != round.len) { return fail(21); }
+    let ri: i32 = 0;
+    while (ri < round.len) {
+        if (!iface.cmd_eq(state.recorded.data[ri], round.data[ri])) {
+            return fail(22);
+        }
+        ri = ri + 1;
+    }
+    // spot-check payload survival across the vtable call
+    if (state.recorded.data[2].font != 2 ||
+        state.recorded.data[2].glyphs.len != 2 ||
+        state.recorded.data[2].glyphs[1] != 'B') { return fail(23); }
+    if (state.recorded.data[3].image != 3) { return fail(24); }
+    free_cmd_list(&round);
+    print_i32(200); // (b) ok
+
+    // ── (c) clip balance + malformed rejection ─────────────────────────────
+    reset_recording(&state);
+    let clipped: iface.CmdList = mk_cmd_list(8);
+    iface.cmd_list_push(&clipped, iface.push_clip_cmd(
+        iface.rect(0.0, 0.0, 160.0, 120.0)));
+    iface.cmd_list_push(&clipped, iface.rect_cmd(
+        iface.rect(1.0, 1.0, 10.0, 10.0), iface.color_rgb(1, 1, 1)));
+    iface.cmd_list_push(&clipped, iface.pop_clip_cmd());
+    if (be.submit(be.ctx, iface.cmd_list_view(clipped)) != 0) {
+        return fail(30);
+    }
+    if (state.recorded.len != 3) { return fail(31); }
+    free_cmd_list(&clipped);
+
+    // unbalanced: push with no pop
+    reset_recording(&state);
+    let unbal: iface.CmdList = mk_cmd_list(4);
+    iface.cmd_list_push(&unbal, iface.push_clip_cmd(
+        iface.rect(0.0, 0.0, 10.0, 10.0)));
+    iface.cmd_list_push(&unbal, iface.rect_cmd(
+        iface.rect(0.0, 0.0, 5.0, 5.0), iface.color_rgb(2, 2, 2)));
+    let rcu: i32 = be.submit(be.ctx, iface.cmd_list_view(unbal));
+    if (rcu != iface.ERR_CLIP_UNBALANCED) { return fail(32); }
+    if (state.recorded.len != 0) { return fail(33); }
+    free_cmd_list(&unbal);
+
+    // underflow: pop with no push
+    reset_recording(&state);
+    let under: iface.CmdList = mk_cmd_list(4);
+    iface.cmd_list_push(&under, iface.rect_cmd(
+        iface.rect(0.0, 0.0, 5.0, 5.0), iface.color_rgb(3, 3, 3)));
+    iface.cmd_list_push(&under, iface.pop_clip_cmd());
+    let rcf: i32 = be.submit(be.ctx, iface.cmd_list_view(under));
+    if (rcf != iface.ERR_CLIP_UNDERFLOW) { return fail(34); }
+    if (state.recorded.len != 0) { return fail(35); }
+    free_cmd_list(&under);
+
+    // unbalanced transform also rejected
+    let unx: iface.CmdList = mk_cmd_list(4);
+    iface.cmd_list_push(&unx, iface.push_transform_cmd(
+        iface.transform_scale(2.0, 2.0)));
+    if (be.submit(be.ctx, iface.cmd_list_view(unx)) !=
+        iface.ERR_TRANSFORM_UNBALANCED) { return fail(36); }
+    free_cmd_list(&unx);
+    print_i32(300); // (c) ok
+
+    // ── diff fixtures ──────────────────────────────────────────────────────
+    let cap: i32 = 16;
+    let outp: *iface.Rect =
+        _zag_malloc(cap * @sizeOf[iface.Rect]()) as *iface.Rect;
+    let out: []iface.Rect = outp[0..cap];
+
+    // (d) identical list -> zero dirty rects
+    let dprev: iface.CmdList = scene(0, 0, 0, 0);
+    let dnext: iface.CmdList = scene(0, 0, 0, 0);
+    let rd: diff.DiffResult = diff.diff(
+        iface.cmd_list_view(dprev), iface.cmd_list_view(dnext),
+        400.0, 300.0, out, cap);
+    if (rd.count != 0 || rd.full_repaint) { return fail(40); }
+    free_cmd_list(&dprev);
+    free_cmd_list(&dnext);
+    print_i32(400); // (d) ok
+
+    // (e) one changed rect -> exactly that rect
+    let eprev: iface.CmdList = scene(0, 0, 0, 0);
+    let enext: iface.CmdList = scene(1, 0, 0, 0);
+    let re: diff.DiffResult = diff.diff(
+        iface.cmd_list_view(eprev), iface.cmd_list_view(enext),
+        400.0, 300.0, out, cap);
+    if (re.count != 1 || re.full_repaint) { return fail(41); }
+    if (!rect_eq(out[0], iface.rect(10.0, 10.0, 50.0, 50.0))) {
+        return fail(42);
+    }
+    free_cmd_list(&eprev);
+    free_cmd_list(&enext);
+    print_i32(500); // (e) ok
+
+    // (f) overlapping dirty rects coalesce (A and B overlap)
+    let fprev: iface.CmdList = scene(0, 0, 0, 0);
+    let fnext: iface.CmdList = scene(1, 1, 0, 0);
+    let rf: diff.DiffResult = diff.diff(
+        iface.cmd_list_view(fprev), iface.cmd_list_view(fnext),
+        400.0, 300.0, out, cap);
+    if (rf.count != 1 || rf.full_repaint) { return fail(43); }
+    // union of (10,10,50,50) and (40,40,50,50)
+    if (!rect_eq(out[0], iface.rect(10.0, 10.0, 80.0, 80.0))) {
+        return fail(44);
+    }
+    free_cmd_list(&fprev);
+    free_cmd_list(&fnext);
+
+    // disjoint changes stay separate
+    let gprev: iface.CmdList = scene(0, 0, 0, 0);
+    let gnext: iface.CmdList = scene(1, 0, 1, 0);
+    let rg: diff.DiffResult = diff.diff(
+        iface.cmd_list_view(gprev), iface.cmd_list_view(gnext),
+        400.0, 300.0, out, cap);
+    if (rg.count != 2 || rg.full_repaint) { return fail(45); }
+    if (!has_rect(out, rg.count, iface.rect(10.0, 10.0, 50.0, 50.0)) ||
+        !has_rect(out, rg.count, iface.rect(200.0, 200.0, 10.0, 10.0))) {
+        return fail(46);
+    }
+    free_cmd_list(&gprev);
+    free_cmd_list(&gnext);
+    print_i32(600); // (f) ok
+
+    // (g) past the cap -> one full-screen rect (3 disjoint changes, cap 2)
+    let hprev: iface.CmdList = scene(0, 0, 0, 0);
+    let hnext: iface.CmdList = scene(1, 0, 1, 1);
+    let rh: diff.DiffResult = diff.diff(
+        iface.cmd_list_view(hprev), iface.cmd_list_view(hnext),
+        400.0, 300.0, out, 2);
+    if (rh.count != 1 || !rh.full_repaint) { return fail(47); }
+    if (!rect_eq(out[0], iface.rect(0.0, 0.0, 400.0, 300.0))) {
+        return fail(48);
+    }
+    free_cmd_list(&hprev);
+    free_cmd_list(&hnext);
+
+    // cap 2 with A/B merged + C leaves exactly 2 -> no fallback
+    let iprev: iface.CmdList = scene(0, 0, 0, 0);
+    let inext: iface.CmdList = scene(1, 1, 1, 0);
+    let ri2: diff.DiffResult = diff.diff(
+        iface.cmd_list_view(iprev), iface.cmd_list_view(inext),
+        400.0, 300.0, out, 2);
+    if (ri2.count != 2 || ri2.full_repaint) { return fail(49); }
+    free_cmd_list(&iprev);
+    free_cmd_list(&inext);
+    print_i32(700); // (g) ok
+
+    let oraw: *i8 = outp as *i8;
+    _zag_free(oraw);
+
+    be.deinit(be.ctx);
+    if (state.deinit_called != 1) { return fail(51); }
+    free_cmd_list(&state.recorded);
+
+    print_i32(0);
+    return 0;
+}

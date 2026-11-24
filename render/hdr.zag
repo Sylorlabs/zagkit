@@ -1,0 +1,524 @@
+// render/hdr.zag — linear-light HDR framebuffer + backdrop blur + output.
+//
+// W3 item 3. Pure Zag. This is the surface the material compositor paints into.
+//
+// WHY HDR AND NOT 8-BIT
+// ---------------------
+// `render/x11_cpu.zag` blends in 8-bit through gamma-correct LUTs, which is
+// right for flat fills. A physically-modelled glass material cannot work that
+// way: a specular lobe and a Fresnel rim routinely land above 1.0, and clipping
+// them at 1.0 during compositing is exactly what makes "fake" glass look like a
+// sticker — the highlight goes flat instead of blooming out of the surface.
+// Here every microsurface term runs past 1.0 in linear light and one tone mapper
+// at the end decides what is white. That is the difference between "a white
+// border" and "a highlight", and it costs one extra float per channel.
+//
+// ONE ARENA, NOT ONE ALLOCATION PER BUFFER
+// ----------------------------------------
+// The surface, its backdrop scratch and the blur scratch live in a single
+// heap block carved into fixed offsets. Three reasons: the frame path makes
+// zero allocator calls (a frame is O(pixels), never O(allocations)); there is
+// exactly one ownership transfer per surface instead of four; and pixel buffers
+// stay contiguous, which is what the blur's row sweeps want.
+//
+// BACKDROP SAMPLING
+// -----------------
+// Glass must see what is *behind it at the moment it is painted*. Because this
+// compositor paints in order into one buffer, "behind it" is simply the pixels
+// already written — so `fb_snap` copies the destination region (expanded to
+// cover the refraction reach) into the scratch area, `fb_blur` blurs that
+// scratch in place, and the material samples it. Stacked glass (glass over
+// glass) needs no special case: the second panel snapshots the first one's
+// output, because that is what is behind it.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+
+@resource
+pub struct Fb {
+    w: i32,
+    h: i32,
+    // One block, carved as [px | snap | blur | row].
+    mem: @owned(_zag_free) *f64,
+    mem_len: i32,
+    off_px: i32,
+    off_snap: i32,
+    off_blur: i32,
+    off_row: i32,
+    snap_x: i32,
+    snap_y: i32,
+    snap_w: i32,
+    snap_h: i32,
+}
+
+// Arena size in floats: four full-surface buffers (surface, snapshot, blurred
+// snapshot, and the blur pass scratch, which is indexed like a full image).
+pub fn fb_floats(w: i32, h: i32) i32 {
+    return w * h * 3 * 4;
+}
+
+pub fn fb_new(w: i32, h: i32) Fb {
+    let wi: i32 = w;
+    let hi: i32 = h;
+    if (wi < 1) { wi = 1; }
+    if (hi < 1) { hi = 1; }
+    let npx: i32 = wi * hi * 3;
+    return Fb{
+        .w = wi,
+        .h = hi,
+        .mem = _zag_malloc(npx * 32) as *f64,
+        .mem_len = npx * 4,
+        .off_px = 0,
+        .off_snap = npx,
+        .off_blur = npx * 2,
+        .off_row = npx * 3,
+        .snap_x = 0,
+        .snap_y = 0,
+        .snap_w = wi,
+        .snap_h = hi,
+    };
+}
+
+pub fn fb_free(fb: @consumes *Fb) void {
+    _zag_free(fb.*.mem as *i8);
+}
+
+// ── pixels ─────────────────────────────────────────────────────────────────
+//
+// Reads clamp, writes are dropped outside the frame: a material that overhangs
+// the canvas must not produce a hard edge where its shader samples.
+
+pub fn fb_inside(fb: @borrows *Fb, x: i32, y: i32) bool {
+    return x >= 0 && y >= 0 && x < fb.*.w && y < fb.*.h;
+}
+
+pub fn fb_get(fb: @borrows *Fb, x: i32, y: i32) m.V3 {
+    let xx: i32 = x;
+    let yy: i32 = y;
+    if (xx < 0) { xx = 0; }
+    if (yy < 0) { yy = 0; }
+    if (xx >= fb.*.w) { xx = fb.*.w - 1; }
+    if (yy >= fb.*.h) { yy = fb.*.h - 1; }
+    let o: i32 = fb.*.off_px + (yy * fb.*.w + xx) * 3;
+    let r: f64 = fb.*.mem[o];
+    let g: f64 = fb.*.mem[o + 1];
+    let b: f64 = fb.*.mem[o + 2];
+    return m.v3(r, g, b);
+}
+
+pub fn fb_set(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3) void {
+    if (!fb_inside(fb, x, y)) { return; }
+    let o: i32 = fb.*.off_px + (y * fb.*.w + x) * 3;
+    fb.*.mem[o] = c.x;
+    fb.*.mem[o + 1] = c.y;
+    fb.*.mem[o + 2] = c.z;
+}
+
+// Source-over in linear light; `a` is coverage*alpha in [0,1].
+pub fn fb_blend(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3, a: f64) void {
+    if (a <= 0.0) { return; }
+    if (!fb_inside(fb, x, y)) { return; }
+    let ia: f64 = 1.0 - a;
+    let o: i32 = fb.*.off_px + (y * fb.*.w + x) * 3;
+    let r: f64 = fb.*.mem[o] * ia + c.x * a;
+    let g: f64 = fb.*.mem[o + 1] * ia + c.y * a;
+    let b: f64 = fb.*.mem[o + 2] * ia + c.z * a;
+    fb.*.mem[o] = r;
+    fb.*.mem[o + 1] = g;
+    fb.*.mem[o + 2] = b;
+}
+
+// Additive light: emissive layers, bloom seeds, specular glints.
+pub fn fb_add(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3, a: f64) void {
+    if (a <= 0.0) { return; }
+    if (!fb_inside(fb, x, y)) { return; }
+    let o: i32 = fb.*.off_px + (y * fb.*.w + x) * 3;
+    let r: f64 = fb.*.mem[o] + c.x * a;
+    let g: f64 = fb.*.mem[o + 1] + c.y * a;
+    let b: f64 = fb.*.mem[o + 2] + c.z * a;
+    fb.*.mem[o] = r;
+    fb.*.mem[o + 1] = g;
+    fb.*.mem[o + 2] = b;
+}
+
+pub fn fb_clear(fb: @borrows_mut *Fb, r: f64, g: f64, b: f64) void {
+    let n: i32 = fb.*.w * fb.*.h * 3;
+    let base: i32 = fb.*.off_px;
+    let rf: f64 = r;
+    let gf: f64 = g;
+    let bf: f64 = b;
+    let i: i32 = 0;
+    while (i < n) {
+        let o: i32 = base + i;
+        fb.*.mem[o] = rf;
+        fb.*.mem[o + 1] = gf;
+        fb.*.mem[o + 2] = bf;
+        i = i + 3;
+    }
+}
+
+// Copy every pixel of `src` into `dst` (same geometry). The widget layer keeps
+// a cached background and starts each frame from it, which is what makes an
+// interactive frame cost only the parts that move.
+pub fn fb_copy(dst: @borrows_mut *Fb, src: @borrows *Fb) void {
+    if (dst.*.w != src.*.w || dst.*.h != src.*.h) { return; }
+    let n: i32 = dst.*.w * dst.*.h * 3;
+    let i: i32 = 0;
+    while (i < n) {
+        dst.*.mem[dst.*.off_px + i] = src.*.mem[src.*.off_px + i];
+        i = i + 1;
+    }
+}
+
+// ── bilinear sampling ─────────────────────────────────────────────────────
+//
+// Half-texel correct: pixel centres sit at (i + 0.5), so a sample at frame
+// coordinate x lands between the centres of floor(x-0.5) and floor(x+0.5).
+// Being half a pixel out is visible on every lens edge — the refracted content
+// stops lining up with the shape that is bending it.
+
+pub fn fb_sample(fb: @borrows *Fb, x: f64, y: f64) m.V3 {
+    let fx: f64 = x - 0.5;
+    let fy: f64 = y - 0.5;
+    let ix: i32 = m.floor_d(fx) as i32;
+    let iy: i32 = m.floor_d(fy) as i32;
+    let tx: f64 = fx - (ix as f64);
+    let ty: f64 = fy - (iy as f64);
+    let c00: m.V3 = fb_get(fb, ix, iy);
+    let c10: m.V3 = fb_get(fb, ix + 1, iy);
+    let c01: m.V3 = fb_get(fb, ix, iy + 1);
+    let c11: m.V3 = fb_get(fb, ix + 1, iy + 1);
+    let a: m.V3 = m.v3_lerp(c00, c10, tx);
+    let b: m.V3 = m.v3_lerp(c01, c11, tx);
+    return m.v3_lerp(a, b, ty);
+}
+
+// ── backdrop snapshot ─────────────────────────────────────────────────────
+
+pub fn fb_snap(fb: @borrows_mut *Fb, x0: i32, y0: i32, x1: i32, y1: i32) void {
+    let ax: i32 = x0;
+    let ay: i32 = y0;
+    let bx: i32 = x1;
+    let by: i32 = y1;
+    if (ax < 0) { ax = 0; }
+    if (ay < 0) { ay = 0; }
+    if (bx > fb.*.w) { bx = fb.*.w; }
+    if (by > fb.*.h) { by = fb.*.h; }
+    if (bx <= ax || by <= ay) {
+        fb.*.snap_w = 0;
+        fb.*.snap_h = 0;
+        return;
+    }
+    fb.*.snap_x = ax;
+    fb.*.snap_y = ay;
+    fb.*.snap_w = bx - ax;
+    fb.*.snap_h = by - ay;
+    let row: i32 = 0;
+    while (row < fb.*.snap_h) {
+        let src: i32 = fb.*.off_px + ((ay + row) * fb.*.w + ax) * 3;
+        let dst: i32 = fb.*.off_snap + row * fb.*.snap_w * 3;
+        let i: i32 = 0;
+        let n: i32 = fb.*.snap_w * 3;
+        while (i < n) {
+            fb.*.mem[dst + i] = fb.*.mem[src + i];
+            i = i + 1;
+        }
+        row = row + 1;
+    }
+}
+
+// Compact-snapshot read in frame coordinates (clamped to the region edge).
+fn snap_get(fb: @borrows *Fb, x: i32, y: i32) m.V3 {
+    if (fb.*.snap_w <= 0 || fb.*.snap_h <= 0) { return m.v3(0.0, 0.0, 0.0); }
+    let lx: i32 = x - fb.*.snap_x;
+    let ly: i32 = y - fb.*.snap_y;
+    let xx: i32 = lx;
+    let yy: i32 = ly;
+    if (xx < 0) { xx = 0; }
+    if (yy < 0) { yy = 0; }
+    if (xx >= fb.*.snap_w) { xx = fb.*.snap_w - 1; }
+    if (yy >= fb.*.snap_h) { yy = fb.*.snap_h - 1; }
+    let o: i32 = fb.*.off_blur + (yy * fb.*.snap_w + xx) * 3;
+    let r: f64 = fb.*.mem[o];
+    let g: f64 = fb.*.mem[o + 1];
+    let b: f64 = fb.*.mem[o + 2];
+    return m.v3(r, g, b);
+}
+
+pub fn snap_sample(fb: @borrows *Fb, x: f64, y: f64) m.V3 {
+    let fx: f64 = x - 0.5;
+    let fy: f64 = y - 0.5;
+    let ix: i32 = m.floor_d(fx) as i32;
+    let iy: i32 = m.floor_d(fy) as i32;
+    let tx: f64 = fx - (ix as f64);
+    let ty: f64 = fy - (iy as f64);
+    let c00: m.V3 = snap_get(fb, ix, iy);
+    let c10: m.V3 = snap_get(fb, ix + 1, iy);
+    let c01: m.V3 = snap_get(fb, ix, iy + 1);
+    let c11: m.V3 = snap_get(fb, ix + 1, iy + 1);
+    let a: m.V3 = m.v3_lerp(c00, c10, tx);
+    let b: m.V3 = m.v3_lerp(c01, c11, tx);
+    return m.v3_lerp(a, b, ty);
+}
+
+// ── separable box blur (three passes ~ Gaussian) ──────────────────────────
+//
+// Clamp-to-edge padding: without it the border of a translucent panel darkens,
+// which reads as a bright line along the panel's inner edge.
+
+fn blur_h(fb: @borrows_mut *Fb, w: i32, h: i32, r: i32) void {
+    let norm: f64 = 1.0 / ((2 * r + 1) as f64);
+    let y: i32 = 0;
+    while (y < h) {
+        let base: i32 = fb.*.off_blur + y * w * 3;
+        let tmp: i32 = fb.*.off_row + y * w * 3;
+        let c: i32 = 0;
+        while (c < 3) {
+            let sr: f64 = 0.0;
+            let i0: i32 = 0;
+            while (i0 <= r) {
+                let xi: i32 = i0;
+                if (xi >= w) { xi = w - 1; }
+                sr = sr + fb.*.mem[base + xi * 3 + c];
+                i0 = i0 + 1;
+            }
+            let im: i32 = 0;
+            while (im < r) {
+                sr = sr + fb.*.mem[base + c];
+                im = im + 1;
+            }
+            let x: i32 = 0;
+            while (x < w) {
+                fb.*.mem[tmp + x * 3 + c] = (sr * norm);
+                let xin: i32 = x + r + 1;
+                if (xin >= w) { xin = w - 1; }
+                let xout: i32 = x - r;
+                let oi: i32 = xout;
+                if (oi < 0) { oi = 0; }
+                sr = sr - fb.*.mem[base + oi * 3 + c];
+                sr = sr + fb.*.mem[base + xin * 3 + c];
+                x = x + 1;
+            }
+            c = c + 1;
+        }
+        let i: i32 = 0;
+        let n: i32 = w * 3;
+        while (i < n) {
+            fb.*.mem[base + i] = fb.*.mem[tmp + i];
+            i = i + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn blur_v(fb: @borrows_mut *Fb, w: i32, h: i32, r: i32) void {
+    let norm: f64 = 1.0 / ((2 * r + 1) as f64);
+    let x: i32 = 0;
+    while (x < w) {
+        let c: i32 = 0;
+        while (c < 3) {
+            let sr: f64 = 0.0;
+            let i0: i32 = 0;
+            while (i0 <= r) {
+                let yi: i32 = i0;
+                if (yi >= h) { yi = h - 1; }
+                sr = sr + fb.*.mem[fb.*.off_blur + (yi * w + x) * 3 + c];
+                i0 = i0 + 1;
+            }
+            let im: i32 = 0;
+            while (im < r) {
+                sr = sr + fb.*.mem[fb.*.off_blur + x * 3 + c];
+                im = im + 1;
+            }
+            let y: i32 = 0;
+            while (y < h) {
+                fb.*.mem[fb.*.off_row + (y * w + x) * 3 + c] = (sr * norm);
+                let yin: i32 = y + r + 1;
+                if (yin >= h) { yin = h - 1; }
+                let yout: i32 = y - r;
+                let oi: i32 = yout;
+                if (oi < 0) { oi = 0; }
+                sr = sr - fb.*.mem[fb.*.off_blur + (oi * w + x) * 3 + c];
+                sr = sr + fb.*.mem[fb.*.off_blur + (yin * w + x) * 3 + c];
+                y = y + 1;
+            }
+            let yy: i32 = 0;
+            while (yy < h) {
+                let o: i32 = fb.*.off_blur + (yy * w + x) * 3 + c;
+                fb.*.mem[o] = fb.*.mem[fb.*.off_row + (yy * w + x) * 3 + c];
+                yy = yy + 1;
+            }
+            c = c + 1;
+        }
+        x = x + 1;
+    }
+}
+
+// Blur the snapshot into the blur area. Radius < 0.5 means "no blur" but the
+// copy still happens, so a material can sample one buffer unconditionally.
+pub fn fb_blur(fb: @borrows_mut *Fb, radius: f64) void {
+    let w: i32 = fb.*.snap_w;
+    let h: i32 = fb.*.snap_h;
+    if (w <= 0 || h <= 0) { return; }
+    let n: i32 = w * h * 3;
+    let i: i32 = 0;
+    while (i < n) {
+        fb.*.mem[fb.*.off_blur + i] = fb.*.mem[fb.*.off_snap + i];
+        i = i + 1;
+    }
+    let r: i32 = (radius * 0.5) as i32;
+    if (r < 1) { return; }
+    let pass: i32 = 0;
+    while (pass < 3) {
+        blur_h(fb, w, h, r);
+        blur_v(fb, w, h, r);
+        pass = pass + 1;
+    }
+}
+
+// ── tone mapping + sRGB output ────────────────────────────────────────────
+//
+// Khronos PBR Neutral: highlights roll to white while mid-tone chroma survives.
+// For UI work it beats ACES (a saturated brand colour at 0.9 exposure stays that
+// colour instead of drifting orange) and beats Reinhard (a specular can still
+// read as a crisp white pin rather than a grey smudge).
+
+pub fn srgb_encode(x: f64) f64 {
+    if (x <= 0.0) { return 0.0; }
+    if (x >= 1.0) { return 1.0; }
+    if (x <= 0.0031308) { return 12.92 * x; }
+    let p: f64 = m.pow_d(x, 1.0 / 2.4);
+    return 1.055 * p - 0.055;
+}
+
+// Tone map an arbitrary linear-light colour. `fb_tonemap` is this, applied to a
+// framebuffer pixel; the GPU verification needs the same function on a value.
+pub fn tonemap_color(c: m.V3) m.V3 {
+    let start_compression: f64 = 0.76;
+    let desaturation: f64 = 0.15;
+    let mn: f64 = m.min_d(c.x, m.min_d(c.y, c.z));
+    let off: f64 = 0.04;
+    if (mn < 0.08) { off = mn - 6.25 * mn * mn; }
+    let r0: f64 = c.x - off;
+    let g0: f64 = c.y - off;
+    let b0: f64 = c.z - off;
+    let peak: f64 = m.max_d(r0, m.max_d(g0, b0));
+    if (peak < start_compression) {
+        return m.v3(r0, g0, b0);
+    }
+    let d: f64 = 1.0 - start_compression;
+    let new_peak: f64 = 1.0 - d * d / (peak + d - start_compression);
+    let scale: f64 = new_peak / peak;
+    let r1: f64 = r0 * scale;
+    let g1: f64 = g0 * scale;
+    let b1: f64 = b0 * scale;
+    let desat: f64 = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return m.v3(m.mix_d(r1, new_peak, desat),
+                m.mix_d(g1, new_peak, desat),
+                m.mix_d(b1, new_peak, desat));
+}
+
+// sRGB transfer as a table. The encode pass runs three pow()s per pixel — a
+// third of a second per megapixel on this machine — and every value it sees is
+// a tone-mapped [0,1] channel, so a 1025-knot table with linear interpolation
+// replaces all of it (error ~2e-6, far below one 8-bit code).
+// 4097 knots: one per 1/4096 of the range, so the encode needs no interpolation
+// and no error worth modelling. A 1025-entry table with a lerp was measurably
+// slower than a direct lookup at this size, and the encode pass is the last
+// per-pixel CPU cost in the frame.
+pub fn srgb_lut_new() *f64 {
+    let lut: *f64 = _zag_malloc(4097 * 8) as *f64;
+    let i: i32 = 0;
+    while (i <= 4096) {
+        let t: f64 = (i as f64) / 4096.0;
+        lut[i] = srgb_encode(t);
+        i = i + 1;
+    }
+    return lut;
+}
+
+fn lut_lookup(lut: @borrows *f64, v: f64) u8 {
+    // Nearest knot: no interpolation, no clamp branch storm.
+    let i: i32 = (m.saturate(v) * 4096.0 + 0.5) as i32;
+    let ii: i32 = i;
+    if (ii < 0) { ii = 0; }
+    if (ii > 4096) { ii = 4096; }
+    let q: i32 = (lut[ii] * 255.0 + 0.5) as i32;
+    if (q < 0) { return 0; }
+    if (q > 255) { return 255; }
+    return q as u8;
+}
+
+pub fn fb_tonemap(fb: @borrows *Fb, x: i32, y: i32) m.V3 {
+    let c: m.V3 = fb_get(fb, x, y);
+    return tonemap_color(c);
+}
+
+// The blurred backdrop value at a frame position — exactly what a material
+// samples. Exposed so the GPU port can be fed identical input.
+pub fn snap_value(fb: @borrows *Fb, x: i32, y: i32) m.V3 {
+    return snap_get(fb, x, y);
+}
+
+// The *unblurred* snapshot. The GPU blur reads this: `snap_value` returns the
+// blur buffer, which only exists once `fb_blur` has run, so a caller that blurs
+// on the GPU must upload from here or it uploads zeros.
+pub fn snap_raw_value(fb: @borrows *Fb, x: i32, y: i32) m.V3 {
+    if (fb.*.snap_w <= 0 || fb.*.snap_h <= 0) { return m.v3(0.0, 0.0, 0.0); }
+    let lx: i32 = x - fb.*.snap_x;
+    let ly: i32 = y - fb.*.snap_y;
+    let xx: i32 = lx;
+    let yy: i32 = ly;
+    if (xx < 0) { xx = 0; }
+    if (yy < 0) { yy = 0; }
+    if (xx >= fb.*.snap_w) { xx = fb.*.snap_w - 1; }
+    if (yy >= fb.*.snap_h) { yy = fb.*.snap_h - 1; }
+    let o: i32 = fb.*.off_snap + (yy * fb.*.snap_w + xx) * 3;
+    return m.v3(fb.*.mem[o], fb.*.mem[o + 1], fb.*.mem[o + 2]);
+}
+
+// Convert with a prebuilt table: the path every interactive frame takes.
+pub fn fb_to_rgb8_lut(fb: @borrows *Fb, dst: @borrows_mut *u8, lut: @borrows *f64) void {
+    let y: i32 = 0;
+    while (y < fb.*.h) {
+        let x: i32 = 0;
+        while (x < fb.*.w) {
+            let px: m.V3 = fb_get(fb, x, y);
+            let c: m.V3 = tonemap_color(px);
+            let o: i32 = (y * fb.*.w + x) * 3;
+            dst[o] = lut_lookup(lut, c.x);
+            dst[o + 1] = lut_lookup(lut, c.y);
+            dst[o + 2] = lut_lookup(lut, c.z);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn enc_byte(v: f64) u8 {
+    let q: i32 = (v * 255.0 + 0.5) as i32;
+    if (q < 0) { return 0; }
+    if (q > 255) { return 255; }
+    return q as u8;
+}
+
+// Convert the surface to 8-bit sRGB. `dst` must hold w*h*3 bytes.
+pub fn fb_to_rgb8(fb: @borrows *Fb, dst: @borrows_mut *u8) void {
+    let y: i32 = 0;
+    while (y < fb.*.h) {
+        let x: i32 = 0;
+        while (x < fb.*.w) {
+            let px: m.V3 = fb_get(fb, x, y);
+            let c: m.V3 = tonemap_color(px);
+            let r8: u8 = enc_byte(srgb_encode(c.x));
+            let g8: u8 = enc_byte(srgb_encode(c.y));
+            let b8: u8 = enc_byte(srgb_encode(c.z));
+            let o: i32 = (y * fb.*.w + x) * 3;
+            dst[o] = r8;
+            dst[o + 1] = g8;
+            dst[o + 2] = b8;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}

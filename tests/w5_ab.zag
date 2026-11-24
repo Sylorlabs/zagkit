@@ -1,0 +1,95 @@
+// tests/w5_ab.zag — CPU material vs GPU material, numerically.
+//
+// Renders the same scene twice — once through `render/glass.zag`, once through
+// the Metal kernel — and reports the worst channel difference inside the panel
+// plus the mean luminance ratio. This is the fixture that catches a regression
+// the pictures alone would not: it found that the GPU panel was sampling a
+// buffer nothing wrote.
+//
+// Requires GPU access (the app's command sandbox blocks IOKit); with no device
+// it prints SKIP.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/glass.zag") as glass
+@import("../render/gpu.zag") as gp
+
+fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+
+fn scene(fb: @borrows_mut *hdr.Fb) void {
+    let i: i32 = 0;
+    while (i < 8) {
+        let c: m.V3 = m.v3(lin(0.2 + 0.1 * (i as f64)), lin(0.7), lin(0.3 + 0.08 * (i as f64)));
+        draw.fill_box(fb, 20.0 + (i as f64) * 42.0, 30.0, 40.0, 240.0, 4.0, c, 1.0);
+        i = i + 1;
+    }
+    draw.fill_box(fb, 0.0, 280.0, 400.0, 30.0, 0.0,
+                  m.v3(lin(0.9), lin(0.2), lin(0.1)), 1.0);
+}
+
+fn main() i32 {
+    let w: i32 = 400;
+    let h: i32 = 320;
+    let g: glass.Glass = glass.glass_default(80.0, 60.0, 240.0, 180.0);
+    g.bevel = 26.0;
+    g.thickness = 30.0;
+    g.blur = 6.0;
+    g.tint = m.v3(0.86, 0.94, 1.0);
+
+    let cpu: hdr.Fb = hdr.fb_new(w, h);
+    scene(&cpu);
+    glass.paint(g, &cpu);
+
+    let gpu_fb: hdr.Fb = hdr.fb_new(w, h);
+    scene(&gpu_fb);
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h, w * h);
+    if (!gp.is_gpu(&gpu)) {
+        _zag_println("W5-AB: SKIP (no GPU)");
+        gp.close(&gpu);
+        hdr.fb_free(&gpu_fb);
+        hdr.fb_free(&cpu);
+        return 0;
+    }
+    let used: i32 = gp.panel_force_gpu(&gpu, &gpu_fb, g);
+    _zag_print("used_gpu="); _zag_println(_zag_i64_to_str(used as i64));
+
+    // Compare inside the shape only, where the material is doing real work.
+    let worst: f64 = 0.0;
+    let sum_ratio: f64 = 0.0;
+    let counted: i32 = 0;
+    let py: i32 = 90;
+    while (py < 210) {
+        let px: i32 = 110;
+        while (px < 290) {
+            let a: m.V3 = hdr.fb_get(&cpu, px, py);
+            let b: m.V3 = hdr.fb_get(&gpu_fb, px, py);
+            let dr: f64 = m.abs_d(a.x - b.x);
+            let dg: f64 = m.abs_d(a.y - b.y);
+            let db: f64 = m.abs_d(a.z - b.z);
+            let d: f64 = m.max_d(dr, m.max_d(dg, db));
+            if (d > worst) { worst = d; }
+            let la: f64 = 0.2126 * a.x + 0.7152 * a.y + 0.0722 * a.z;
+            let lb: f64 = 0.2126 * b.x + 0.7152 * b.y + 0.0722 * b.z;
+            if (la > 0.001) { sum_ratio = sum_ratio + lb / la; }
+            counted = counted + 1;
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    _zag_print("worst="); _zag_println(_zag_i64_to_str((worst * 10000.0) as i64));
+    _zag_print("meanGPUoverCPU="); _zag_println(_zag_i64_to_str((sum_ratio / (counted as f64) * 1000.0) as i64));
+
+    let fails: i32 = 0;
+    if (worst > 0.01) { fails = fails + 1; }
+    gp.close(&gpu);
+    hdr.fb_free(&gpu_fb);
+    hdr.fb_free(&cpu);
+    if (fails != 0) {
+        _zag_println("W5-AB: FAIL (materials differ)");
+        return 1;
+    }
+    _zag_println("W5-AB: PASS");
+    return 0;
+}
