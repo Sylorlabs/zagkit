@@ -1123,7 +1123,7 @@ struct Row {
 fn row_new(title: []u8, sub: []u8, id: i32, act: i32, arg: i32) Row {
     let r: Row = Row{
         .title = title, .sub = sub, .trail = "", .initials = "", .tag = "",
-        .lead = LEAD_NONE, .icon = 0, .tint = 0, .status = -1,
+        .lead = LEAD_NONE, .icon = 0, .tint = -1, .status = -1,
         .chevron = 1, .badge = 0, .progress = -1, .sw = -1, .selected = 0,
         .id = id, .act = act, .arg = arg, .state = ST_DEFAULT, .role = ROLE_LINK,
         .trail_rgb = -1, .corners = 0, .mono = 0
@@ -1182,17 +1182,20 @@ fn k_row(ui: *Ui, x: i32, y: i32, w: i32, r: *Row) i32 {
     let cy: f64 = top + content_h / 2.0;
     if (r.progress >= 0) { cy = cy + 2.0; }
     let lx: f64 = (x + 16) as f64;
+    // unset tint (-1): plain icons use secondary text, filled leads the accent
+    let tn: i32 = r.tint;
+    if (tn < 0) { tn = ui.th.accent; if (r.lead == LEAD_ICON) { tn = ui.th.text2; } }
     if (r.lead == LEAD_TILE) {
-        k_rrect(ui, x + 16, (cy - 15.0) as i32, 30, 30, 8, r.tint);
+        k_rrect(ui, x + 16, (cy - 15.0) as i32, 30, 30, 8, tn);
         k_icon(ui, r.icon, lx + 15.0, cy, 18.0, 0xFFFFFF);
     } else if (r.lead == LEAD_AVATAR) {
-        k_avatar(ui, lx + 18.0, cy, 36.0, r.tint, r.initials, r.status);
+        k_avatar(ui, lx + 18.0, cy, 36.0, tn, r.initials, r.status);
     } else if (r.lead == LEAD_DOT) {
-        k_disc(ui, lx + 5.0, cy, 4.5, r.tint);
+        k_disc(ui, lx + 5.0, cy, 4.5, tn);
     } else if (r.lead == LEAD_ICON) {
-        k_icon(ui, r.icon, lx + 12.0, cy, 22.0, r.tint);
+        k_icon(ui, r.icon, lx + 12.0, cy, 22.0, tn);
     } else if (r.lead == LEAD_SPIN) {
-        k_spinner(ui, lx + 12.0, cy, 9.0, r.tint, 0);
+        k_spinner(ui, lx + 12.0, cy, 9.0, tn, 0);
     }
     // trailing cluster, right to left
     let right: f64 = (x + w - 16) as f64;
