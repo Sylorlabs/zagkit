@@ -1,0 +1,79 @@
+// ============================================================================
+//  app.zag — headless runtime: app state, event queue, frame pump.
+//
+//  No window, no OS events: the pump advances the simulation in fixed 1/60 s
+//  frames, applies events (keyboard/mouse, including scripted ones), advances
+//  springs, and reports a dirty flag so the renderer only redraws changes.
+//  The workbench main() drives it; tests/t_app.zag verifies state transitions.
+// ============================================================================
+
+@import("motion.zag")
+
+const EV_NONE: i32 = 0;
+const EV_KEY: i32 = 1;      // key: 32 space (play/pause), 48-57 select 0-9
+const EV_SELECT: i32 = 2;   // x = part index
+const EV_CLICK: i32 = 3;    // x,y = position, btn = button; cycles selection
+const EV_QUIT: i32 = 4;
+
+const PART_COUNT: i32 = 10;
+
+struct App {
+    sel: i32,
+    frame: i32,
+    playing: i32,
+    // playhead as a 0..1 fraction over the 90 ps timeline
+    play_frac: f64,
+    // selection highlight springs toward sel (settles instantly on 0..1 match)
+    sel_spring: Spring
+}
+
+fn app_new(sel0: i32) App {
+    let a: App = App{ .sel = sel0, .frame = 0, .playing = 1,
+        .play_frac = 0.083, .sel_spring = spring_snappy(0.0, 1.0) };
+    return a;
+}
+
+fn app_apply_sel(a: *App, idx: i32) void {
+    if (idx < 0) { idx = 0; }
+    if (idx >= PART_COUNT) { idx = PART_COUNT - 1; }
+    a.sel = idx;
+    // kick the spring whenever selection changes (even mid-flight it just works)
+    a.sel_spring.target = 1.0;
+}
+
+// handle one event; returns 1 while the loop should keep running
+fn app_event(a: *App, kind: i32, x: i32, y: i32, btn: i32, key: i32) i32 {
+    if (kind == EV_KEY) {
+        if (key == 32) { a.playing = 1 - a.playing; return 1; }
+        if (key >= 48 && key <= 57) { app_apply_sel(a, key - 48); return 1; }
+    }
+    if (kind == EV_SELECT) { app_apply_sel(a, x); return 1; }
+    if (kind == EV_CLICK) {
+        if (btn == 1) {
+            let nx: i32 = a.sel + 1;
+            if (nx >= PART_COUNT) { nx = 0; }
+            app_apply_sel(a, nx);
+            return 1;
+        }
+    }
+    if (kind == EV_QUIT) { return 0; }
+    return 1;
+}
+
+// advance one fixed 60 Hz frame
+fn app_frame(a: *App) void {
+    spring_advance(&a.sel_spring, 1.0 / 60.0);
+    if (a.playing != 0) {
+        a.play_frac = a.play_frac + (1.0 / 60.0) * 0.05;
+        if (a.play_frac >= 1.0) { a.play_frac = 0.0; }
+    }
+    a.frame = a.frame + 1;
+}
+
+fn app_playhead_x(a: *App, track_x: i32, track_w: i32) i32 {
+    return track_x + (a.play_frac * (track_w as f64)) as i32;
+}
+
+fn app_settled(a: *App) i32 {
+    return spring_at_rest(&a.sel_spring, 0.01);
+}

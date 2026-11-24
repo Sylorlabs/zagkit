@@ -1,0 +1,1573 @@
+// ============================================================================
+//  kit/kit.zag — ZagKit native UI primitives (phone / tablet / desktop).
+//
+//  Everything is authored in logical points and drawn through raster.zag and
+//  font.zag at an integer device scale (2x, 3x). Every interactive primitive
+//  records one Hit: its rect in points, a stable numeric ID (the Zagkit
+//  Talkback ID), a semantic role, an accessibility label, a state and the
+//  action it performs. nav.zag hit-tests these records; tests audit them.
+//
+//  Visible bounds == hit bounds: there are no invisible hit halos, so every
+//  control is drawn at >= TOUCH_MIN (44pt) on both axes.
+// ============================================================================
+
+@import("../gfx/raster.zag")
+@import("../gfx/font.zag")
+@import("tokens.zag")
+@import("png_decode.zag")
+@import("icons_gen.zag")
+@import("assets.zag")
+
+// ------------------------------------------------------------- roles --
+const ROLE_BUTTON: i32 = 1;
+const ROLE_TAB: i32 = 2;
+const ROLE_LINK: i32 = 3;       // list row that navigates
+const ROLE_TEXTFIELD: i32 = 4;
+const ROLE_SEGMENT: i32 = 5;
+const ROLE_BACK: i32 = 6;
+const ROLE_SWITCH: i32 = 7;
+
+// -------------------------------------------------------------- state --
+const ST_DEFAULT: i32 = 0;
+const ST_PRESSED: i32 = 1;
+const ST_DISABLED: i32 = 2;
+const ST_BUSY: i32 = 3;
+const ST_SELECTED: i32 = 4;
+const ST_FOCUSED: i32 = 5;
+
+// ------------------------------------------------------------ actions --
+// Kit-owned action codes. Values 0..63 are reserved for the kit (some legacy
+// app codes live in that range — see the app's actions file); new app actions
+// start at ACT_APP (64).
+const ACT_APP: i32 = 64;
+const ACT_NONE: i32 = 0;
+const ACT_TAB: i32 = 1;          // arg: tab index
+const ACT_BACK: i32 = 2;
+const ACT_PUSH: i32 = 4;         // arg: screen id
+const ACT_SEGMENT: i32 = 5;      // arg: segment value (group in id range)
+const ACT_FOCUS: i32 = 6;
+const ACT_SEND: i32 = 7;
+const ACT_TOGGLE: i32 = 12;      // arg: setting index
+const ACT_OPEN_URL: i32 = 13;    // url recorded on the hit (up/ul)
+const ACT_SET_NUM: i32 = 22;     // settings: commit a number field (arg=idx)
+const ACT_CHOICE: i32 = 23;      // settings: option pick — arg = idx*16+opt
+
+// ------------------------------------------------------------ devices --
+const DEV_IPHONE: i32 = 0;   // iPhone 17 Pro 402x874 @3x
+const DEV_SMALL: i32 = 1;    // 4" phone 320x568 @2x
+const DEV_IPAD: i32 = 2;     // iPad 12.9" 1024x1366 @2x
+
+struct Hit {
+    x: i32, y: i32, w: i32, h: i32,
+    id: i32, role: i32, state: i32, act: i32, arg: i32,
+    lp: i64, ll: i32, up: i64, ul: i32
+}
+
+struct Ui {
+    s: *Surface,
+    // image/icon assets (kit/assets.zag) and the brand mark the rail shows:
+    // brand = asset id (-1 none) with brand_mono as the drawn fallback tile
+    assets: *Assets,
+    brand: i32, brand_mono: []u8,
+    // tab spec for k_tabbar / k_rail (ui_tab): label slice + icon per tab
+    tab_n: i32, tab_lp: *i64, tab_ll: *i32, tab_ic: *i32, tab_png: *i32,
+    sc: i32,
+    w: i32, h: i32,
+    dev: i32,
+    th: Theme,
+    fr: *Face, fm: *Face, fb: *Face, fmono: *Face,
+    safe_t: i32, safe_b: i32, safe_l: i32, safe_r: i32,
+    bp: i32,
+    rail: i32,
+    // hit records
+    hits: *Hit, nhit: i32, hcap: i32, rec: i32, hdrop: i32,
+    // scroll regions registered this frame (viewport rect -> scroll key);
+    // gestures route a drag to the region containing the touch-down point
+    svx: *i32, svy: *i32, svw: *i32, svh: *i32, svk: *i32, nsv: i32,
+    // virtualization window (drawn-coords pt): items fully outside
+    // [vy0, vy1) are counted and skipped, never drawn or hit
+    v_on: i32, vy0: i32, vy1: i32, vitems: i32, vdrawn: i32, vskip: i32,
+    // logical clip (pt), mirrors the surface clip
+    cx0: i32, cy0: i32, cx1: i32, cy1: i32,
+    // horizontal offset (pt) for push/pop transitions
+    ox: i32,
+    // W2 keyboard inset (pt from screen bottom; 0 = hidden). Layout input:
+    // content_frame() shrinks to sit above it and draw_chrome paints it.
+    kb: i32,
+    // 1 while a dedicated screen draws inside the app shell: standalone
+    // screen mains wrap themselves in device chrome (bg, clip, rail, status
+    // bar); embedded, the shell owns all of that
+    embed: i32,
+    // overflow audit
+    audit: i32, ov: i32,
+    // state hooks for static matrices / scripted frames
+    pressed_id: i32,
+    // scratch: stroke points (device px) and wrapped line ranges
+    pt: *f64, npt: i32,
+    ic_x: f64, ic_y: f64, ic_u: f64,
+    ln: *i32, nln: i32
+}
+
+fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
+    let ui: *Ui = (_zag_malloc(@sizeOf[Ui]() + 64) as *Ui);
+    ui.dev = dev;
+    if (dev == DEV_SMALL) {
+        ui.w = 320; ui.h = 568; ui.sc = 2;
+        ui.safe_t = 20; ui.safe_b = 0;
+    } else if (dev == DEV_IPAD) {
+        ui.w = 1024; ui.h = 1366; ui.sc = 2;
+        ui.safe_t = 24; ui.safe_b = 20;
+    } else {
+        ui.w = 402; ui.h = 874; ui.sc = 3;
+        ui.safe_t = 62; ui.safe_b = 34;
+    }
+    ui.safe_l = 0; ui.safe_r = 0;
+    ui.th = th;
+    ui.fr = &fc.r; ui.fm = &fc.m; ui.fb = &fc.b; ui.fmono = &fc.r;
+    if (fc.has_mono != 0) { ui.fmono = &fc.mono; }
+    ui.assets = assets_new("");
+    ui.brand = -1; ui.brand_mono = "Z";
+    ui.tab_n = 0;
+    ui.tab_lp = (_zag_malloc(8 * 8 + 64) as *i64);
+    ui.tab_ll = (_zag_malloc(4 * 8 + 64) as *i32);
+    ui.tab_ic = (_zag_malloc(4 * 8 + 64) as *i32);
+    ui.tab_png = (_zag_malloc(4 * 8 + 64) as *i32);
+    ui.bp = bp_class(ui.w - ui.safe_l - ui.safe_r, 100);
+    ui.rail = uses_rail(ui.w, ui.h);
+    let s: *Surface = (_zag_malloc(@sizeOf[Surface]() + 64) as *Surface);
+    s.w = ui.w * ui.sc; s.h = ui.h * ui.sc;
+    s.px = (_zag_malloc(s.w * s.h * 3 + 64) as *u8);
+    raster_init(s);
+    ui.s = s;
+    ui.hcap = 256;
+    ui.hits = (_zag_malloc(@sizeOf[Hit]() * ui.hcap + 64) as *Hit);
+    ui.nhit = 0; ui.rec = 1; ui.hdrop = 0;
+    ui.ox = 0; ui.kb = 0; ui.embed = 0; ui.audit = 1; ui.ov = 0;
+    ui.pressed_id = -1;
+    ui.pt = (_zag_malloc(8 * 512 + 64) as *f64); ui.npt = 0;
+    ui.ln = (_zag_malloc(@sizeOf[i32]() * 1024 + 64) as *i32); ui.nln = 0;
+    ui.svx = (_zag_malloc(@sizeOf[i32]() * 16 * 5 + 64) as *i32);
+    ui.svy = ui.svx + 16; ui.svw = ui.svx + 32; ui.svh = ui.svx + 48; ui.svk = ui.svx + 64;
+    ui.nsv = 0; ui.v_on = 0; ui.vy0 = -100000; ui.vy1 = 100000;
+    ui.vitems = 0; ui.vdrawn = 0; ui.vskip = 0;
+    ui_noclip(ui);
+    return ui;
+}
+
+// start a frame: forget hits, reset the clip and the audit counters
+fn ui_begin(ui: *Ui) void {
+    ui.nhit = 0; ui.hdrop = 0; ui.ov = 0; ui.ox = 0; ui.rec = 1;
+    ui.nsv = 0; ui.v_on = 0; ui.vy0 = -100000; ui.vy1 = 100000;
+    ui.vitems = 0; ui.vdrawn = 0; ui.vskip = 0;
+    ui_noclip(ui);
+    // every frame starts from a fully defined surface, so no pixel can carry
+    // over from an earlier frame (the frame is a pure function of state)
+    fill_rect(ui.s, 0, 0, ui.s.w, ui.s.h, ui.th.s1, 255);
+}
+
+// ------------------------------------------------------- unit helpers --
+fn dv(ui: *Ui, v: i32) i32 { return v * ui.sc; }
+fn dx(ui: *Ui, x: i32) i32 { return (x + ui.ox) * ui.sc; }
+fn dxf(ui: *Ui, x: f64) f64 { return (x + (ui.ox as f64)) * (ui.sc as f64); }
+fn dyf(ui: *Ui, y: f64) f64 { return y * (ui.sc as f64); }
+fn imin(a: i32, b: i32) i32 { if (a < b) { return a; } return b; }
+fn imax(a: i32, b: i32) i32 { if (a > b) { return a; } return b; }
+fn fmax(a: f64, b: f64) f64 { if (a > b) { return a; } return b; }
+fn fmin(a: f64, b: f64) f64 { if (a < b) { return a; } return b; }
+
+struct Clip { x0: i32, y0: i32, x1: i32, y1: i32, ox: i32 }
+
+fn ui_clip_get(ui: *Ui) Clip {
+    let c: Clip = Clip{ .x0 = ui.cx0, .y0 = ui.cy0, .x1 = ui.cx1, .y1 = ui.cy1, .ox = ui.ox };
+    return c;
+}
+
+fn ui_clip_apply(ui: *Ui) void {
+    surf_clip(ui.s, (ui.cx0 + ui.ox) * ui.sc, ui.cy0 * ui.sc, (ui.cx1 + ui.ox) * ui.sc, ui.cy1 * ui.sc);
+}
+
+fn ui_clip_set(ui: *Ui, c: Clip) void {
+    ui.cx0 = c.x0; ui.cy0 = c.y0; ui.cx1 = c.x1; ui.cy1 = c.y1;
+    let o: i32 = ui.ox;
+    ui.ox = c.ox;
+    ui_clip_apply(ui);
+    ui.ox = o;
+}
+
+// narrow the clip to [x, x+w) x [y, y+h) (pt, in the current ox frame);
+// callers save with ui_clip_get and restore with ui_clip_set
+fn ui_clip(ui: *Ui, x: i32, y: i32, w: i32, h: i32) void {
+    ui.cx0 = imax(ui.cx0, x); ui.cy0 = imax(ui.cy0, y);
+    ui.cx1 = imin(ui.cx1, x + w); ui.cy1 = imin(ui.cy1, y + h);
+    if (ui.cx1 < ui.cx0) { ui.cx1 = ui.cx0; }
+    if (ui.cy1 < ui.cy0) { ui.cy1 = ui.cy0; }
+    ui_clip_apply(ui);
+}
+
+fn ui_noclip(ui: *Ui) void {
+    ui.cx0 = -100000; ui.cy0 = -100000; ui.cx1 = 100000; ui.cy1 = 100000;
+    surf_noclip(ui.s);
+}
+
+// overflow audit: anything drawn must stay inside 0..w (pt)
+fn audit_x(ui: *Ui, x0: f64, x1: f64, what: []u8) void {
+    if (ui.audit == 0 || ui.ox != 0) { return; }
+    if (x0 < -0.01 || x1 > (ui.w as f64) + 0.01) {
+        ui.ov = ui.ov + 1;
+        _zag_eprintln(_zag_str_concat("overflow: ", what));
+    }
+}
+
+// ---------------------------------------------------------------- hits --
+fn k_hit(ui: *Ui, x: i32, y: i32, w: i32, h: i32, id: i32, role: i32, state: i32,
+         act: i32, arg: i32, label: []u8) void {
+    if (ui.rec == 0 || ui.ox != 0) { return; }
+    // Only the visible part of a target is tappable; a target scrolled to a
+    // sliver under 44pt is not offered (a scroll view brings it on screen
+    // first). A target that is itself undersized is recorded unclipped so the
+    // audit (tests/t_hits.zag) reports it instead of it silently vanishing.
+    let x0: i32 = x; let y0: i32 = y; let x1: i32 = x + w; let y1: i32 = y + h;
+    if (w >= TOUCH_MIN && h >= TOUCH_MIN) {
+        x0 = imax(x, ui.cx0); y0 = imax(y, ui.cy0);
+        x1 = imin(x + w, ui.cx1); y1 = imin(y + h, ui.cy1);
+        if (x1 - x0 < TOUCH_MIN || y1 - y0 < TOUCH_MIN) {
+            ui.hdrop = ui.hdrop + 1;
+            return;
+        }
+    }
+    if (ui.nhit >= ui.hcap) { return; }
+    let hp: *Hit = &ui.hits[ui.nhit];
+    hp.x = x0; hp.y = y0; hp.w = x1 - x0; hp.h = y1 - y0;
+    hp.id = id; hp.role = role; hp.state = state; hp.act = act; hp.arg = arg;
+    hp.lp = (_zag_slice_ptr(label) as i64);
+    hp.ll = label.len;
+    hp.up = 0; hp.ul = 0;
+    ui.nhit = ui.nhit + 1;
+}
+
+// record a URL on the most recent hit (link hits; opened later by the shell)
+fn hit_set_url(ui: *Ui, url: []u8) void {
+    if (ui.nhit <= 0) { return; }
+    let hp: *Hit = &ui.hits[ui.nhit - 1];
+    hp.up = (_zag_slice_ptr(url) as i64);
+    hp.ul = url.len;
+}
+
+fn hit_url(h: *Hit) []u8 {
+    if (h.ul <= 0) { return ""; }
+    let q: *u8 = (h.up as *u8);
+    return q[0..h.ul];
+}
+
+fn hit_label(h: *Hit) []u8 {
+    let q: *u8 = (h.lp as *u8);
+    return q[0..h.ll];
+}
+
+// index of the hit with this stable ID, or -1
+fn hit_find(ui: *Ui, id: i32) i32 {
+    let i: i32 = 0;
+    while (i < ui.nhit) {
+        if (ui.hits[i].id == id) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// topmost hit containing (x, y) in points, or -1
+fn hit_test(ui: *Ui, x: i32, y: i32) i32 {
+    let i: i32 = ui.nhit - 1;
+    while (i >= 0) {
+        let h: Hit = ui.hits[i];
+        if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn state_for(ui: *Ui, id: i32, st: i32) i32 {
+    if (st == ST_DEFAULT && ui.pressed_id == id) { return ST_PRESSED; }
+    return st;
+}
+
+// --------------------------------------------------------------- paint --
+fn k_rect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, rgb: i32) void {
+    fill_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), rgb, 255);
+}
+
+fn k_rect_a(ui: *Ui, x: i32, y: i32, w: i32, h: i32, rgb: i32, a: i32) void {
+    fill_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), rgb, a);
+}
+
+fn k_rrect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32) void {
+    audit_x(ui, x as f64, (x + w) as f64, "rrect");
+    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r), rgb, 255);
+}
+
+fn k_rrect_a(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32, a: i32) void {
+    audit_x(ui, x as f64, (x + w) as f64, "rrect");
+    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r), rgb, a);
+}
+
+// 1-device-pixel outline (a true hairline at every scale)
+fn k_rstroke(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32) void {
+    stroke_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r), rgb, 255);
+}
+
+// ring of `t` points: outer rounded rect minus inner, painted as two fills
+fn k_ring(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, t: f64, rgb: i32, inner: i32) void {
+    let td: i32 = (t * (ui.sc as f64) + 0.5) as i32;
+    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r), rgb, 255);
+    fill_round_rect(ui.s, dx(ui, x) + td, dv(ui, y) + td, dv(ui, w) - td * 2, dv(ui, h) - td * 2,
+                    imax(dv(ui, r) - td, 0), inner, 255);
+}
+
+// rounded rect with per-corner radii (tl, tr, br, bl) through the AA path filler
+fn k_rrect4(ui: *Ui, x: i32, y: i32, w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32, rgb: i32) void {
+    audit_x(ui, x as f64, (x + w) as f64, "rrect4");
+    let p: PathBuf = path_make_on(ui.s, 256);
+    let x0: f64 = dxf(ui, x as f64);
+    let y0: f64 = dyf(ui, y as f64);
+    let x1: f64 = dxf(ui, (x + w) as f64);
+    let y1: f64 = dyf(ui, (y + h) as f64);
+    let sc: f64 = ui.sc as f64;
+    let px: f64 = 0.0; let py: f64 = 0.0; let first: i32 = 1;
+    let fx: f64 = 0.0; let fy: f64 = 0.0;
+    let c: i32 = 0;
+    while (c < 4) {
+        let r: f64 = 0.0; let ccx: f64 = 0.0; let ccy: f64 = 0.0; let a0: f64 = 0.0;
+        if (c == 0) { r = (tr as f64) * sc; ccx = x1 - r; ccy = y0 + r; a0 = -90.0; }
+        if (c == 1) { r = (br as f64) * sc; ccx = x1 - r; ccy = y1 - r; a0 = 0.0; }
+        if (c == 2) { r = (bl as f64) * sc; ccx = x0 + r; ccy = y1 - r; a0 = 90.0; }
+        if (c == 3) { r = (tl as f64) * sc; ccx = x0 + r; ccy = y0 + r; a0 = 180.0; }
+        let k: i32 = 0;
+        while (k <= 12) {
+            let a: f64 = (a0 + 90.0 * (k as f64) / 12.0) * 0.017453292519943295;
+            let qx: f64 = ccx + r * fcos(a);
+            let qy: f64 = ccy + r * fsin(a);
+            if (first != 0) { fx = qx; fy = qy; first = 0; }
+            else { path_line(&p, px, py, qx, qy); }
+            px = qx; py = qy;
+            k = k + 1;
+        }
+        c = c + 1;
+    }
+    path_line(&p, px, py, fx, fy);
+    path_fill(ui.s, &p, rgb, 255, (x0 as i32) - 1, (y0 as i32) - 1, ((x1 - x0) as i32) + 3, ((y1 - y0) as i32) + 3);
+}
+
+fn k_hair(ui: *Ui, x: i32, y: i32, w: i32, rgb: i32) void {
+    hline(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), rgb, 255);
+}
+
+fn k_vhair(ui: *Ui, x: i32, y: i32, h: i32, rgb: i32) void {
+    fill_rect(ui.s, dx(ui, x), dv(ui, y), 1, dv(ui, h), rgb, 255);
+}
+
+fn k_shadow(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, blur: i32, ddy: i32, a: i32) void {
+    shadow_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r),
+                      dv(ui, blur), dv(ui, ddy), a);
+}
+
+fn k_disc(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32) void {
+    fill_disc(ui.s, dxf(ui, cx), dyf(ui, cy), r * (ui.sc as f64), rgb, 255);
+}
+
+fn k_disc_a(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32, a: i32) void {
+    fill_disc(ui.s, dxf(ui, cx), dyf(ui, cy), r * (ui.sc as f64), rgb, a);
+}
+
+// --------------------------------------------------------------- text --
+// Inter dynamic tracking, in em, by *point* size (a + b*e^(c*z)), so the
+// letter-spacing is density independent: 14pt reads the same at 2x and 3x.
+fn fexp(x: f64) f64 {
+    // e^x = (e^(x/32))^32, Taylor on the reduced argument (|x| <= ~12 here)
+    let r: f64 = x / 32.0;
+    let t: f64 = 1.0 + r + r * r / 2.0 + r * r * r / 6.0 + r * r * r * r / 24.0;
+    let k: i32 = 0;
+    while (k < 5) { t = t * t; k = k + 1; }
+    return t;
+}
+
+fn track_em(size_pt: i32) f64 {
+    return -0.0223 + 0.185 * fexp(-0.1745 * (size_pt as f64));
+}
+
+// core run: measure (draw == 0) or draw, everything in device pixels
+fn kt_run(ui: *Ui, f: *Face, str: []u8, xd: f64, based: i32, sized: i32, trackd: f64,
+          rgb: i32, alpha: i32, draw: i32) f64 {
+    let scale: f64 = (sized as f64) / (f.upem as f64);
+    let pen: f64 = xd;
+    let prev: i32 = -1;
+    let i: i32 = 0;
+    while (i < str.len) {
+        let code: i32 = utf8_code(str, i);
+        let gid: i32 = glyph_index(f, code);
+        if (prev >= 0) { pen = pen + (kern_of(f, prev, gid) as f64) * scale; }
+        pen = pen64(pen);
+        if (draw != 0 && code != 32) {
+            glyph_draw_cached(ui.s, f, gid, sized, scale, pen, based, rgb, alpha);
+        }
+        pen = pen + (advance_of(f, gid) as f64) * scale + trackd;
+        prev = gid;
+        i = i + utf8_len(str, i);
+    }
+    if (str.len > 0) { pen = pen - trackd; }
+    return pen - xd;
+}
+
+fn tw_ex(ui: *Ui, f: *Face, str: []u8, size: i32, extra: f64) f64 {
+    let sd: i32 = size * ui.sc;
+    let tr: f64 = (track_em(size) * (size as f64) + extra) * (ui.sc as f64);
+    return kt_run(ui, f, str, 0.0, 0, sd, tr, 0, 0, 0) / (ui.sc as f64);
+}
+
+// width of a run in points
+fn tw(ui: *Ui, f: *Face, str: []u8, size: i32) f64 { return tw_ex(ui, f, str, size, 0.0); }
+
+fn cap_h(f: *Face, size: i32) f64 {
+    return ((f.cap_height as f64) / (f.upem as f64)) * (size as f64);
+}
+
+// baseline (pt) that optically centres a line of `size` in a box [top, top+h)
+fn mid_base(f: *Face, top: f64, h: f64, size: i32) f64 {
+    return top + (h + cap_h(f, size)) / 2.0;
+}
+
+fn k_text_ex(ui: *Ui, f: *Face, str: []u8, x: f64, base: f64, size: i32, rgb: i32,
+             alpha: i32, extra: f64) f64 {
+    let sd: i32 = size * ui.sc;
+    let tr: f64 = (track_em(size) * (size as f64) + extra) * (ui.sc as f64);
+    let bd: i32 = (base * (ui.sc as f64) + 0.5) as i32;
+    let wd: f64 = kt_run(ui, f, str, dxf(ui, x), bd, sd, tr, rgb, alpha, 1);
+    let w: f64 = wd / (ui.sc as f64);
+    audit_x(ui, x, x + w, str);
+    return w;
+}
+
+fn k_text(ui: *Ui, f: *Face, str: []u8, x: f64, base: f64, size: i32, rgb: i32) f64 {
+    return k_text_ex(ui, f, str, x, base, size, rgb, 255, 0.0);
+}
+
+fn k_text_r(ui: *Ui, f: *Face, str: []u8, right: f64, base: f64, size: i32, rgb: i32) f64 {
+    let w: f64 = tw(ui, f, str, size);
+    return k_text(ui, f, str, right - w, base, size, rgb);
+}
+
+fn k_text_c(ui: *Ui, f: *Face, str: []u8, cx: f64, base: f64, size: i32, rgb: i32) f64 {
+    let w: f64 = tw(ui, f, str, size);
+    return k_text(ui, f, str, cx - w / 2.0, base, size, rgb);
+}
+
+// byte length of the longest prefix of str (on a UTF-8 boundary) whose width
+// plus `reserve` fits in maxw
+fn fit_prefix(ui: *Ui, f: *Face, str: []u8, size: i32, maxw: f64, reserve: f64) i32 {
+    let lo: i32 = 0;
+    let i: i32 = 0;
+    while (i < str.len) {
+        let n: i32 = i + utf8_len(str, i);
+        if (tw(ui, f, str[0..n], size) + reserve > maxw) { return lo; }
+        lo = n;
+        i = n;
+    }
+    return lo;
+}
+
+// single line, truncated with an ellipsis to maxw; returns drawn width
+fn k_text_fit(ui: *Ui, f: *Face, str: []u8, x: f64, base: f64, size: i32, rgb: i32, maxw: f64) f64 {
+    if (tw(ui, f, str, size) <= maxw) { return k_text(ui, f, str, x, base, size, rgb); }
+    let ell: []u8 = "…";
+    let ew: f64 = tw(ui, f, ell, size);
+    let n: i32 = fit_prefix(ui, f, str, size, maxw, ew);
+    // never end on a space before the ellipsis
+    while (n > 0 && str[n - 1] == 32) { n = n - 1; }
+    let w: f64 = k_text(ui, f, str[0..n], x, base, size, rgb);
+    return w + k_text(ui, f, ell, x + w, base, size, rgb);
+}
+
+// Greedy word wrap into ui.ln as (start, end) byte pairs; returns line count.
+// Words longer than the line break at the last glyph that fits.
+fn k_wrap(ui: *Ui, f: *Face, str: []u8, size: i32, maxw: f64) i32 {
+    ui.nln = 0;
+    let start: i32 = 0;
+    let n: i32 = str.len;
+    while (start < n && ui.nln < 500) {
+        // skip leading spaces on continuation lines
+        while (start < n && str[start] == 32) { start = start + 1; }
+        if (start >= n) { return ui.nln; }
+        let end: i32 = start;        // committed end (exclusive)
+        let i: i32 = start;
+        let broke: i32 = 0;
+        while (i <= n && broke == 0) {
+            if (i == n || str[i] == 32 || str[i] == 10) {
+                if (tw(ui, f, str[start..i], size) <= maxw) {
+                    end = i;
+                    if (i < n && str[i] == 10) { broke = 1; }
+                    i = i + 1;
+                } else {
+                    broke = 1;
+                }
+            } else {
+                i = i + 1;
+            }
+        }
+        if (end == start && str[start] != 10) {
+            // a single word wider than the line: hard break inside it
+            let k: i32 = start;
+            while (k < n && str[k] != 32 && str[k] != 10) { k = k + 1; }
+            let fit: i32 = fit_prefix(ui, f, str[start..k], size, maxw, 0.0);
+            if (fit <= 0) { fit = utf8_len(str, start); }
+            end = start + fit;
+        }
+        ui.ln[ui.nln * 2] = start;
+        ui.ln[ui.nln * 2 + 1] = end;
+        ui.nln = ui.nln + 1;
+        start = end;
+        if (start < n && str[start] == 10) { start = start + 1; }
+    }
+    return ui.nln;
+}
+
+// wrapped paragraph; returns its height in points (lines * lh)
+fn k_para(ui: *Ui, f: *Face, str: []u8, x: f64, top: f64, size: i32, lh: i32, maxw: f64,
+          rgb: i32) i32 {
+    let nl: i32 = k_wrap(ui, f, str, size, maxw);
+    let i: i32 = 0;
+    // copy ranges: drawing may not re-wrap, but keep it local anyway
+    while (i < nl) {
+        let a: i32 = ui.ln[i * 2];
+        let b: i32 = ui.ln[i * 2 + 1];
+        let base: f64 = mid_base(f, top + ((i * lh) as f64), lh as f64, size);
+        k_text(ui, f, str[a..b], x, base, size, rgb);
+        i = i + 1;
+    }
+    return nl * lh;
+}
+
+fn k_para_h(ui: *Ui, f: *Face, str: []u8, size: i32, lh: i32, maxw: f64) i32 {
+    return k_wrap(ui, f, str, size, maxw) * lh;
+}
+
+// widest wrapped line (pt), after k_wrap
+fn wrap_maxw(ui: *Ui, f: *Face, str: []u8, size: i32) f64 {
+    let m: f64 = 0.0;
+    let i: i32 = 0;
+    while (i < ui.nln) {
+        let w: f64 = tw(ui, f, str[ui.ln[i * 2]..ui.ln[i * 2 + 1]], size);
+        if (w > m) { m = w; }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn upper(str: []u8) []u8 {
+    let p: *u8 = (_zag_malloc(str.len + 8) as *u8);
+    let i: i32 = 0;
+    while (i < str.len) {
+        let c: i32 = str[i] as i32;
+        if (c >= 97 && c <= 122) { c = c - 32; }
+        p[i] = c as u8;
+        i = i + 1;
+    }
+    return p[0..str.len];
+}
+
+fn itos(v: i32) []u8 { return _zag_i64_to_str(v as i64); }
+fn cat(a: []u8, b: []u8) []u8 { return _zag_str_concat(a, b); }
+fn cat3(a: []u8, b: []u8, c: []u8) []u8 { return _zag_str_concat(_zag_str_concat(a, b), c); }
+
+// =============================================================== icons ==
+// Line icons on Lucide's 24-unit grid (the RN app uses lucide-react-native),
+// stroked at 1.9 units through raster.zag stroke_polyline (round caps/joins).
+const IC_NONE: i32 = 0;
+const IC_HOUSE: i32 = 1;
+const IC_CHATS: i32 = 2;
+const IC_BOT: i32 = 3;
+const IC_ACTIVITY: i32 = 4;
+const IC_SETTINGS: i32 = 5;
+const IC_CHEV_R: i32 = 6;
+const IC_CHEV_L: i32 = 7;
+const IC_CHEV_D: i32 = 8;
+const IC_PLUS: i32 = 9;
+const IC_SEND: i32 = 10;
+const IC_BELL: i32 = 11;
+const IC_MORE: i32 = 12;
+const IC_CHECK: i32 = 13;
+const IC_X: i32 = 14;
+const IC_MONITOR: i32 = 15;
+const IC_SEARCH: i32 = 16;
+const IC_CPU: i32 = 17;
+const IC_WAND: i32 = 18;
+const IC_PLUG: i32 = 19;
+const IC_BRAIN: i32 = 20;
+const IC_MIC: i32 = 21;
+const IC_IMAGE: i32 = 22;
+const IC_FILM: i32 = 23;
+const IC_PALETTE: i32 = 24;
+const IC_CHART: i32 = 25;
+const IC_USERS: i32 = 26;
+const IC_NOTE: i32 = 27;
+const IC_ARCHIVE: i32 = 28;
+const IC_FLASK: i32 = 29;
+const IC_FILE: i32 = 30;
+const IC_REFRESH: i32 = 31;
+const IC_PAUSE: i32 = 32;
+const IC_STOP: i32 = 33;
+
+fn ic_begin(ui: *Ui, cx: f64, cy: f64, size: f64) void {
+    ui.ic_x = cx; ui.ic_y = cy; ui.ic_u = size / 24.0; ui.npt = 0;
+}
+
+// grid point -> device px into the stroke buffer
+fn ip(ui: *Ui, gx: f64, gy: f64) void {
+    if (ui.npt >= 250) { return; }
+    ui.pt[ui.npt * 2] = dxf(ui, ui.ic_x + (gx - 12.0) * ui.ic_u);
+    ui.pt[ui.npt * 2 + 1] = dyf(ui, ui.ic_y + (gy - 12.0) * ui.ic_u);
+    ui.npt = ui.npt + 1;
+}
+
+fn istroke(ui: *Ui, rgb: i32) void {
+    let wd: f64 = 2.0 * ui.ic_u * (ui.sc as f64);
+    stroke_polyline(ui.s, ui.pt, ui.npt, wd, rgb, 255);
+    ui.npt = 0;
+}
+
+fn iline(ui: *Ui, x0: f64, y0: f64, x1: f64, y1: f64, rgb: i32) void {
+    ip(ui, x0, y0); ip(ui, x1, y1); istroke(ui, rgb);
+}
+
+// arc points (degrees, 0 = +x, 90 = +y/down), appended to the current run
+fn iarc(ui: *Ui, cx: f64, cy: f64, r: f64, a0: f64, a1: f64, seg: i32) void {
+    let k: i32 = 0;
+    while (k <= seg) {
+        let a: f64 = (a0 + (a1 - a0) * ((k as f64) / (seg as f64))) * 0.017453292519943295;
+        ip(ui, cx + r * fcos(a), cy + r * fsin(a));
+        k = k + 1;
+    }
+}
+
+fn icircle(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32) void {
+    iarc(ui, cx, cy, r, 0.0, 360.0, 32);
+    istroke(ui, rgb);
+}
+
+// closed rounded rect path on the grid
+fn irrect(ui: *Ui, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, rgb: i32) void {
+    iarc(ui, x1 - r, y0 + r, r, -90.0, 0.0, 5);
+    iarc(ui, x1 - r, y1 - r, r, 0.0, 90.0, 5);
+    iarc(ui, x0 + r, y1 - r, r, 90.0, 180.0, 5);
+    iarc(ui, x0 + r, y0 + r, r, 180.0, 270.0, 5);
+    ip(ui, x1 - r, y0);
+    istroke(ui, rgb);
+}
+
+fn idot(ui: *Ui, gx: f64, gy: f64, r: f64, rgb: i32) void {
+    fill_disc(ui.s, dxf(ui, ui.ic_x + (gx - 12.0) * ui.ic_u), dyf(ui, ui.ic_y + (gy - 12.0) * ui.ic_u),
+              r * ui.ic_u * (ui.sc as f64), rgb, 255);
+}
+
+fn k_icon(ui: *Ui, kind: i32, cx: f64, cy: f64, size: f64, rgb: i32) void {
+    if (kind == IC_NONE) { return; }
+    ic_begin(ui, cx, cy, size);
+    k_icon_gen(ui, kind, rgb);   // real Lucide paths (icons_gen.zag)
+}
+fn k_spinner(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32, phase: i32) void {
+    let k: i32 = 0;
+    while (k < 12) {
+        let a: f64 = ((k as f64) * 30.0 + (phase as f64) * 30.0) * 0.017453292519943295;
+        let al: i32 = 50 + (k * 205) / 11;
+        ui.npt = 0;
+        ui.pt[0] = dxf(ui, cx + r * 0.5 * fcos(a)); ui.pt[1] = dyf(ui, cy + r * 0.5 * fsin(a));
+        ui.pt[2] = dxf(ui, cx + r * fcos(a)); ui.pt[3] = dyf(ui, cy + r * fsin(a));
+        stroke_polyline(ui.s, ui.pt, 2, r * 0.2 * (ui.sc as f64), rgb, al);
+        k = k + 1;
+    }
+}
+
+// circular progress ring (context usage), value in per-mille
+fn k_ring_progress(ui: *Ui, cx: f64, cy: f64, r: f64, t: f64, per: i32, track: i32, rgb: i32) void {
+    ic_begin(ui, cx, cy, 24.0);
+    ui.ic_u = 1.0;
+    let wd: f64 = t * (ui.sc as f64);
+    iarc(ui, 12.0, 12.0, r, 0.0, 360.0, 40);
+    stroke_polyline(ui.s, ui.pt, ui.npt, wd, track, 255);
+    ui.npt = 0;
+    let sweep: f64 = 360.0 * (per as f64) / 1000.0;
+    let seg: i32 = imax(2, (sweep / 9.0) as i32);
+    iarc(ui, 12.0, 12.0, r, -90.0, -90.0 + sweep, seg);
+    stroke_polyline(ui.s, ui.pt, ui.npt, wd, rgb, 255);
+    ui.npt = 0;
+}
+
+// ========================================================= chrome ==
+// Status bar: time, cellular, Wi-Fi, battery. Notched phones put the time in
+// the left ear; the 4" phone centres it; iPad shows time and date.
+fn k_status_bar(ui: *Ui, time: []u8) void {
+    let fg: i32 = ui.th.text1;
+    let b: *Face = ui.fb;
+    let cy: f64 = 0.0;
+    let rx: f64 = 0.0;
+    if (ui.dev == DEV_IPHONE) {
+        cy = 31.0;
+        k_text_c(ui, b, time, 70.0, mid_base(b, cy - 11.0, 22.0, 17), 17, fg);
+        rx = (ui.w as f64) - 34.0;
+    } else if (ui.dev == DEV_SMALL) {
+        cy = 10.0;
+        k_text_c(ui, b, time, (ui.w as f64) / 2.0, mid_base(b, 0.0, 20.0, 12), 12, fg);
+        rx = (ui.w as f64) - 8.0;
+    } else {
+        cy = 12.0;
+        let tw0: f64 = k_text(ui, b, time, 22.0, mid_base(b, 0.0, 24.0, 13), 13, fg);
+        k_text(ui, ui.fm, "Tue Jun 9", 22.0 + tw0 + 6.0, mid_base(b, 0.0, 24.0, 13), 13, fg);
+        rx = (ui.w as f64) - 20.0;
+    }
+    let u: f64 = 1.0;
+    if (ui.dev == DEV_SMALL) { u = 0.8; }
+    // battery
+    let bw: f64 = 25.0 * u;
+    let bh: f64 = 12.0 * u;
+    let bx: f64 = rx - bw - 2.0;
+    let by: f64 = cy - bh / 2.0;
+    let sc: f64 = ui.sc as f64;
+    let bxd: i32 = (dxf(ui, bx)) as i32;
+    let byd: i32 = (by * sc) as i32;
+    let bwd: i32 = (bw * sc) as i32;
+    let bhd: i32 = (bh * sc) as i32;
+    fill_round_rect(ui.s, bxd, byd, bwd, bhd, (3.8 * u * sc) as i32, fg, 90);
+    fill_round_rect(ui.s, bxd + (2.0 * u * sc) as i32, byd + (2.0 * u * sc) as i32,
+                    ((bw - 4.0 * u) * 0.8 * sc) as i32, bhd - (4.0 * u * sc) as i32, (2.0 * u * sc) as i32, fg, 255);
+    fill_round_rect(ui.s, bxd + bwd + (1.0 * sc) as i32, byd + (4.0 * u * sc) as i32,
+                    (1.6 * sc) as i32, bhd - (8.0 * u * sc) as i32, (1.0 * sc) as i32, fg, 90);
+    audit_x(ui, bx, bx + bw + 2.6, "battery");
+    // Wi-Fi: three arcs + dot
+    let wx: f64 = bx - 13.0 * u;
+    let wy: f64 = cy + 5.0 * u;
+    ic_begin(ui, wx, wy, 24.0); ui.ic_u = 1.0;
+    let k: i32 = 0;
+    while (k < 3) {
+        let r: f64 = (4.4 + (k as f64) * 3.8) * u;
+        iarc(ui, 12.0, 12.0, r, 225.0, 315.0, 8);
+        stroke_polyline(ui.s, ui.pt, ui.npt, 1.9 * u * sc, fg, 255);
+        ui.npt = 0;
+        k = k + 1;
+    }
+    k_disc(ui, wx, wy - 0.6, 1.5 * u, fg);
+    // cellular: four bars
+    let cx0: f64 = wx - 12.0 * u - 18.0 * u;
+    let j: i32 = 0;
+    while (j < 4) {
+        let hh: f64 = (4.0 + (j as f64) * 2.6) * u;
+        let xx: f64 = cx0 + (j as f64) * 4.6 * u;
+        fill_round_rect(ui.s, (dxf(ui, xx)) as i32, ((cy + 5.0 * u - hh) * sc) as i32,
+                        (3.0 * u * sc) as i32, (hh * sc) as i32, (1.0 * sc) as i32, fg, 255);
+        j = j + 1;
+    }
+    if (ui.dev == DEV_SMALL) {
+        // carrier-less 4" layout keeps the bars on the left
+    }
+}
+
+fn k_home_indicator(ui: *Ui) void {
+    if (ui.safe_b <= 0) { return; }
+    if (ui.kb > 0) { return; }
+    let w: i32 = 134;
+    if (ui.dev == DEV_IPAD) { w = 200; }
+    k_rrect(ui, (ui.w - w) / 2, ui.h - 8 - 5, w, 5, 3, ui.th.text1);
+}
+
+// Representative on-screen keyboard heights (pt): iPhone portrait, the 4"
+// phone and iPad. Layout input for W2 — the focused field sits above it.
+fn kbd_h(ui: *Ui) i32 {
+    if (ui.dev == DEV_SMALL) { return 216; }
+    if (ui.dev == DEV_IPAD) { return 398; }
+    return 336;
+}
+
+// A plain keyboard-height panel: suggestion strip plus three rows of key
+// placeholders — deterministic, so scripted frames stay byte-identical.
+fn k_keyboard(ui: *Ui) void {
+    if (ui.kb <= 0) { return; }
+    let top: i32 = ui.h - ui.kb;
+    k_rect(ui, 0, top, ui.w, ui.kb, ui.th.s0);
+    k_hair(ui, 0, top, ui.w, ui.th.border);
+    // suggestion bar
+    k_rrect(ui, (ui.w / 2) - 54, top + 8, 108, 22, 11, ui.th.s2);
+    let y: i32 = top + 44;
+    let rows: i32 = 3;
+    let r: i32 = 0;
+    while (r < rows) {
+        let cols: i32 = 10 - r;
+        if (ui.w < 380) { cols = cols - 1; }
+        let gap: i32 = 6;
+        let kw: i32 = (ui.w - gap * (cols + 1)) / cols;
+        let c: i32 = 0;
+        while (c < cols) {
+            k_rrect(ui, gap + c * (kw + gap), y + r * 46, kw, 38, 6, ui.th.s3);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    k_rrect(ui, 10, y + 3 * 46, 68, 38, 6, ui.th.s3);
+    k_rrect(ui, ui.w - 78, y + 3 * 46, 68, 38, 6, ui.th.s3);
+    k_rrect(ui, 84, y + 3 * 46, ui.w - 168, 38, 6, ui.th.s2);
+}
+
+// circular 44pt icon button; bg < 0 means borderless
+fn k_icon_button(ui: *Ui, x: i32, y: i32, icon: i32, fg: i32, bg: i32, id: i32, label: []u8,
+                 act: i32, arg: i32, state: i32) void {
+    let st: i32 = state_for(ui, id, state);
+    let a: i32 = 255;
+    if (st == ST_PRESSED) { a = 173; }
+    if (st == ST_DISABLED) { a = 77; }
+    if (bg >= 0) { k_rrect_a(ui, x, y, 44, 44, 22, bg, a); }
+    else if (st == ST_PRESSED) { k_rrect(ui, x, y, 44, 44, 22, ui.th.s3); }
+    let c: i32 = fg;
+    if (a < 255) { c = mix(fg, ui.th.s1, (a * 1000) / 255); }
+    k_icon(ui, icon, (x as f64) + 22.0, (y as f64) + 22.0, 22.0, c);
+    k_hit(ui, x, y, 44, 44, id, ROLE_BUTTON, st, act, arg, label);
+}
+
+// Standard iOS navigation bar (44pt): back chevron + parent label in accent,
+// centred title. Returns the bar height.
+fn k_navbar(ui: *Ui, x: i32, y: i32, w: i32, title: []u8, back: []u8, back_id: i32) i32 {
+    let reserve: f64 = 52.0;
+    // UIKit: when the parent title would crowd the centred title, the back
+    // button falls back to "Back"
+    if (back.len > 0) {
+        let need: f64 = tw(ui, ui.fb, title, TY_HEADLINE);
+        let bw0: f64 = fmin(tw(ui, ui.fr, back, TY_HEADLINE), (w as f64) * 0.28) + 50.0;
+        if (need > (w as f64) - bw0 * 2.0) { back = "Back"; }
+    }
+    if (back.len > 0) {
+        let lw: f64 = tw(ui, ui.fr, back, TY_HEADLINE);
+        let maxlw: f64 = (w as f64) * 0.28;
+        if (lw > maxlw) { lw = maxlw; }
+        let hw: i32 = 8 + 24 + (lw as i32) + 10;
+        if (hw < TOUCH_MIN) { hw = TOUCH_MIN; }
+        let st: i32 = state_for(ui, back_id, ST_DEFAULT);
+        let c: i32 = ui.th.accent;
+        if (st == ST_PRESSED) { c = mix(c, ui.th.s1, 500); }
+        k_icon(ui, IC_CHEV_L, (x as f64) + 20.0, (y as f64) + 22.0, 26.0, c);
+        k_text_fit(ui, ui.fr, back, (x as f64) + 31.0, mid_base(ui.fr, y as f64, 44.0, TY_HEADLINE),
+                   TY_HEADLINE, c, maxlw);
+        k_hit(ui, x, y, hw, 44, back_id, ROLE_BACK, st, ACT_BACK, 0, "Back");
+        if ((hw as f64) + 8.0 > reserve) { reserve = (hw as f64) + 8.0; }
+    }
+    let maxw: f64 = (w as f64) - reserve * 2.0;
+    let tww: f64 = tw(ui, ui.fb, title, TY_HEADLINE);
+    if (tww > maxw) { tww = maxw; }
+    k_text_fit(ui, ui.fb, title, (x as f64) + ((w as f64) - tww) / 2.0,
+               mid_base(ui.fb, y as f64, 44.0, TY_HEADLINE), TY_HEADLINE, ui.th.text1, maxw);
+    return 44;
+}
+
+// Large title for tab roots (drawn under a 44pt bar that holds trailing
+// actions). Returns height of the title row.
+fn k_large_title(ui: *Ui, x: i32, y: i32, w: i32, title: []u8) i32 {
+    k_text_fit(ui, ui.fb, title, (x + 16) as f64, (y + 36) as f64, TY_TITLE, ui.th.text1, (w - 32) as f64);
+    return 48;
+}
+
+// Tabs are app data: declare them once after ui_new.
+//     ui_tab(ui, 0, "Home", IC_HOUSE); ui_tab(ui, 1, "Chats", IC_CHATS); ...
+// ui_tab_png swaps a tab's line icon for a registered PNG asset (tinted).
+const TAB_MAX: i32 = 8;
+fn ui_tab(ui: *Ui, i: i32, label: []u8, icon: i32) void {
+    if (i < 0 || i >= TAB_MAX) { return; }
+    ui.tab_lp[i] = (_zag_slice_ptr(label) as i64);
+    ui.tab_ll[i] = label.len;
+    ui.tab_ic[i] = icon;
+    ui.tab_png[i] = -1;
+    if (i + 1 > ui.tab_n) { ui.tab_n = i + 1; }
+}
+fn ui_tab_png(ui: *Ui, i: i32, asset: i32) void {
+    if (i < 0 || i >= ui.tab_n) { return; }
+    ui.tab_png[i] = asset;
+}
+fn ui_tab_label(ui: *Ui, i: i32) []u8 {
+    if (i < 0 || i >= ui.tab_n) { return ""; }
+    let q: *u8 = (ui.tab_lp[i] as *u8);
+    return q[0..ui.tab_ll[i]];
+}
+fn ui_tab_icon_draw(ui: *Ui, i: i32, cx: f64, cy: f64, size: f64, rgb: i32) void {
+    if (i < 0 || i >= ui.tab_n) { return; }
+    if (ui.tab_png[i] >= 0) {
+        if (k_icon_png(ui, ui.tab_png[i], cx, cy, size, rgb) == PNG_OK) { return; }
+    }
+    k_icon(ui, ui.tab_ic[i], cx, cy, size, rgb);
+}
+const TABBAR_H: i32 = 52;
+
+// Phone bottom tab bar (RN AdaptiveShell bottomNav styles): soft accent pill
+// behind the active icon, 10pt labels. Each item is one TAB semantic node.
+fn k_tabbar(ui: *Ui, sel: i32, badge_tab: i32) i32 {
+    let h: i32 = TABBAR_H + ui.safe_b;
+    if (ui.tab_n <= 0) { return 0; }
+    let y: i32 = ui.h - h;
+    k_rect(ui, 0, y, ui.w, h, ui.th.s1);
+    k_hair(ui, 0, y, ui.w, ui.th.border);
+    let iw: i32 = ui.w / ui.tab_n;
+    let x0: i32 = (ui.w - iw * ui.tab_n) / 2;
+    let i: i32 = 0;
+    while (i < ui.tab_n) {
+        let x: i32 = x0 + i * iw;
+        let cx: f64 = (x as f64) + (iw as f64) / 2.0;
+        let on: i32 = 0;
+        if (i == sel) { on = 1; }
+        let st: i32 = ST_DEFAULT;
+        if (on != 0) { st = ST_SELECTED; }
+        st = state_for(ui, 100 + i, st);
+        let fg: i32 = ui.th.text3;
+        if (on != 0) {
+            fg = ui.th.accent;
+            k_rrect(ui, (cx as i32) - 24, y + 5, 48, 28, 14, ui.th.accent_soft);
+        }
+        if (st == ST_PRESSED) { fg = mix(fg, ui.th.s1, 600); }
+        ui_tab_icon_draw(ui, i, cx, (y + 19) as f64, 21.0, fg);
+        if (i == badge_tab) { k_disc(ui, cx + 12.0, (y + 10) as f64, 4.0, ui.th.accent); }
+        let lf: *Face = ui.fm;
+        if (on != 0) { lf = ui.fb; }
+        k_text_c(ui, lf, ui_tab_label(ui, i), cx, (y + 45) as f64, TY_CAPTION, fg);
+        k_hit(ui, x, y, iw, TABBAR_H, 100 + i, ROLE_TAB, st, ACT_TAB, i, ui_tab_label(ui, i));
+        i = i + 1;
+    }
+    return h;
+}
+
+const RAIL_W: i32 = 76;
+
+// blit a decoded PNG into the surface at logical (x,y), scaled to `sz`pt
+// square with a box/area filter in premultiplied alpha — smooth at every
+// scale, no fringes. Respects the surface clip.
+fn png_draw(ui: *Ui, img: *PngImg, x: i32, y: i32, sz: i32) i32 {
+    if (img.err != PNG_OK) { return img.err; }
+    let dx0: i32 = dx(ui, x); let dy0: i32 = dv(ui, y);
+    let dx1: i32 = dx(ui, x + sz); let dy1: i32 = dv(ui, y + sz);
+    let dw: i32 = dx1 - dx0; let dh: i32 = dy1 - dy0;
+    if (dw <= 0 || dh <= 0) { return PNG_OK; }
+    let sw: i32 = img.w; let sh: i32 = img.h;
+    let oy: i32 = 0;
+    while (oy < dh) {
+        let sy0: i32 = (oy as i64 * sh as i64 / dh as i64) as i32;
+        let sy1: i32 = (((oy + 1) as i64 * sh as i64 + dh as i64 - 1) / dh as i64) as i32;
+        let ox: i32 = 0;
+        while (ox < dw) {
+            let sx0: i32 = (ox as i64 * sw as i64 / dw as i64) as i32;
+            let sx1: i32 = (((ox + 1) as i64 * sw as i64 + dw as i64 - 1) / dw as i64) as i32;
+            let ar: i64 = 0; let ag: i64 = 0; let ab: i64 = 0; let aa: i64 = 0;
+            let yy: i32 = sy0;
+            while (yy < sy1) {
+                let xx: i32 = sx0;
+                while (xx < sx1) {
+                    let p: i32 = (yy * sw + xx) * 4;
+                    let a: i64 = img.px[p + 3] as i64;
+                    ar = ar + img.px[p] as i64 * a;
+                    ag = ag + img.px[p + 1] as i64 * a;
+                    ab = ab + img.px[p + 2] as i64 * a;
+                    aa = aa + a;
+                    xx = xx + 1;
+                }
+                yy = yy + 1;
+            }
+            let npx: i64 = (sy1 - sy0) as i64 * (sx1 - sx0) as i64;
+            if (aa > 0) {
+                blend(ui.s, dx0 + ox, dy0 + oy,
+                      (ar / aa) as i32, (ag / aa) as i32, (ab / aa) as i32,
+                      (aa / npx) as i32);
+            }
+            ox = ox + 1;
+        }
+        oy = oy + 1;
+    }
+    return PNG_OK;
+}
+
+// Brand mark (rail header, about screens): the registered brand asset when it
+// decodes, else a drawn accent tile with ui.brand_mono's first letter.
+fn k_logo(ui: *Ui, x: i32, y: i32, sz: i32) void {
+    if (ui.brand >= 0) {
+        if (k_image(ui, ui.brand, x, y, sz, sz, FIT_CONTAIN) == PNG_OK) { return; }
+    }
+    k_rrect(ui, x, y, sz, sz, (sz * 8) / 30, ui.th.accent);
+    k_rrect(ui, x + 1, y + 1, sz - 2, (sz - 2) / 2, (sz * 7) / 30, ui.th.accent_hover);
+    k_rrect(ui, x + 1, y + sz / 3, sz - 2, sz - sz / 3 - 1, (sz * 7) / 30, ui.th.accent);
+    let size: i32 = (sz * 18) / 30;
+    let mono: []u8 = ui.brand_mono;
+    if (mono.len > 1) { mono = mono[0..1]; }
+    k_text_c(ui, ui.fb, mono, (x as f64) + (sz as f64) / 2.0,
+             mid_base(ui.fb, y as f64, sz as f64, size), size, ui.th.on_accent);
+}
+
+// Expanded/medium side rail (RN AdaptiveShell sideNavRail, 68pt + labels
+// under icons so each item stays a readable 44pt+ TAB target).
+fn k_rail(ui: *Ui, sel: i32, badge_tab: i32, machine_ok: i32) void {
+    let x: i32 = 0;
+    let top: i32 = ui.safe_t;
+    k_rect(ui, x, 0, RAIL_W + 1, ui.h, ui.th.s1);
+    k_vhair(ui, RAIL_W, 0, ui.h, ui.th.border);
+    k_logo(ui, (RAIL_W - 34) / 2, top + 10, 34);
+    let i: i32 = 0;
+    let y: i32 = top + 70;
+    while (i < ui.tab_n) {
+        let on: i32 = 0;
+        if (i == sel) { on = 1; }
+        let st: i32 = ST_DEFAULT;
+        if (on != 0) { st = ST_SELECTED; }
+        st = state_for(ui, 100 + i, st);
+        let fg: i32 = ui.th.text3;
+        let ix: i32 = 6;
+        let iw: i32 = RAIL_W - 12;
+        if (on != 0) {
+            fg = ui.th.accent;
+            k_rrect(ui, ix, y, iw, 58, R_LG, ui.th.accent_soft);
+        }
+        ui_tab_icon_draw(ui, i, (RAIL_W as f64) / 2.0, (y + 22) as f64, 21.0, fg);
+        if (i == badge_tab) { k_disc(ui, (RAIL_W as f64) / 2.0 + 12.0, (y + 12) as f64, 4.0, ui.th.accent); }
+        let lf: *Face = ui.fm;
+        if (on != 0) { lf = ui.fb; }
+        k_text_c(ui, lf, ui_tab_label(ui, i), (RAIL_W as f64) / 2.0, (y + 48) as f64, TY_CAPTION, fg);
+        k_hit(ui, ix, y, iw, 58, 100 + i, ROLE_TAB, st, ACT_TAB, i, ui_tab_label(ui, i));
+        y = y + 64;
+        i = i + 1;
+    }
+    // machine dock
+    let dy: i32 = ui.h - ui.safe_b - 12 - 52;
+    k_rrect(ui, 8, dy, RAIL_W - 16, 52, R_LG, ui.th.s2);
+    k_icon(ui, IC_MONITOR, (RAIL_W as f64) / 2.0, (dy + 26) as f64, 20.0, ui.th.text2);
+    let dc: i32 = ui.th.success;
+    if (machine_ok == 0) { dc = ui.th.error; }
+    k_disc(ui, (RAIL_W as f64) / 2.0 + 10.0, (dy + 33) as f64, 5.0, ui.th.s2);
+    k_disc(ui, (RAIL_W as f64) / 2.0 + 10.0, (dy + 33) as f64, 3.4, dc);
+    k_hit(ui, 8, dy, RAIL_W - 16, 52, 116, ROLE_BUTTON, ST_DEFAULT, ACT_NONE, 0,
+          "Remote machine: Remote Mac. Online. Open Machines");
+}
+
+// ========================================================= small parts ==
+// status pill (non-interactive): dot + label, tinted
+fn k_pill(ui: *Ui, x: f64, y: f64, text: []u8, fg: i32, bg: i32, dot: i32) f64 {
+    let pad: f64 = 8.0;
+    let dw: f64 = 0.0;
+    if (dot != 0) { dw = 10.0; }
+    let w: f64 = tw(ui, ui.fb, text, TY_XS) + pad * 2.0 + dw;
+    let wi: i32 = (w + 0.999) as i32;
+    k_rrect(ui, x as i32, y as i32, wi, 22, 11, bg);
+    if (dot != 0) { k_disc(ui, x + pad + 3.0, y + 11.0, 3.0, fg); }
+    k_text(ui, ui.fb, text, x + pad + dw, mid_base(ui.fb, y, 22.0, TY_XS), TY_XS, fg);
+    return wi as f64;
+}
+
+fn k_pill_w(ui: *Ui, text: []u8, dot: i32) f64 {
+    let dw: f64 = 0.0;
+    if (dot != 0) { dw = 10.0; }
+    return ((tw(ui, ui.fb, text, TY_XS) + 16.0 + dw + 0.999) as i32) as f64;
+}
+
+// count badge (accent capsule)
+fn k_badge(ui: *Ui, right: f64, cy: f64, n: i32) f64 {
+    let s: []u8 = itos(n);
+    let w: f64 = fmax(20.0, tw(ui, ui.fb, s, TY_XS) + 12.0);
+    k_rrect(ui, (right - w) as i32, (cy - 10.0) as i32, w as i32, 20, 10, ui.th.accent);
+    k_text_c(ui, ui.fb, s, right - w / 2.0, mid_base(ui.fb, cy - 10.0, 20.0, TY_XS), TY_XS, 0x1A1408);
+    return w;
+}
+
+fn k_progress(ui: *Ui, x: i32, y: i32, w: i32, per: i32, rgb: i32) void {
+    k_rrect(ui, x, y, w, 4, 2, ui.th.s4);
+    let fw: i32 = (w * per) / 1000;
+    if (fw > 4) { k_rrect(ui, x, y, fw, 4, 2, rgb); }
+}
+
+// iOS switch, 51x31 (inside a 44pt+ row that owns the hit target)
+fn k_switch(ui: *Ui, x: i32, y: i32, on: i32) void {
+    let track: i32 = ui.th.s4;
+    if (on != 0) { track = ui.th.accent; }
+    k_rrect(ui, x, y, 51, 31, 16, track);
+    let kx: f64 = (x as f64) + 15.5;
+    if (on != 0) { kx = (x as f64) + 35.5; }
+    k_disc_a(ui, kx, (y as f64) + 16.5, 14.0, 0x000000, 50);
+    k_disc(ui, kx, (y as f64) + 15.5, 13.5, 0xFFFFFF);
+}
+
+// Agent glyph (RN ui.tsx AgentGlyph): tinted disc, initials, status dot
+fn k_avatar(ui: *Ui, cx: f64, cy: f64, d: f64, tint: i32, initials: []u8, status_rgb: i32) void {
+    k_disc(ui, cx, cy, d / 2.0, mix(tint, ui.th.s2, 220));
+    let size: i32 = ((d * 0.38) as i32);
+    if (size < 9) { size = 9; }
+    k_text_c(ui, ui.fb, initials, cx, mid_base(ui.fb, cy - d / 2.0, d, size), size, tint);
+    if (status_rgb >= 0) {
+        let r: f64 = fmin(d * 0.17, 6.5);
+        let ddx: f64 = d * 0.5 - r * 0.75;
+        k_disc(ui, cx + ddx, cy + ddx, r + 1.6, ui.th.s1);
+        k_disc(ui, cx + ddx, cy + ddx, r, status_rgb);
+    }
+}
+
+// ================================================================ rows ==
+const LEAD_NONE: i32 = 0;
+const LEAD_TILE: i32 = 1;     // coloured rounded-square icon tile (Settings)
+const LEAD_AVATAR: i32 = 2;   // agent glyph
+const LEAD_DOT: i32 = 3;      // status dot
+const LEAD_ICON: i32 = 4;     // plain tinted icon
+const LEAD_SPIN: i32 = 5;     // running spinner
+
+struct Row {
+    title: []u8, sub: []u8, trail: []u8, initials: []u8, tag: []u8,
+    lead: i32, icon: i32, tint: i32, status: i32,
+    chevron: i32, badge: i32, progress: i32, sw: i32, selected: i32,
+    id: i32, act: i32, arg: i32, state: i32, role: i32,
+    trail_rgb: i32,
+    corners: i32,     // set by k_section: 1 top, 2 bottom, 3 both (fill rounding)
+    mono: i32         // render sub in the mono code face (log lines)
+}
+
+fn row_new(title: []u8, sub: []u8, id: i32, act: i32, arg: i32) Row {
+    let r: Row = Row{
+        .title = title, .sub = sub, .trail = "", .initials = "", .tag = "",
+        .lead = LEAD_NONE, .icon = 0, .tint = 0, .status = -1,
+        .chevron = 1, .badge = 0, .progress = -1, .sw = -1, .selected = 0,
+        .id = id, .act = act, .arg = arg, .state = ST_DEFAULT, .role = ROLE_LINK,
+        .trail_rgb = -1, .corners = 0, .mono = 0
+    };
+    return r;
+}
+
+fn rows_new(n: i32) *Row { return (_zag_malloc(@sizeOf[Row]() * n + 64) as *Row); }
+
+fn row_h(r: *Row) i32 {
+    let h: i32 = 50;
+    if (r.sub.len > 0) { h = 64; }
+    if (r.progress >= 0) { h = h + 10; }
+    return h;
+}
+
+fn lead_w(r: *Row) i32 {
+    if (r.lead == LEAD_TILE) { return 30; }
+    if (r.lead == LEAD_AVATAR) { return 36; }
+    if (r.lead == LEAD_DOT) { return 10; }
+    if (r.lead == LEAD_ICON || r.lead == LEAD_SPIN) { return 24; }
+    return 0;
+}
+
+// text column x offset inside a row
+fn row_text_x(r: *Row) i32 {
+    let lw: i32 = lead_w(r);
+    if (lw == 0) { return 16; }
+    return 16 + lw + 12;
+}
+
+// One list row. The whole row is the hit target (role LINK/SWITCH/BUTTON).
+fn k_row(ui: *Ui, x: i32, y: i32, w: i32, r: *Row) i32 {
+    let h: i32 = row_h(r);
+    // virtualization: a row outside the scroll window (+overscan) is counted
+    // but never drawn or offered as a hit
+    if (ui.v_on != 0) {
+        ui.vitems = ui.vitems + 1;
+        if (y + h <= ui.vy0 || y >= ui.vy1) { ui.vskip = ui.vskip + 1; return h; }
+        ui.vdrawn = ui.vdrawn + 1;
+    }
+    let st: i32 = state_for(ui, r.id, r.state);
+    let fillc: i32 = -1;
+    if (st == ST_PRESSED) { fillc = ui.th.s3; }
+    else if (r.selected != 0) { fillc = ui.th.accent_soft2; }
+    if (fillc >= 0) {
+        let rt: i32 = 0; let rb: i32 = 0;
+        if ((r.corners & 1) != 0) { rt = R_XL; }
+        if ((r.corners & 2) != 0) { rb = R_XL; }
+        if (rt == 0 && rb == 0) { k_rect(ui, x, y, w, h, fillc); }
+        else { k_rrect4(ui, x, y, w, h, rt, rt, rb, rb, fillc); }
+    }
+    let top: f64 = y as f64;
+    let content_h: f64 = h as f64;
+    if (r.progress >= 0) { content_h = content_h - 10.0; }
+    let cy: f64 = top + content_h / 2.0;
+    if (r.progress >= 0) { cy = cy + 2.0; }
+    let lx: f64 = (x + 16) as f64;
+    if (r.lead == LEAD_TILE) {
+        k_rrect(ui, x + 16, (cy - 15.0) as i32, 30, 30, 8, r.tint);
+        k_icon(ui, r.icon, lx + 15.0, cy, 18.0, 0xFFFFFF);
+    } else if (r.lead == LEAD_AVATAR) {
+        k_avatar(ui, lx + 18.0, cy, 36.0, r.tint, r.initials, r.status);
+    } else if (r.lead == LEAD_DOT) {
+        k_disc(ui, lx + 5.0, cy, 4.5, r.tint);
+    } else if (r.lead == LEAD_ICON) {
+        k_icon(ui, r.icon, lx + 12.0, cy, 22.0, r.tint);
+    } else if (r.lead == LEAD_SPIN) {
+        k_spinner(ui, lx + 12.0, cy, 9.0, r.tint, 0);
+    }
+    // trailing cluster, right to left
+    let right: f64 = (x + w - 16) as f64;
+    if (r.chevron != 0) {
+        k_icon(ui, IC_CHEV_R, right - 7.0, cy, 18.0, ui.th.text3);
+        right = right - 22.0;
+    }
+    if (r.sw >= 0) {
+        k_switch(ui, (right as i32) - 51, (cy - 15.5) as i32, r.sw);
+        right = right - 51.0 - 10.0;
+    }
+    if (r.badge > 0) {
+        right = right - k_badge(ui, right, cy, r.badge) - 8.0;
+    }
+    let tx: f64 = (x + row_text_x(r)) as f64;
+    if (r.trail.len > 0) {
+        let tc: i32 = ui.th.text3;
+        if (r.trail_rgb >= 0) { tc = r.trail_rgb; }
+        let maxtw: f64 = fmin(tw(ui, ui.fr, r.trail, TY_BASE), (right - tx) * 0.45);
+        let trail_base: f64 = mid_base(ui.fr, cy - 11.0, 22.0, TY_BASE);
+        if (r.sub.len > 0) { trail_base = cy - 3.0; }
+        k_text_fit(ui, ui.fr, r.trail, right - maxtw, trail_base, TY_SM, tc, maxtw);
+        right = right - maxtw - 10.0;
+    }
+    let maxw: f64 = right - tx;
+    if (r.sub.len > 0) {
+        let tb: f64 = cy - 3.0;
+        let tagw: f64 = 0.0;
+        if (r.tag.len > 0) {
+            let tgw: f64 = tw(ui, ui.fm, r.tag, TY_XS) + 12.0;
+            let nw: f64 = fmin(tw(ui, ui.fm, r.title, TY_LG), maxw - tgw - 8.0);
+            k_text_fit(ui, ui.fm, r.title, tx, tb, TY_LG, ui.th.text1, nw);
+            k_rrect(ui, (tx + nw + 8.0) as i32, (tb - 14.0) as i32, (tgw + 0.99) as i32, 18, 9, ui.th.s4);
+            k_text(ui, ui.fm, r.tag, tx + nw + 14.0, tb - 1.5, TY_XS, ui.th.text2);
+            tagw = tgw;
+        } else {
+            k_text_fit(ui, ui.fm, r.title, tx, tb, TY_LG, ui.th.text1, maxw);
+        }
+        let sf: *Face = ui.fr;
+        if (r.mono != 0) { sf = ui.fmono; }
+        k_text_fit(ui, sf, r.sub, tx, cy + 16.0, TY_SM, ui.th.text3, maxw);
+    } else {
+        k_text_fit(ui, ui.fm, r.title, tx, mid_base(ui.fm, cy - 11.0, 22.0, TY_LG), TY_LG, ui.th.text1, maxw);
+    }
+    if (r.progress >= 0) {
+        let pc: i32 = ui.th.accent;
+        if (r.status >= 0 && r.status != ui.th.success) { pc = ui.th.text3; }
+        k_progress(ui, tx as i32, y + h - 14, x + w - 16 - (tx as i32), r.progress, pc);
+    }
+    let role: i32 = r.role;
+    if (r.sw >= 0) { role = ROLE_SWITCH; }
+    // anything with an affordance (action, switch, chevron, button role) is a
+    // semantic target, even when its destination is not ported yet (ACT_NONE)
+    if (r.act != ACT_NONE || r.sw >= 0 || r.chevron != 0 || r.role == ROLE_BUTTON) {
+        k_hit(ui, x, y, w, h, r.id, role, st, r.act, r.arg, r.title);
+    }
+    return h;
+}
+
+// iOS grouped inset section: uppercase header, s2 card, inset hairlines,
+// optional footer note. Returns the total height used.
+fn k_section(ui: *Ui, x: i32, y: i32, w: i32, header: []u8, rows: *Row, n: i32, footer: []u8) i32 {
+    let cy: i32 = y;
+    if (header.len > 0) {
+        k_text_ex(ui, ui.fb, upper(header), (x + 16) as f64, (y + 22) as f64, TY_XS,
+                  ui.th.text3, 255, 1.2);
+        cy = y + 32;
+    }
+    let total: i32 = 0;
+    let i: i32 = 0;
+    while (i < n) { total = total + row_h(&rows[i]); i = i + 1; }
+    k_rrect(ui, x, cy, w, total, R_XL, ui.th.s2);
+    // rows are clipped to the card's rounded corners by drawing pressed/selected
+    // fills inside a rect clip, then re-rounding the corners with the card colour
+    let ry: i32 = cy;
+    i = 0;
+    while (i < n) {
+        let rh: i32 = row_h(&rows[i]);
+        let cf: i32 = 0;
+        if (i == 0) { cf = 1; }
+        if (i == n - 1) { cf = cf | 2; }
+        rows[i].corners = cf;
+        k_row(ui, x, ry, w, &rows[i]);
+        if (i < n - 1) {
+            let sx: i32 = x + row_text_x(&rows[i]);
+            k_hair(ui, sx, ry + rh, x + w - sx, ui.th.border);
+        }
+        ry = ry + rh;
+        i = i + 1;
+    }
+    let h: i32 = ry - y;
+    if (footer.len > 0) {
+        let fh: i32 = k_para(ui, ui.fr, footer, (x + 16) as f64, (ry + 8) as f64, TY_SM, 18,
+                             (w - 32) as f64, ui.th.text3);
+        h = h + 8 + fh + 4;
+    }
+    return h;
+}
+
+fn k_section_h(ui: *Ui, w: i32, header: []u8, rows: *Row, n: i32, footer: []u8) i32 {
+    let h: i32 = 0;
+    if (header.len > 0) { h = 32; }
+    let i: i32 = 0;
+    while (i < n) { h = h + row_h(&rows[i]); i = i + 1; }
+    if (footer.len > 0) { h = h + 8 + k_para_h(ui, ui.fr, footer, TY_SM, 18, (w - 32) as f64) + 4; }
+    return h;
+}
+
+// ============================================================= buttons ==
+const BTN_PRIMARY: i32 = 0;
+const BTN_SECONDARY: i32 = 1;
+const BTN_DESTRUCTIVE: i32 = 2;
+const BTN_QUIET: i32 = 3;
+
+// Button with canonical states. Pressed: RN opacity 0.68; disabled: 0.3;
+// busy: spinner + label, actions unavailable (state recorded on the hit).
+fn k_button(ui: *Ui, x: i32, y: i32, w: i32, h: i32, label: []u8, variant: i32, state: i32,
+            id: i32, act: i32, arg: i32) void {
+    let st: i32 = state_for(ui, id, state);
+    let bg: i32 = ui.th.accent;
+    let fg: i32 = ui.th.on_accent;
+    let line: i32 = -1;
+    if (variant == BTN_SECONDARY) { bg = ui.th.s3; fg = ui.th.text1; line = ui.th.border; }
+    if (variant == BTN_DESTRUCTIVE) { bg = ui.th.error_soft; fg = ui.th.error; }
+    if (variant == BTN_QUIET) { bg = -1; fg = ui.th.accent; }
+    let a: i32 = 255;
+    if (st == ST_PRESSED) { a = 173; }
+    if (st == ST_DISABLED) { a = 77; }
+    let under: i32 = ui.th.s1;
+    if (bg >= 0) {
+        if (st == ST_PRESSED && variant == BTN_PRIMARY) { bg = mix(bg, 0x000000, 820); }
+        else if (a < 255) { bg = mix(bg, under, (a * 1000) / 255); }
+        k_rrect(ui, x, y, w, h, R_XL, bg);
+        if (line >= 0) { k_rstroke(ui, x, y, w, h, R_XL, ui.th.border); }
+    } else if (st == ST_PRESSED) {
+        k_rrect(ui, x, y, w, h, R_XL, ui.th.s3);
+    }
+    if (a < 255 && !(st == ST_PRESSED && variant == BTN_PRIMARY)) { fg = mix(fg, bg, (a * 1000) / 255); }
+    if (bg < 0 && a < 255) { fg = mix(ui.th.accent, under, (a * 1000) / 255); }
+    let size: i32 = TY_LG;
+    let lw: f64 = tw(ui, ui.fb, label, size);
+    let sw: f64 = 0.0;
+    if (st == ST_BUSY) { sw = 24.0; }
+    let maxw: f64 = (w as f64) - 24.0 - sw;
+    if (lw > maxw) { lw = maxw; }
+    let lx: f64 = (x as f64) + ((w as f64) - lw - sw) / 2.0 + sw;
+    if (st == ST_BUSY) { k_spinner(ui, lx - 14.0, (y as f64) + (h as f64) / 2.0, 7.5, fg, 0); }
+    k_text_fit(ui, ui.fb, label, lx, mid_base(ui.fb, y as f64, h as f64, size), size, fg, maxw);
+    let hh: i32 = imax(h, TOUCH_MIN);
+    k_hit(ui, x, y - (hh - h) / 2, w, hh, id, ROLE_BUTTON, st, act, arg, label);
+}
+
+// ========================================================== text field ==
+// Label above, 48pt field; focused: accent ring + caret. Returns height.
+fn k_field(ui: *Ui, x: i32, y: i32, w: i32, label: []u8, value: []u8, placeholder: []u8,
+           icon: i32, focused: i32, id: i32) i32 {
+    let fy: i32 = y;
+    if (label.len > 0) {
+        k_text(ui, ui.fm, label, (x + 4) as f64, (y + 14) as f64, TY_SM, ui.th.text2);
+        fy = y + 22;
+    }
+    let st: i32 = ST_DEFAULT;
+    if (focused != 0) {
+        st = ST_FOCUSED;
+        k_ring(ui, x - 2, fy - 2, w + 4, 48, R_XL + 2, 2.0, ui.th.accent, ui.th.s1);
+        k_rrect(ui, x, fy, w, 44, R_XL, ui.th.s3);
+    } else {
+        k_rrect(ui, x, fy, w, 44, R_XL, ui.th.s3);
+    }
+    let tx: f64 = (x + 14) as f64;
+    if (icon != 0) {
+        k_icon(ui, icon, (x + 24) as f64, (fy + 22) as f64, 18.0, ui.th.text3);
+        tx = (x + 42) as f64;
+    }
+    let base: f64 = mid_base(ui.fr, fy as f64, 44.0, TY_LG);
+    let maxw: f64 = (x + w - 14) as f64 - tx;
+    let ew: f64 = 0.0;
+    if (value.len > 0) {
+        ew = k_text_fit(ui, ui.fr, value, tx, base, TY_LG, ui.th.text1, maxw);
+    } else {
+        k_text_fit(ui, ui.fr, placeholder, tx, base, TY_LG, ui.th.text3, maxw);
+    }
+    if (focused != 0) {
+        let cx: f64 = tx + ew + 1.0;
+        fill_rect(ui.s, (dxf(ui, cx)) as i32, dv(ui, fy + 12), imax(2, ui.sc), dv(ui, 20), ui.th.accent, 255);
+    }
+    let lab: []u8 = placeholder;
+    if (label.len > 0) { lab = label; }
+    k_hit(ui, x, fy, w, 44, id, ROLE_TEXTFIELD, st, ACT_FOCUS, 0, lab);
+    return fy - y + 44;
+}
+
+// =========================================================== segmented ==
+// Single-selection segmented control, 44pt tall so every segment is a full
+// touch target; selected thumb is elevated s4 with a hairline.
+fn k_segmented(ui: *Ui, x: i32, y: i32, w: i32, a: []u8, b: []u8, c: []u8, n: i32, sel: i32,
+               id_base: i32) void {
+    k_rrect(ui, x, y, w, 44, 12, ui.th.s2);
+    let sw: i32 = w / n;
+    let i: i32 = 0;
+    while (i < n) {
+        let lab: []u8 = a;
+        if (i == 1) { lab = b; }
+        if (i == 2) { lab = c; }
+        let sx: i32 = x + i * sw;
+        let ww: i32 = sw;
+        if (i == n - 1) { ww = x + w - sx; }
+        let st: i32 = ST_DEFAULT;
+        if (i == sel) {
+            st = ST_SELECTED;
+            k_shadow(ui, sx + 3, y + 3, ww - 6, 38, 10, 4, 1, 70);
+            k_rrect(ui, sx + 3, y + 3, ww - 6, 38, 10, ui.th.s4);
+        } else if (i > 0 && i != sel + 1) {
+            k_vhair(ui, sx, y + 13, 18, ui.th.border);
+        }
+        st = state_for(ui, id_base + i, st);
+        let f: *Face = ui.fm;
+        let fg: i32 = ui.th.text2;
+        if (i == sel) { f = ui.fb; fg = ui.th.text1; }
+        if (st == ST_PRESSED) { fg = ui.th.text3; }
+        let maxw: f64 = (ww - 16) as f64;
+        let lw: f64 = fmin(tw(ui, f, lab, TY_SM), maxw);
+        k_text_fit(ui, f, lab, (sx as f64) + ((ww as f64) - lw) / 2.0, mid_base(f, y as f64, 44.0, TY_SM),
+                   TY_SM, fg, maxw);
+        k_hit(ui, sx, y, ww, 44, id_base + i, ROLE_SEGMENT, st, ACT_SEGMENT, i, lab);
+        i = i + 1;
+    }
+}
+
+// ============================================================ messages ==
+// User bubble (MobileWorkspaceView userBubble): right aligned, max 88% of the
+// column, radius 19 with a 7pt tail corner, accentSofter fill, 14/22 text.
+fn bubble_user_h(ui: *Ui, w: i32, text: []u8) i32 {
+    let maxw: f64 = ((w * 88) / 100 - 32) as f64;
+    return k_para_h(ui, ui.fr, text, TY_BASE, 22, maxw) + 20;
+}
+
+fn k_bubble_user(ui: *Ui, x: i32, y: i32, w: i32, text: []u8, meta: []u8) i32 {
+    let maxw: f64 = ((w * 88) / 100 - 32) as f64;
+    let nl: i32 = k_wrap(ui, ui.fr, text, TY_BASE, maxw);
+    let bw: i32 = (wrap_maxw(ui, ui.fr, text, TY_BASE) + 0.999) as i32 + 32;
+    let bh: i32 = nl * 22 + 20;
+    let bx: i32 = x + w - bw;
+    let rr: i32 = imin(19, bh / 2);
+    k_rrect4(ui, bx, y, bw, bh, rr, rr, imin(7, rr), rr, ui.th.accent_softer);
+    k_para(ui, ui.fr, text, (bx + 16) as f64, (y + 10) as f64, TY_BASE, 22, maxw, ui.th.text1);
+    let h: i32 = bh;
+    if (meta.len > 0) {
+        k_text_r(ui, ui.fr, meta, (x + w - 4) as f64, (y + bh + 16) as f64, TY_XS, ui.th.text3);
+        h = h + 22;
+    }
+    return h;
+}
+
+// Assistant/agent message (ManagerMessage): agent glyph + full-width copy,
+// author/meta line above the body.
+fn bubble_agent_h(ui: *Ui, w: i32, text: []u8) i32 {
+    return 20 + k_para_h(ui, ui.fr, text, TY_BASE, 22, (w - 38) as f64);
+}
+
+fn k_bubble_agent(ui: *Ui, x: i32, y: i32, w: i32, author: []u8, meta: []u8, text: []u8,
+                  tint: i32, initials: []u8) i32 {
+    k_avatar(ui, (x + 13) as f64, (y + 13) as f64, 26.0, tint, initials, -1);
+    let tx: f64 = (x + 38) as f64;
+    let aw: f64 = k_text_fit(ui, ui.fb, author, tx, (y + 14) as f64, TY_SM, ui.th.text1, (w - 38) as f64 * 0.5);
+    if (meta.len > 0) {
+        k_text_fit(ui, ui.fr, meta, tx + aw + 6.0, (y + 14) as f64, TY_XS, ui.th.text3,
+                   (w - 38) as f64 - aw - 6.0);
+    }
+    let ph: i32 = k_para(ui, ui.fr, text, tx, (y + 20) as f64, TY_BASE, 22, (w - 38) as f64, ui.th.text1);
+    return 20 + ph;
+}
+
+// ============================================================ composer ==
+// Composer bar (MobileWorkspaceView composer): s3 capsule with plus, input,
+// model chip and send; every control is a full 44pt target. Returns height.
+const COMPOSER_H: i32 = 56;
+
+fn k_composer(ui: *Ui, x: i32, y: i32, w: i32, value: []u8, placeholder: []u8, model: []u8,
+              focused: i32) i32 {
+    return k_composer_ids(ui, x, y, w, value, placeholder, model, focused, 200);
+}
+
+// same, with the four control IDs at id_base + 1..4 (plus, input, model, send)
+fn k_composer_ids(ui: *Ui, x: i32, y: i32, w: i32, value: []u8, placeholder: []u8, model: []u8,
+                  focused: i32, id_base: i32) i32 {
+    k_rrect(ui, x, y, w, COMPOSER_H, 28, ui.th.s3);
+    let bx: i32 = x + 6;
+    let by: i32 = y + 6;
+    k_icon_button(ui, bx, by, IC_PLUS, ui.th.text2, -1, id_base + 1, "More message actions", ACT_NONE, 0, ST_DEFAULT);
+    // send (disabled while the draft is empty — RN composerAction 'disabled')
+    let send_st: i32 = ST_DEFAULT;
+    if (value.len == 0) { send_st = ST_DISABLED; }
+    let sx: i32 = x + w - 6 - 44;
+    k_icon_button(ui, sx, by, IC_SEND, ui.th.on_accent, ui.th.accent, id_base + 4, "Send", ACT_SEND, 0, send_st);
+    // model chip
+    let mw: f64 = fmin(tw(ui, ui.fb, model, TY_XS), fmin(84.0, (w as f64) * 0.2));
+    let cw: i32 = (mw as i32) + 12 + 14 + 8;
+    if (cw < TOUCH_MIN) { cw = TOUCH_MIN; }
+    let mx: i32 = sx - 4 - cw;
+    k_rrect(ui, mx, by, cw, 44, 22, ui.th.s2);
+    k_text_fit(ui, ui.fb, model, (mx + 11) as f64, mid_base(ui.fb, by as f64, 44.0, TY_XS), TY_XS, ui.th.text2, mw);
+    k_icon(ui, IC_CHEV_D, (mx + cw - 14) as f64, (by + 22) as f64, 13.0, ui.th.text3);
+    k_hit(ui, mx, by, cw, 44, id_base + 3, ROLE_BUTTON, ST_DEFAULT, ACT_NONE, 0, cat("Model ", model));
+    // input
+    let ix: i32 = bx + 44 + 2;
+    let iw: i32 = mx - 4 - ix;
+    let base: f64 = mid_base(ui.fr, by as f64, 44.0, TY_BASE + 1);
+    if (tw(ui, ui.fr, placeholder, TY_BASE + 1) > (iw as f64)) { placeholder = "Message"; }
+    if (value.len > 0) {
+        k_text_fit(ui, ui.fr, value, ix as f64, base, TY_BASE + 1, ui.th.text1, iw as f64);
+    } else {
+        k_text_fit(ui, ui.fr, placeholder, ix as f64, base, TY_BASE + 1, ui.th.text3, iw as f64);
+    }
+    let fst: i32 = ST_DEFAULT;
+    if (focused != 0) { fst = ST_FOCUSED; }
+    if (iw >= TOUCH_MIN) {
+        k_hit(ui, ix, by, iw, 44, id_base + 2, ROLE_TEXTFIELD, fst, ACT_FOCUS, 0, "Message Koryphaios");
+    }
+    return COMPOSER_H;
+}
+
+// ============================================================== fonts ==
+struct Faces { r: Face, m: Face, b: Face, mono: Face, has_mono: i32 }
+
+fn faces_new() *Faces { return (_zag_malloc(@sizeOf[Faces]() + 64) as *Faces); }
+
+// Inter lives in zagnative/fonts; accept running from mobile/, mobile/tests
+// (via ../), zagnative/ or the repo root. Returns 0 when not found.
+fn faces_load(fc: *Faces) i32 {
+    // bundled Inter ships in Zagkit/gfx/fonts. Apps link the kit as a
+    // `zagkit` symlink next to their sources and run from that directory.
+    let fd: []u8 = "zagkit/gfx/fonts/";
+    if (_zag_file_exists(cat(fd, "Inter-Regular.ttf")) == 0) { fd = "gfx/fonts/"; }
+    if (_zag_file_exists(cat(fd, "Inter-Regular.ttf")) == 0) { fd = "../gfx/fonts/"; }
+    if (_zag_file_exists(cat(fd, "Inter-Regular.ttf")) == 0) { fd = "../zagkit/gfx/fonts/"; }
+    if (_zag_file_exists(cat(fd, "Inter-Regular.ttf")) == 0) { fd = "fonts/"; }
+    if (_zag_file_exists(cat(fd, "Inter-Regular.ttf")) == 0) { return 0; }
+    fc.r = face_open(cat(fd, "Inter-Regular.ttf"));
+    fc.m = face_open(cat(fd, "Inter-Medium.ttf"));
+    fc.b = face_open(cat(fd, "Inter-SemiBold.ttf"));
+    // Code face: system monospace TTFs only, never vendored. font.zag parses
+    // plain sfnt tables, not TTC collections (so Menlo.ttc is out), and its
+    // composite_glyph ignores the XY-scale and 2x2 component transforms —
+    // SFNSMono encodes ),],},d,b,q,p as mirrored composites and renders them
+    // flipped, so it is excluded. Andale Mono / Courier New decode correctly.
+    fc.has_mono = 0;
+    if (try_mono(fc, "/System/Library/Fonts/Supplemental/Andale Mono.ttf") == 0) {
+        try_mono(fc, "/System/Library/Fonts/Supplemental/Courier New.ttf");
+    }
+    return 1;
+}
+
+// iOS bundle variant: fonts ship as bundle resources, so `dir` (the
+// NSBundle resourcePath) is tried first, then the desktop candidates.
+fn faces_load_at(fc: *Faces, dir: []u8) i32 {
+    if (dir.len > 0 && _zag_file_exists(cat(dir, "/Inter-Regular.ttf")) != 0) {
+        fc.r = face_open(cat(dir, "/Inter-Regular.ttf"));
+        fc.m = face_open(cat(dir, "/Inter-Medium.ttf"));
+        fc.b = face_open(cat(dir, "/Inter-SemiBold.ttf"));
+        fc.has_mono = 0;
+        return 1;
+    }
+    return faces_load(fc);
+}
+
+fn try_mono(fc: *Faces, path: []u8) i32 {
+    if (_zag_file_exists(path) == 0) { return 0; }
+    let f: Face = face_open(path);
+    if (f.t_glyf < 0 || f.t_cmap < 0 || f.num_glyphs <= 0) { return 0; }
+    fc.mono = f;
+    fc.has_mono = 1;
+    return 1;
+}
+
+fn ui_for(fc: *Faces, dev: i32) *Ui { return ui_new(dev, theme_kintsugi(), fc); }
+
+@import("style.zag")

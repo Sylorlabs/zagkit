@@ -1,0 +1,213 @@
+// ============================================================================
+//  mobile/pngz.zag — compressed PNG writer (adaptive filters + fixed-Huffman
+//  DEFLATE with run-length matches) for the mobile artifacts.
+//
+//  ../png.zag writes stored (uncompressed) DEFLATE and decodes its CRC table
+//  from hex on every byte, which makes a 2048x2732 iPad frame a 16.8 MB file
+//  and a multi-second write. UI frames are mostly flat colour, so per-row
+//  None/Sub/Up filtering turns them into long zero runs that a distance-1
+//  LZ77 match encodes in a few bits. Output is byte-deterministic.
+// ============================================================================
+
+// (externs come from ../raster.zag -> std/rt.zag, imported first by main.zag)
+
+struct Bw { buf: *u8, pos: i32, acc: i64, nb: i32 }
+
+fn bw_bits(b: *Bw, v: i32, n: i32) void {
+    b.acc = b.acc | ((v as i64) << (b.nb as i64));
+    b.nb = b.nb + n;
+    while (b.nb >= 8) {
+        b.buf[b.pos] = (b.acc & 255) as u8;
+        b.pos = b.pos + 1;
+        b.acc = b.acc >> 8;
+        b.nb = b.nb - 8;
+    }
+}
+
+fn bw_flush(b: *Bw) void {
+    if (b.nb > 0) { b.buf[b.pos] = (b.acc & 255) as u8; b.pos = b.pos + 1; }
+    b.acc = 0; b.nb = 0;
+}
+
+fn rev_bits(c: i32, n: i32) i32 {
+    let r: i32 = 0;
+    let i: i32 = 0;
+    while (i < n) { r = (r << 1) | ((c >> i) & 1); i = i + 1; }
+    return r;
+}
+
+// Huffman code (MSB-first) written into the LSB-first stream
+fn bw_huff(b: *Bw, code: i32, n: i32) void { bw_bits(b, rev_bits(code, n), n); }
+
+fn fixed_lit(b: *Bw, v: i32) void {
+    if (v < 144) { bw_huff(b, 0x30 + v, 8); return; }
+    if (v < 256) { bw_huff(b, 0x190 + (v - 144), 9); return; }
+    if (v < 280) { bw_huff(b, v - 256, 7); return; }
+    bw_huff(b, 0xC0 + (v - 280), 8);
+}
+
+// length 3..258 -> code + extra bits (RFC 1951 3.2.5)
+fn put_len(b: *Bw, len: i32) void {
+    if (len == 258) { fixed_lit(b, 285); return; }
+    if (len <= 10) { fixed_lit(b, 254 + len); return; }
+    let base: i32 = 11;
+    let eb: i32 = 1;
+    let code: i32 = 265;
+    while (eb <= 5) {
+        let span: i32 = 1 << eb;
+        let k: i32 = 0;
+        while (k < 4) {
+            if (len < base + span) {
+                fixed_lit(b, code);
+                bw_bits(b, len - base, eb);
+                return;
+            }
+            base = base + span;
+            code = code + 1;
+            k = k + 1;
+        }
+        eb = eb + 1;
+    }
+}
+
+fn crc_tab_new() *i64 {
+    let t: *i64 = (_zag_malloc(256 * 8 + 64) as *i64);
+    let n: i32 = 0;
+    while (n < 256) {
+        let c: i64 = n as i64;
+        let k: i32 = 0;
+        while (k < 8) {
+            if ((c & 1) != 0) { c = 3988292384 ^ (c >> 1); } else { c = c >> 1; }
+            k = k + 1;
+        }
+        t[n] = c;
+        n = n + 1;
+    }
+    return t;
+}
+
+fn crc_run(t: *i64, c0: i64, p: *u8, len: i32) i64 {
+    let c: i64 = c0;
+    let i: i32 = 0;
+    while (i < len) {
+        c = t[((c ^ (p[i] as i64)) & 255) as i32] ^ (c >> 8);
+        i = i + 1;
+    }
+    return c;
+}
+
+fn put_be(p: *u8, at: i32, v: i64) void {
+    p[at] = ((v >> 24) & 255) as u8;
+    p[at + 1] = ((v >> 16) & 255) as u8;
+    p[at + 2] = ((v >> 8) & 255) as u8;
+    p[at + 3] = (v & 255) as u8;
+}
+
+fn absi(v: i32) i32 { if (v < 0) { return -v; } return v; }
+
+// RGB24 -> PNG file at `path`. Returns fs_write's result.
+fn pngz_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
+    let stride: i32 = w * 3;
+    let raw_len: i32 = h * (stride + 1);
+    let raw: *u8 = (_zag_malloc(raw_len + 64) as *u8);
+    // adaptive filter per row: None / Sub / Up, minimum sum of |signed byte|
+    let y: i32 = 0;
+    while (y < h) {
+        let row: i32 = y * stride;
+        let prow: i32 = row - stride;
+        let s0: i32 = 0; let s1: i32 = 0; let s2: i32 = 0;
+        let x: i32 = 0;
+        while (x < stride) {
+            let v: i32 = px[row + x] as i32;
+            let a: i32 = 0;
+            if (x >= 3) { a = px[row + x - 3] as i32; }
+            let u: i32 = 0;
+            if (y > 0) { u = px[prow + x] as i32; }
+            let d1: i32 = (v - a) & 255;
+            let d2: i32 = (v - u) & 255;
+            if (v < 128) { s0 = s0 + v; } else { s0 = s0 + 256 - v; }
+            if (d1 < 128) { s1 = s1 + d1; } else { s1 = s1 + 256 - d1; }
+            if (d2 < 128) { s2 = s2 + d2; } else { s2 = s2 + 256 - d2; }
+            x = x + 1;
+        }
+        let f: i32 = 0;
+        if (s1 < s0) { f = 1; }
+        if (s2 < s0 && s2 < s1) { f = 2; }
+        let dst: i32 = y * (stride + 1);
+        raw[dst] = f as u8;
+        x = 0;
+        while (x < stride) {
+            let v: i32 = px[row + x] as i32;
+            let o: i32 = v;
+            if (f == 1) { if (x >= 3) { o = (v - (px[row + x - 3] as i32)) & 255; } }
+            if (f == 2) { if (y > 0) { o = (v - (px[prow + x] as i32)) & 255; } }
+            raw[dst + 1 + x] = o as u8;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // zlib: header, one fixed-Huffman block, adler32
+    let cap: i32 = raw_len + raw_len / 4 + 1024;
+    let zb: Bw = Bw{ .buf = (_zag_malloc(cap + 64) as *u8), .pos = 0, .acc = 0, .nb = 0 };
+    zb.buf[0] = 0x78; zb.buf[1] = 0x01; zb.pos = 2;
+    bw_bits(&zb, 1, 1);   // BFINAL
+    bw_bits(&zb, 1, 2);   // BTYPE = 01 fixed
+    let i: i32 = 0;
+    while (i < raw_len) {
+        let v: i32 = raw[i] as i32;
+        let run: i32 = 0;
+        if (i > 0) {
+            while (i + run < raw_len && run < 258 && (raw[i + run] as i32) == (raw[i - 1] as i32)) { run = run + 1; }
+        }
+        if (run >= 3) {
+            put_len(&zb, run);
+            bw_huff(&zb, 0, 5);   // distance code 0 = distance 1
+            i = i + run;
+        } else {
+            fixed_lit(&zb, v);
+            i = i + 1;
+        }
+    }
+    fixed_lit(&zb, 256);
+    bw_flush(&zb);
+    // adler32, modulo deferred (5552-byte blocks cannot overflow)
+    let a: i64 = 1; let b: i64 = 0;
+    let k: i32 = 0;
+    while (k < raw_len) {
+        let end: i32 = k + 5552;
+        if (end > raw_len) { end = raw_len; }
+        while (k < end) { a = a + (raw[k] as i64); b = b + a; k = k + 1; }
+        a = a % 65521; b = b % 65521;
+    }
+    put_be(zb.buf, zb.pos, (b << 16) | a);
+    zb.pos = zb.pos + 4;
+    // file
+    let total: i32 = 8 + 25 + 12 + zb.pos + 12;
+    let out: *u8 = (_zag_malloc(total + 64) as *u8);
+    out[0] = 137; out[1] = 80; out[2] = 78; out[3] = 71; out[4] = 13; out[5] = 10; out[6] = 26; out[7] = 10;
+    let t: *i64 = crc_tab_new();
+    // IHDR
+    put_be(out, 8, 13);
+    out[12] = 73; out[13] = 72; out[14] = 68; out[15] = 82;
+    put_be(out, 16, w as i64); put_be(out, 20, h as i64);
+    out[24] = 8; out[25] = 2; out[26] = 0; out[27] = 0; out[28] = 0;
+    put_be(out, 29, crc_run(t, 4294967295, out + 12, 17) ^ 4294967295);
+    // IDAT
+    let at: i32 = 33;
+    put_be(out, at, zb.pos as i64);
+    out[at + 4] = 73; out[at + 5] = 68; out[at + 6] = 65; out[at + 7] = 84;
+    _zag_memcpy((out + at + 8) as *i8, zb.buf as *i8, zb.pos);
+    put_be(out, at + 8 + zb.pos, crc_run(t, 4294967295, out + at + 4, zb.pos + 4) ^ 4294967295);
+    at = at + 12 + zb.pos;
+    // IEND
+    put_be(out, at, 0);
+    out[at + 4] = 73; out[at + 5] = 69; out[at + 6] = 78; out[at + 7] = 68;
+    put_be(out, at + 8, crc_run(t, 4294967295, out + at + 4, 4) ^ 4294967295);
+    at = at + 12;
+    let rc: i32 = _zag_write_file(path, out[0..at]);
+    _zag_free(raw as *i8);
+    _zag_free(zb.buf as *i8);
+    _zag_free(out as *i8);
+    _zag_free(t as *i8);
+    return rc;
+}

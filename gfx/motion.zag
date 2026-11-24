@@ -1,0 +1,119 @@
+// ============================================================================
+//  motion.zag — spring physics + easing + frame sequences (native, no DOM).
+//
+//  Fixed-step semi-implicit Euler: force from (target - x) * k - v * c,
+//  integrated at 240 Hz substeps so the same params settle identically on
+//  every machine. Easing is closed-form; springs are the ground truth.
+// ============================================================================
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+extern fn _zag_eprintln(s: []u8) void;
+extern fn _zag_i64_to_str(v: i64) []u8 @alloc;
+extern fn _zag_str_free(s: []u8) void;
+
+fn m_abs(v: f64) f64 { if (v < 0.0) { return -v; } return v; }
+
+// ------------------------------------------------------------------- easings
+fn ease_linear(t: f64) f64 { return t; }
+
+fn ease_out_cubic(t: f64) f64 {
+    let u: f64 = 1.0 - t;
+    return 1.0 - u * u * u;
+}
+
+fn ease_in_out_cubic(t: f64) f64 {
+    if (t < 0.5) { return 4.0 * t * t * t; }
+    let u: f64 = 1.0 - t;
+    return 1.0 - 4.0 * u * u * u;
+}
+
+fn ease_out_expo(t: f64) f64 {
+    if (t >= 1.0) { return 1.0; }
+    if (t <= 0.0) { return 0.0; }
+    // 1 - 2^(-10t) via exp2 approximated by 16 bisection steps on 2^x
+    let x: f64 = -10.0 * t;
+    // 2^x for x in [-10, 0]: repeated halving
+    let steps: i32 = ((0.0 - x) * 10.0 + 0.5) as i32;
+    let v: f64 = 1.0;
+    let i: i32 = 0;
+    while (i < steps) { v = v * 0.5; i = i + 1; }
+    return 1.0 - v;
+}
+
+// -------------------------------------------------------------------- spring
+struct Spring {
+    x: f64,
+    v: f64,
+    target: f64,
+    stiffness: f64,
+    damping: f64,
+    mass: f64
+}
+
+const SPRING_DT: f64 = 0.0041666667;   // 240 Hz substep
+
+fn spring_new(x: f64, target: f64, stiffness: f64, damping: f64) Spring {
+    let s: Spring = Spring{ .x = x, .v = 0.0, .target = target,
+        .stiffness = stiffness, .damping = damping, .mass = 1.0 };
+    return s;
+}
+
+fn spring_step(sp: *Spring) void {
+    // a = k*(target-x)/m - c*v/m
+    let a: f64 = (sp.stiffness * (sp.target - sp.x) - sp.damping * sp.v) / sp.mass;
+    sp.v = sp.v + a * SPRING_DT;
+    sp.x = sp.x + sp.v * SPRING_DT;
+}
+
+// advance by `dt` seconds in whole substeps; returns current x
+fn spring_advance(sp: *Spring, dt: f64) f64 {
+    let steps: i32 = ((dt / SPRING_DT) + 0.5) as i32;
+    let i: i32 = 0;
+    while (i < steps) {
+        spring_step(sp);
+        i = i + 1;
+    }
+    return sp.x;
+}
+
+fn spring_at_rest(sp: *Spring, eps: f64) i32 {
+    if (m_abs(sp.x - sp.target) > eps) { return 0; }
+    if (m_abs(sp.v) > eps * 4.0) { return 0; }
+    return 1;
+}
+
+// under/over-damped presets tuned by hand against the parabola apex
+fn spring_snappy(x: f64, target: f64) Spring { return spring_new(x, target, 260.0, 22.0); }
+fn spring_gentle(x: f64, target: f64) Spring { return spring_new(x, target, 120.0, 14.0); }
+fn spring_no_bounce(x: f64, target: f64) Spring { return spring_new(x, target, 180.0, 26.0); }
+
+// ------------------------------------------------------------- frame sequences
+// Sample a spring into a heap buffer: out[i] = position at t = i*dt.
+fn spring_sequence(x: f64, target: f64, stiffness: f64, damping: f64,
+                   n: i32, dt: f64) *f64 {
+    let out: *f64 = (_zag_malloc((n * 8 + 64) as i32) as *f64);
+    let sp: Spring = spring_new(x, target, stiffness, damping);
+    let i: i32 = 0;
+    while (i < n) {
+        out[i] = spring_advance(&sp, dt);
+        i = i + 1;
+    }
+    return out;
+}
+
+// sample an easing over [0, duration] at `n` samples (from must be 0-1 ease input)
+fn ease_sequence(kind: i32, n: i32, duration: f64) *f64 {
+    let out: *f64 = (_zag_malloc((n * 8 + 64) as i32) as *f64);
+    let i: i32 = 0;
+    while (i < n) {
+        let t: f64 = ((i as f64) / ((n - 1) as f64)) * (duration / duration);
+        let v: f64 = 0.0;
+        if (kind == 0) { v = ease_linear(t); }
+        else if (kind == 1) { v = ease_out_cubic(t); }
+        else if (kind == 2) { v = ease_in_out_cubic(t); }
+        else { v = ease_out_expo(t); }
+        out[i] = v;
+        i = i + 1;
+    }
+    return out;
+}

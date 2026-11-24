@@ -1,0 +1,239 @@
+// ============================================================================
+//  mobile/tokens.zag — Koryphaios mobile design tokens for the native Zag port.
+//
+//  Source of truth (read-only mirror):
+//    koryphaios-mobile/src/theme/presets.ts   THEME_PRESETS.kintsugi / .light
+//    koryphaios-mobile/src/theme/tokens.ts    ACCENT_COLORS.gold, spacing,
+//                                             radii, type, breakpoints
+//  Aligned with Zagkit Flex (docs/architecture/flex.md): the primitive spacing
+//  scale (none..xxlarge), the density multipliers (compact 3/4, standard 1,
+//  touch 5/4) and the breakpoint classes compact / medium / expanded.
+//
+//  Colours are packed 0xRRGGBB. The React Native palette uses rgba() tokens
+//  (borders, secondary text, soft accents); React Native composites those in
+//  sRGB over whatever sits beneath. raster.zag composites in linear light, so
+//  translucent tokens are resolved here, once, to the opaque sRGB colour they
+//  produce over the surface they are authored against. Drawing then uses opaque
+//  colours and the pixels match what the RN app shows.
+// ============================================================================
+
+// ---------------------------------------------------------------- presets --
+const PRESET_KINTSUGI: i32 = 0;
+const PRESET_LIGHT: i32 = 1;
+
+// accents (tokens.ts ACCENT_COLORS)
+const ACCENT_GOLD: i32 = 0xD5B261;
+const ACCENT_GOLD_HOVER: i32 = 0xF3DDB0;
+
+// provider identity colours (tokens.ts fromAppearance)
+const C_CODEX: i32 = 0x42DCE8;
+const C_CLAUDE: i32 = 0xE49B5D;
+const C_GOOGLE: i32 = 0x5A95EF;
+
+struct Theme {
+    preset: i32,
+    dark: i32,
+    s0: i32, s1: i32, s2: i32, s3: i32, s4: i32,
+    border: i32,          // hairline separators (resolved over s2)
+    border_bright: i32,
+    text1: i32,           // textPrimary
+    text2: i32,           // textSecondary (resolved over s1)
+    text3: i32,           // textMuted     (resolved over s1)
+    accent: i32,
+    accent_hover: i32,
+    accent_soft: i32,     // accent 12% over s1
+    accent_softer: i32,   // accent 7% over s1
+    accent_soft2: i32,    // accent 12% over s2 (inside cards)
+    on_accent: i32,
+    success: i32, success_soft: i32,
+    warning: i32, warning_soft: i32,
+    error: i32, error_soft: i32,
+    info: i32, info_soft: i32,
+    codex: i32, claude: i32, google: i32, kory: i32,
+    scrim: i32,           // dimmed backdrop behind a pushed screen
+    shadow_a: i32         // max alpha of elevation shadows
+}
+
+fn ch(c: i32, sh: i32) i32 { return (c >> sh) & 255; }
+
+// sRGB "source-over" with alpha in 0..1000 (per-mille, exact integer math),
+// identical to how React Native resolves rgba() over an opaque view.
+fn mix(fg: i32, bg: i32, a1000: i32) i32 {
+    let r: i32 = (ch(fg, 16) * a1000 + ch(bg, 16) * (1000 - a1000) + 500) / 1000;
+    let g: i32 = (ch(fg, 8) * a1000 + ch(bg, 8) * (1000 - a1000) + 500) / 1000;
+    let b: i32 = (ch(fg, 0) * a1000 + ch(bg, 0) * (1000 - a1000) + 500) / 1000;
+    return (r << 16) | (g << 8) | b;
+}
+
+// presets.ts THEME_PRESETS.kintsugi + gold accent (the app default)
+fn theme_kintsugi() Theme {
+    let s1: i32 = 0x141210;
+    let s2: i32 = 0x1C1917;
+    let t: Theme = Theme{
+        .preset = PRESET_KINTSUGI, .dark = 1,
+        .s0 = 0x0D0B0A, .s1 = s1, .s2 = s2, .s3 = 0x262220, .s4 = 0x302B28,
+        .border = mix(ACCENT_GOLD, s2, 160),          // rgba(213,178,97,0.16)
+        .border_bright = mix(ACCENT_GOLD, s2, 360),   // rgba(213,178,97,0.36)
+        .text1 = 0xF6EFE2,
+        .text2 = mix(0xD6CEC0, s1, 740),              // rgba(214,206,192,0.74)
+        .text3 = mix(0xD6CEC0, s1, 660),              // rgba(214,206,192,0.66)
+        .accent = ACCENT_GOLD, .accent_hover = ACCENT_GOLD_HOVER,
+        .accent_soft = mix(ACCENT_GOLD, s1, 120),
+        .accent_softer = mix(ACCENT_GOLD, s1, 70),
+        .accent_soft2 = mix(ACCENT_GOLD, s2, 120),
+        // tokens.ts readableForeground(#D5B261): relative luminance 0.468 < 0.48
+        .on_accent = 0xFFFFFF,
+        .success = 0x22C55E, .success_soft = mix(0x22C55E, s2, 150),
+        .warning = 0xF59E0B, .warning_soft = mix(0xF59E0B, s2, 150),
+        .error = 0xEF4444, .error_soft = mix(0xEF4444, s2, 150),
+        .info = 0x3B82F6, .info_soft = mix(0x3B82F6, s2, 150),
+        .codex = C_CODEX, .claude = C_CLAUDE, .google = C_GOOGLE, .kory = ACCENT_GOLD,
+        .scrim = 0x000000, .shadow_a = 150
+    };
+    return t;
+}
+
+// presets.ts THEME_PRESETS.light + gold accent
+fn theme_light() Theme {
+    let s1: i32 = 0xF8F9FA;
+    let s2: i32 = 0xF1F3F5;
+    let t: Theme = Theme{
+        .preset = PRESET_LIGHT, .dark = 0,
+        .s0 = 0xFFFFFF, .s1 = s1, .s2 = s2, .s3 = 0xE9ECEF, .s4 = 0xDEE2E6,
+        .border = 0xBEC5CD, .border_bright = 0x7C8794,
+        .text1 = 0x212529, .text2 = 0x495057, .text3 = 0x5D6369,
+        .accent = ACCENT_GOLD, .accent_hover = ACCENT_GOLD_HOVER,
+        .accent_soft = mix(ACCENT_GOLD, s1, 120),
+        .accent_softer = mix(ACCENT_GOLD, s1, 70),
+        .accent_soft2 = mix(ACCENT_GOLD, s2, 120),
+        .on_accent = 0xFFFFFF,
+        .success = 0x15803D, .success_soft = mix(0x15803D, s2, 120),
+        .warning = 0xB45309, .warning_soft = mix(0xB45309, s2, 120),
+        .error = 0xB91C1C, .error_soft = mix(0xB91C1C, s2, 120),
+        .info = 0x1D4ED8, .info_soft = mix(0x1D4ED8, s2, 120),
+        .codex = C_CODEX, .claude = C_CLAUDE, .google = C_GOOGLE, .kory = ACCENT_GOLD,
+        .scrim = 0x000000, .shadow_a = 60
+    };
+    return t;
+}
+
+fn theme_for(preset: i32) Theme {
+    if (preset == PRESET_LIGHT) { return theme_light(); }
+    return theme_kintsugi();
+}
+
+// ------------------------------------------------- spacing (tokens.ts) --
+const SP_XXS: i32 = 4;
+const SP_XS: i32 = 8;
+const SP_SM: i32 = 12;
+const SP_MD: i32 = 16;
+const SP_LG: i32 = 20;
+const SP_XL: i32 = 24;
+const SP_XXL: i32 = 32;
+const SP_HUGE: i32 = 40;
+
+// ------------------------------------------ Zagkit Flex spacing tokens --
+const FLEX_NONE: i32 = 0;
+const FLEX_MICRO: i32 = 1;
+const FLEX_TINY: i32 = 2;
+const FLEX_SMALL: i32 = 3;
+const FLEX_MEDIUM: i32 = 4;
+const FLEX_LARGE: i32 = 5;
+const FLEX_XLARGE: i32 = 6;
+const FLEX_XXLARGE: i32 = 7;
+
+const DENSITY_COMPACT: i32 = 0;    // 3/4
+const DENSITY_STANDARD: i32 = 1;   // 1
+const DENSITY_TOUCH: i32 = 2;      // 5/4 — the mobile default
+
+// standard-density logical points for a Flex spacing token
+fn flex_base(tok: i32) i32 {
+    if (tok == FLEX_MICRO) { return 2; }
+    if (tok == FLEX_TINY) { return 4; }
+    if (tok == FLEX_SMALL) { return 8; }
+    if (tok == FLEX_MEDIUM) { return 12; }
+    if (tok == FLEX_LARGE) { return 16; }
+    if (tok == FLEX_XLARGE) { return 24; }
+    if (tok == FLEX_XXLARGE) { return 32; }
+    return 0;
+}
+
+// Flex spacing resolved for a density, in 26.6 fixed point (exact, like Flex).
+fn flex_space_26_6(tok: i32, density: i32) i32 {
+    let v: i32 = flex_base(tok) * 64;
+    if (density == DENSITY_COMPACT) { return (v * 3) / 4; }
+    if (density == DENSITY_TOUCH) { return (v * 5) / 4; }
+    return v;
+}
+
+// same, rounded to whole points for pixel layout
+fn flex_space(tok: i32, density: i32) i32 {
+    return (flex_space_26_6(tok, density) + 32) / 64;
+}
+
+// ------------------------------------------------------ radii (tokens.ts) --
+const R_SM: i32 = 4;
+const R_MD: i32 = 8;
+const R_LG: i32 = 10;
+const R_XL: i32 = 14;
+const R_XXL: i32 = 18;
+const R_FULL: i32 = 999;
+
+// ------------------------------------------------- type ramp (tokens.ts) --
+// tokens.ts `type` plus the screen-chrome sizes the RN styles use inline
+// (bottomNavLabel 10, header titles) and an iOS large title for tab roots.
+const TY_CAPTION: i32 = 10;
+const TY_XS: i32 = 11;
+const TY_SM: i32 = 13;
+const TY_BASE: i32 = 14;
+const TY_LG: i32 = 16;
+const TY_XL: i32 = 18;
+const TY_XXL: i32 = 20;
+const TY_HEADLINE: i32 = 17;
+const TY_TITLE: i32 = 30;
+
+// line heights (MobileWorkspaceView messageText 14/22, etc.)
+fn type_line(size: i32) i32 {
+    if (size <= 10) { return 13; }
+    if (size <= 11) { return 15; }
+    if (size <= 13) { return 18; }
+    if (size <= 14) { return 22; }
+    if (size <= 16) { return 22; }
+    if (size <= 18) { return 24; }
+    if (size <= 20) { return 26; }
+    return size + 6;
+}
+
+// ------------------------------------------------ touch density --
+// Every interactive target is at least this many logical points per side
+// (Zagkit NavigationItem/Button contract; Apple HIG 44pt).
+const TOUCH_MIN: i32 = 44;
+
+// ------------------------------------------------ breakpoints --
+// Flex classes: compact < 600, medium 600..1023, expanded >= 1024.
+const BP_COMPACT: i32 = 0;
+const BP_MEDIUM: i32 = 1;
+const BP_EXPANDED: i32 = 2;
+const BP_MEDIUM_MIN: i32 = 600;
+const BP_EXPANDED_MIN: i32 = 1024;
+// tokens.ts breakpoints.rail: the RN AdaptiveShell swaps the phone header for
+// the side rail at width >= 820 (and height >= 600).
+const BP_RAIL: i32 = 820;
+
+// safe content width / text scale (1..4, in percent) -> class
+fn bp_class(safe_w: i32, text_scale_pct: i32) i32 {
+    let ts: i32 = text_scale_pct;
+    if (ts < 100) { ts = 100; }
+    if (ts > 400) { ts = 400; }
+    let eff: i32 = (safe_w * 100) / ts;
+    if (eff >= BP_EXPANDED_MIN) { return BP_EXPANDED; }
+    if (eff >= BP_MEDIUM_MIN) { return BP_MEDIUM; }
+    return BP_COMPACT;
+}
+
+fn uses_rail(w: i32, h: i32) i32 {
+    if (w >= BP_RAIL && h >= BP_MEDIUM_MIN) { return 1; }
+    return 0;
+}
+
+@import("themes_gen.zag")

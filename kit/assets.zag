@@ -1,0 +1,252 @@
+// ============================================================================
+//  kit/assets.zag — image + icon assets as a first-class kit feature.
+//
+//  An app registers PNG files once (asset_add) and draws them by id:
+//
+//      let LOGO: i32 = asset_add(ui.assets, "assets/logo.png");
+//      k_image(ui, LOGO, x, y, 34, 34, FIT_CONTAIN);
+//      k_image_tint(ui, ICON_STAR, x, y, 20, 20, ui.th.accent);   // mono icon
+//
+//  Decoding is lazy (first draw) and happens once per process. The scaled,
+//  premultiplied copy for the current device size is cached per asset, so a
+//  steady-state frame only blends pixels: no decode, no resample. A missing or
+//  undecodable file draws nothing and returns its PNG_E_* code (callers can
+//  fall back to a drawn glyph); the error is logged once.
+//
+//  Paths are relative to Assets.root (default "" = the process cwd). Absolute
+//  paths are used as-is.
+// ============================================================================
+
+const FIT_FILL: i32 = 0;      // stretch to the rect
+const FIT_CONTAIN: i32 = 1;   // keep aspect, letterbox inside the rect
+const FIT_COVER: i32 = 2;     // keep aspect, fill the rect (cropped by clip)
+
+const AS_UNLOADED: i32 = 0;
+const AS_OK: i32 = 1;
+const AS_FAILED: i32 = 2;
+
+struct Asset {
+    path: []u8,
+    state: i32,
+    img: PngImg,
+    // device-size cache: premultiplied RGBA8 (r,g,b premultiplied by a)
+    cw: i32, ch: i32, cpx: *u8, ccap: i32
+}
+
+struct Assets {
+    a: *Asset,
+    n: i32,
+    cap: i32,
+    root: []u8,
+    bad: PngImg       // returned for unknown ids (err != PNG_OK)
+}
+
+fn assets_new(root: []u8) *Assets {
+    let am: *Assets = (_zag_malloc(@sizeOf[Assets]() + 64) as *Assets);
+    am.cap = 64;
+    am.a = (_zag_malloc(@sizeOf[Asset]() * am.cap + 64) as *Asset);
+    am.n = 0;
+    am.root = root;
+    am.bad = png_fail(PNG_E_SIZE, "unknown asset id");
+    return am;
+}
+
+fn as_streq(a: []u8, b: []u8) i32 {
+    if (a.len != b.len) { return 0; }
+    let i: i32 = 0;
+    while (i < a.len) {
+        if ((a[i] as i32) != (b[i] as i32)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// id of an already-registered path, or -1
+fn asset_find(am: *Assets, path: []u8) i32 {
+    let i: i32 = 0;
+    while (i < am.n) {
+        if (as_streq(am.a[i].path, path) != 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// register a PNG (idempotent: the same path returns the same id). -1 if full.
+fn asset_add(am: *Assets, path: []u8) i32 {
+    let f: i32 = asset_find(am, path);
+    if (f >= 0) { return f; }
+    if (am.n >= am.cap) { return -1; }
+    let ap: *Asset = &am.a[am.n];
+    ap.path = path;
+    ap.state = AS_UNLOADED;
+    ap.cw = 0; ap.ch = 0; ap.ccap = 0; ap.cpx = 0 as *u8;
+    am.n = am.n + 1;
+    return am.n - 1;
+}
+
+fn asset_full_path(am: *Assets, path: []u8) []u8 {
+    if (path.len > 0 && (path[0] as i32) == 47) { return path; }   // '/'
+    if (am.root.len == 0) { return path; }
+    return _zag_str_concat(am.root, path);
+}
+
+// decoded image for an id (decodes on first use); null-safe: a bad id or a
+// failed decode returns an image whose err != PNG_OK
+fn asset_img(am: *Assets, id: i32) *PngImg {
+    if (id < 0 || id >= am.n) { return &am.bad; }
+    let ap: *Asset = &am.a[id];
+    if (ap.state == AS_UNLOADED) {
+        ap.img = png_decode_file(asset_full_path(am, ap.path));
+        if (ap.img.err == PNG_OK) { ap.state = AS_OK; }
+        else {
+            ap.state = AS_FAILED;
+            _zag_eprintln(_zag_str_concat(_zag_str_concat("asset: ", ap.path),
+                          _zag_str_concat(": ", ap.img.msg)));
+        }
+    }
+    return &ap.img;
+}
+
+fn asset_ok(am: *Assets, id: i32) i32 {
+    if (id < 0 || id >= am.n) { return 0; }
+    let img: *PngImg = asset_img(am, id);
+    if (img.err == PNG_OK) { return 1; }
+    return 0;
+}
+
+// intrinsic pixel size (0,0 when not decodable)
+fn asset_w(am: *Assets, id: i32) i32 {
+    if (asset_ok(am, id) == 0) { return 0; }
+    return am.a[id].img.w;
+}
+fn asset_h(am: *Assets, id: i32) i32 {
+    if (asset_ok(am, id) == 0) { return 0; }
+    return am.a[id].img.h;
+}
+
+// (re)build the premultiplied box-filtered copy at dw x dh device px
+fn asset_cache(ap: *Asset, dw: i32, dh: i32) void {
+    if (ap.cw == dw && ap.ch == dh && ap.ccap > 0) { return; }
+    let need: i32 = dw * dh * 4;
+    if (need > ap.ccap) {
+        ap.cpx = (_zag_malloc(need + 64) as *u8);
+        ap.ccap = need;
+    }
+    let img: *PngImg = &ap.img;
+    let sw: i32 = img.w; let sh: i32 = img.h;
+    let oy: i32 = 0;
+    while (oy < dh) {
+        let sy0: i32 = (oy as i64 * sh as i64 / dh as i64) as i32;
+        let sy1: i32 = (((oy + 1) as i64 * sh as i64 + dh as i64 - 1) / dh as i64) as i32;
+        if (sy1 <= sy0) { sy1 = sy0 + 1; }
+        let ox: i32 = 0;
+        while (ox < dw) {
+            let sx0: i32 = (ox as i64 * sw as i64 / dw as i64) as i32;
+            let sx1: i32 = (((ox + 1) as i64 * sw as i64 + dw as i64 - 1) / dw as i64) as i32;
+            if (sx1 <= sx0) { sx1 = sx0 + 1; }
+            let ar: i64 = 0; let ag: i64 = 0; let ab: i64 = 0; let aa: i64 = 0;
+            let yy: i32 = sy0;
+            while (yy < sy1) {
+                let xx: i32 = sx0;
+                while (xx < sx1) {
+                    let p: i32 = (yy * sw + xx) * 4;
+                    let a: i64 = img.px[p + 3] as i64;
+                    ar = ar + img.px[p] as i64 * a;
+                    ag = ag + img.px[p + 1] as i64 * a;
+                    ab = ab + img.px[p + 2] as i64 * a;
+                    aa = aa + a;
+                    xx = xx + 1;
+                }
+                yy = yy + 1;
+            }
+            let npx: i64 = (sy1 - sy0) as i64 * (sx1 - sx0) as i64;
+            let q: i32 = (oy * dw + ox) * 4;
+            if (aa > 0) {
+                ap.cpx[q] = (ar / aa) as u8;
+                ap.cpx[q + 1] = (ag / aa) as u8;
+                ap.cpx[q + 2] = (ab / aa) as u8;
+                ap.cpx[q + 3] = (aa / npx) as u8;
+            } else {
+                ap.cpx[q] = 0; ap.cpx[q + 1] = 0; ap.cpx[q + 2] = 0; ap.cpx[q + 3] = 0;
+            }
+            ox = ox + 1;
+        }
+        oy = oy + 1;
+    }
+    ap.cw = dw; ap.ch = dh;
+}
+
+// fit an iw x ih image into (w, h): writes the placed rect (pt, f64-free ints)
+fn fit_rect(iw: i32, ih: i32, x: i32, y: i32, w: i32, h: i32, fit: i32,
+            rx: *i32, ry: *i32, rw: *i32, rh: *i32) void {
+    rx.* = x; ry.* = y; rw.* = w; rh.* = h;
+    if (fit == FIT_FILL || iw <= 0 || ih <= 0) { return; }
+    // compare aspect ratios without division: iw/ih vs w/h
+    let wide: i32 = 0;
+    if ((iw as i64) * (h as i64) > (ih as i64) * (w as i64)) { wide = 1; }
+    let use_w: i32 = wide;
+    if (fit == FIT_COVER) { use_w = 1 - wide; }
+    if (use_w != 0) {
+        let nh: i32 = ((w as i64) * (ih as i64) / (iw as i64)) as i32;
+        ry.* = y + (h - nh) / 2; rh.* = nh;
+    } else {
+        let nw: i32 = ((h as i64) * (iw as i64) / (ih as i64)) as i32;
+        rx.* = x + (w - nw) / 2; rw.* = nw;
+    }
+}
+
+// shared blit: tint < 0 draws the image's own colours, otherwise its alpha
+// channel is used as a mask filled with `tint` (monochrome icons)
+fn k_image_ex(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, fit: i32,
+              tint: i32, alpha: i32) i32 {
+    let img: *PngImg = asset_img(ui.assets, id);
+    if (img.err != PNG_OK) { return img.err; }
+    let ap: *Asset = &ui.assets.a[id];
+    let px: i32 = 0; let py: i32 = 0; let pw: i32 = 0; let ph: i32 = 0;
+    fit_rect(img.w, img.h, x, y, w, h, fit, &px, &py, &pw, &ph);
+    let dx0: i32 = dx(ui, px); let dy0: i32 = dv(ui, py);
+    let dw: i32 = dx(ui, px + pw) - dx0; let dh: i32 = dv(ui, py + ph) - dy0;
+    if (dw <= 0 || dh <= 0) { return PNG_OK; }
+    audit_x(ui, px as f64, (px + pw) as f64, "image");
+    asset_cache(ap, dw, dh);
+    let tr: i32 = 0; let tg: i32 = 0; let tb: i32 = 0;
+    if (tint >= 0) { tr = (tint >> 16) & 255; tg = (tint >> 8) & 255; tb = tint & 255; }
+    let oy: i32 = 0;
+    while (oy < dh) {
+        let ox: i32 = 0;
+        while (ox < dw) {
+            let q: i32 = (oy * dw + ox) * 4;
+            let a: i32 = ap.cpx[q + 3] as i32;
+            if (alpha < 255) { a = (a * alpha) / 255; }
+            if (a > 0) {
+                if (tint >= 0) {
+                    blend(ui.s, dx0 + ox, dy0 + oy, tr, tg, tb, a);
+                } else {
+                    blend(ui.s, dx0 + ox, dy0 + oy, ap.cpx[q] as i32, ap.cpx[q + 1] as i32,
+                          ap.cpx[q + 2] as i32, a);
+                }
+            }
+            ox = ox + 1;
+        }
+        oy = oy + 1;
+    }
+    return PNG_OK;
+}
+
+// draw an asset in its own colours
+fn k_image(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, fit: i32) i32 {
+    return k_image_ex(ui, id, x, y, w, h, fit, -1, 255);
+}
+
+// draw an asset's alpha as a solid-colour mask (PNG icon sets, glyph art)
+fn k_image_tint(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, rgb: i32) i32 {
+    return k_image_ex(ui, id, x, y, w, h, FIT_CONTAIN, rgb, 255);
+}
+
+// square PNG icon centred on (cx, cy), same call shape as k_icon
+fn k_icon_png(ui: *Ui, id: i32, cx: f64, cy: f64, size: f64, rgb: i32) i32 {
+    let s: i32 = (size + 0.5) as i32;
+    let x: i32 = ((cx - size / 2.0) + 0.5) as i32;
+    let y: i32 = ((cy - size / 2.0) + 0.5) as i32;
+    return k_image_ex(ui, id, x, y, s, s, FIT_CONTAIN, rgb, 255);
+}

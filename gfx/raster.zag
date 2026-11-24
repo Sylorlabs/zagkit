@@ -1,0 +1,1362 @@
+@import("../std/rt.zag")
+
+// ============================================================================
+//  raster.zag — antialiased coverage rasterizer for native Zag UI.
+//
+//  Design rules taken from the review:
+//    · hairlines land on integer device pixels (2 device px = 1 logical px at 2x)
+//    · fills are analytically covered, glyphs are 16-sub-scanline span covered
+//    · compositing happens in linear light through LUTs, so low alphas over
+//      dark surfaces do not go muddy
+//    · shadows are analytic SDF falloff with ordered dither, never a blur chain
+// ============================================================================
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+extern fn _zag_free(ptr: *i8) void;
+extern fn _zag_eprintln(s: []u8) void;
+extern fn _zag_i64_to_str(v: i64) []u8 @alloc;
+extern fn _zag_str_free(s: []u8) void;
+
+
+@import("luts.zag")
+@import("hex.zag")
+@import("arena.zag")
+
+struct Surface {
+    px: *u8,          // RGB24
+    w: i32,
+    h: i32,
+    srgb: *i32,       // 256: sRGB byte -> linear 0..4095
+    enc: *u8,         // 4096: linear -> sRGB byte
+    // reusable scratch, grown on demand: path edges and fill coverage.
+    // Reuse instead of malloc/free per primitive (free is the hot cost).
+    pbuf: *u8,
+    pcap: i32,
+    cbuf: *u8,
+    ccap: i32,
+    // frame arena: every per-primitive geometry/fill buffer (path planes,
+    // coverage/xs/dirs, ribbon normals) is bump-allocated here and rewound at
+    // the top of the next outer primitive, so the steady-state frame performs
+    // no heap traffic for geometry. See arena.zag.
+    ar: Arena,
+    // ---- perf counters (tools/perfstats.zag flips pc_on to enable) ----
+    // The renderer never needs these; they exist so a frame's cost structure
+    // can be measured without a profiler. Gate every update on pc_on so the
+    // production path (pc_on == 0) pays one well-predicted branch per call.
+    pc_on: i32,
+    pc_blend: i64,        // blend() calls
+    pc_blend_opaque: i64, //   ... of which opaque (a >= 255)
+    pc_blend_alpha: i64,  //   ... of which blended through the LUTs
+    pc_pathfill: i64,     // path_fill() calls
+    pc_px: i64,           // pixels composited by path_fill
+    pc_edge: i64,         // sub-scanline edge tests
+    pc_sqrt: i64,         // f64_sqrt calls (raster sites with a visible argument)
+    pc_inset: i64,        // rounded-rect corner sqrt calls (argument is rad^2-dy^2)
+    pc_sqrtmax: f64,      // largest |v| seen by f64_sqrt (rad^2 bound for corners)
+    pc_shadow: i64,       // shadow_round_rect pixel-loop iterations
+    pc_alloc: i64,        // raster-side heap allocations (arena targets)
+    pc_arena: i64,        // arena_alloc calls
+    pc_arena_bytes: i64,  // bytes requested from the arena
+    th: i32,              // UI theme: 0 dark (authored), 1 light (palette remap)
+    // ---- clip rectangle, device px, x1/y1 exclusive, always inside 0..w x 0..h.
+    // Every pixel writer skips work outside it (see surf_clip / surf_noclip).
+    clx0: i32, cly0: i32, clx1: i32, cly1: i32,
+    // ---- per-call / per-parameter lookup tables (see fill_tab_build and
+    // shadow_round_rect). Pure functions of their key, so caching them is exact.
+    ftab: *u8,        // 768: constant-colour alpha blend, 3 channels x 256 dst bytes
+    ftab_ok: i32,
+    ftab_rgb: i32,    // key: colour (after thc) and alpha the table was built for
+    ftab_a: i32,
+    shblk: *u8,       // 256*256: black-source blend, [alpha][dst byte]
+    shblk_ok: i32,
+    shT: *i32,        // falloff by squared distance in quarter units (see shadow)
+    shT_cap: i32,
+    shT_ok: i32,
+    shT_r: i32, shT_b: i32, shT_a: i32,   // key: radius, blur, alpha_max
+    shD: *i32         // 16: Bayer dither values for the shadow
+}
+
+// Legacy grow-on-demand scratch. Every geometry path now bump-allocates out of
+// the surface's frame arena instead (see path_make_arena / ar_alloc), so this
+// is no longer called; it is kept only so the pbuf/cbuf fields of Surface keep
+// their meaning for anything that still inspects them.
+fn surf_scratch(s: *Surface, which: i32, bytes: i32) *u8 {
+    if (which == 0) {
+        if (bytes > s.pcap) {
+            if (s.pcap > 0) { _zag_free(s.pbuf as *i8); }
+            s.pcap = bytes + bytes / 2;
+            s.pbuf = (_zag_malloc(s.pcap) as *u8);
+        }
+        return s.pbuf;
+    }
+    if (bytes > s.ccap) {
+        if (s.ccap > 0) { _zag_free(s.cbuf as *i8); }
+        s.ccap = bytes + bytes / 2;
+        s.cbuf = (_zag_malloc(s.ccap) as *u8);
+    }
+    return s.cbuf;
+}
+
+
+
+
+// Bit reinterpretation. Edition 2026 has no `global` storage and no named
+// transmute, but raw pointer casts through a local are the backend's ordinary
+// escape hatch (raster.zag already does `(mem as *f64)` everywhere), so the
+// f64 <-> i64 bit trick below works without any foreign code.
+fn f64_bits(v: f64) i64 {
+    let x: f64 = v;
+    let p: *f64 = &x;
+    let q: *i64 = (p as *i64);
+    return q[0];
+}
+
+fn bits_f64(b: i64) f64 {
+    let x: i64 = b;
+    let p: *i64 = &x;
+    let q: *f64 = (p as *f64);
+    return q[0];
+}
+
+// Above this argument the old 26-iteration loop (seeded with x = v) has not
+// converged yet, so the fast path would return a *different* — and more
+// accurate — value.  Keeping the original loop for that range is what makes
+// this routine bit-identical to the old one for every input, not just the ones
+// the renderer produces (the largest argument seen in a full frame is 685823).
+const SQRT_LEGACY_MIN: f64 = 1000000000.0;
+
+fn f64_sqrt(v: f64) f64 {
+    if (v <= 0.0) { return 0.0; }
+    if (v > SQRT_LEGACY_MIN) {
+        let z: f64 = v;
+        let k: i32 = 0;
+        while (k < 26) { z = 0.5 * (z + v / z); k = k + 1; }
+        return z;
+    }
+    // Fast inverse-sqrt seed on the double bits: one reinterpret, one shift,
+    // one subtract, one multiply gets within a few percent of sqrt(v), so
+    // Newton needs only a handful of iterations instead of 26.
+    let seed: f64 = bits_f64(6910469410427058089 - (f64_bits(v) >> 1));
+    let x: f64 = v * seed;
+    let i: i32 = 0;
+    while (i < 12) {
+        let nx: f64 = 0.5 * (x + v / x);
+        // stop as soon as the value stops moving: from here on every
+        // iteration returns the identical f64, which is exactly the fixed
+        // point the 26-iteration loop settles on.  Bit-identical output,
+        // ~5 iterations instead of 26 (see tests/t_sqrt.zag).
+        if (nx == x) { return x; }
+        x = nx;
+        i = i + 1;
+    }
+    return x;
+}
+
+fn f64_abs(v: f64) f64 { if (v < 0.0) { return -v; } return v; }
+fn f64_min(a: f64, b: f64) f64 { if (a < b) { return a; } return b; }
+fn f64_max(a: f64, b: f64) f64 { if (a > b) { return a; } return b; }
+fn clampi(v: i32, lo: i32, hi: i32) i32 { if (v < lo) { return lo; } if (v > hi) { return hi; } return v; }
+
+// ------------------------------------------------------ perf instrumentation --
+// Every counter is gated on s.pc_on: with the flag clear (the default, and the
+// state bench_frame / the renderer run in) the cost is one compare against a
+// local copy of the flag, which the branch predictor removes for free.
+fn pc_sqrt(s: *Surface, v: f64) void {
+    if (s.pc_on == 0) { return; }
+    s.pc_sqrt = s.pc_sqrt + 1;
+    if (v > s.pc_sqrtmax) { s.pc_sqrtmax = v; }
+}
+
+// rounded-rect corner rows: f64_sqrt(rad^2 - dy^2) with rad^2 as the bound
+fn pc_inset(s: *Surface, bound: f64) void {
+    if (s.pc_on == 0) { return; }
+    s.pc_inset = s.pc_inset + 1;
+    if (bound > s.pc_sqrtmax) { s.pc_sqrtmax = bound; }
+}
+
+fn raster_init(s: *Surface) void {
+    s.th = 0;
+    s.clx0 = 0; s.cly0 = 0; s.clx1 = s.w; s.cly1 = s.h;
+    // every integer slot in this backend occupies @sizeOf[i32]() bytes (8),
+    // so 256 decode entries need 256*@sizeOf[i32]() bytes, not 256*4.
+    // Under-allocating made the decode table alias the encode table, which
+    // corrupted srgb[] above index 128 and overflowed the i32 blend math.
+    s.srgb = (_zag_malloc(256 * @sizeOf[i32]()) as *i32);
+    s.enc = (_zag_malloc(4096) as *u8);
+    s.pcap = 0;
+    s.ccap = 0;
+    s.ftab = (_zag_malloc(768) as *u8);
+    s.ftab_ok = 0;
+    s.shblk = (_zag_malloc(65536) as *u8);
+    s.shblk_ok = 0;
+    s.shT = (_zag_malloc(8) as *i32);
+    s.shT_cap = 1;
+    s.shT_ok = 0;
+    s.shD = (_zag_malloc(16 * @sizeOf[i32]()) as *i32);
+    arena_init(&s.ar);
+    s.pc_on = 0;
+    s.pc_blend = 0; s.pc_blend_opaque = 0; s.pc_blend_alpha = 0;
+    s.pc_pathfill = 0; s.pc_px = 0; s.pc_edge = 0; s.pc_sqrt = 0; s.pc_inset = 0;
+    s.pc_sqrtmax = 0.0; s.pc_shadow = 0; s.pc_alloc = 0;
+    s.pc_arena = 0; s.pc_arena_bytes = 0;
+    let i: i32 = 0;
+    while (i < 256) { s.srgb[i] = hex3(SRGB_DEC_HEX, i); i = i + 1; }
+    let k: i32 = 0;
+    while (k < 4096) { s.enc[k] = hex2(SRGB_ENC_HEX, k) as u8; k = k + 1; }
+}
+
+
+
+// ------------------------------------------------------------------- clip --
+// The clip rectangle is the only bound every pixel writer checks. It is always
+// intersected with the surface, so a pixel inside the clip is inside the buffer.
+fn cl_max(a: i32, b: i32) i32 { if (a > b) { return a; } return b; }
+fn cl_min(a: i32, b: i32) i32 { if (a < b) { return a; } return b; }
+
+// Restrict drawing to [x0,x1) x [y0,y1) (device px). Clipped to the surface; an
+// empty or inverted rectangle leaves nothing drawable.
+fn surf_clip(s: *Surface, x0: i32, y0: i32, x1: i32, y1: i32) void {
+    let ax0: i32 = cl_max(x0, 0);
+    let ay0: i32 = cl_max(y0, 0);
+    let ax1: i32 = cl_min(x1, s.w);
+    let ay1: i32 = cl_min(y1, s.h);
+    if (ax1 < ax0) { ax1 = ax0; }
+    if (ay1 < ay0) { ay1 = ay0; }
+    s.clx0 = ax0; s.cly0 = ay0; s.clx1 = ax1; s.cly1 = ay1;
+}
+
+// Back to the whole surface.
+fn surf_noclip(s: *Surface) void {
+    s.clx0 = 0; s.cly0 = 0; s.clx1 = s.w; s.cly1 = s.h;
+}
+
+// ---------------------------------------------------------------- composite --
+// blend is the hottest function in the renderer (millions of calls per frame),
+// so the ordering matters: the opaque case (a >= 255) is the first arithmetic
+// path taken, before any LUT read. The counters stay gated on pc_on.
+fn blend(s: *Surface, x: i32, y: i32, r: i32, g: i32, b: i32, a: i32) void {
+    if (a <= 0) { return; }
+    if (x < s.clx0 || y < s.cly0 || x >= s.clx1 || y >= s.cly1) { return; }
+    let i: i32 = (y * s.w + x) * 3;
+    if (s.pc_on != 0) {
+        s.pc_blend = s.pc_blend + 1;
+        if (a >= 255) { s.pc_blend_opaque = s.pc_blend_opaque + 1; }
+        else { s.pc_blend_alpha = s.pc_blend_alpha + 1; }
+    }
+    if (a >= 255) {
+        s.px[i] = r as u8; s.px[i + 1] = g as u8; s.px[i + 2] = b as u8;
+        return;
+    }
+    let inv: i32 = 255 - a;
+    // linear-light source-over. clampi is provably redundant here and is gone:
+    // s.srgb[] is bounded by 4095 (see luts.zag: the decode table tops out at
+    // 0xfff) and inv + a == 255, so the numerator is at most 4095*255 and the
+    // quotient at most 4095, and at least 0 because every term is.
+    let dr: i32 = (s.srgb[s.px[i] as i32] * inv + s.srgb[r] * a) / 255;
+    let dg: i32 = (s.srgb[s.px[i + 1] as i32] * inv + s.srgb[g] * a) / 255;
+    let db: i32 = (s.srgb[s.px[i + 2] as i32] * inv + s.srgb[b] * a) / 255;
+    s.px[i] = s.enc[dr];
+    s.px[i + 1] = s.enc[dg];
+    s.px[i + 2] = s.enc[db];
+}
+
+fn rgb_r(c: i32) i32 { return (c >> 16) & 255; }
+fn rgb_g(c: i32) i32 { return (c >> 8) & 255; }
+fn rgb_b(c: i32) i32 { return c & 255; }
+
+// Rectangle fill. blend() per pixel was the single largest cost in a frame:
+// the background clear alone is 5.2M calls, each re-deriving the colour from
+// the packed rgb and re-testing the bounds. So:
+//   · the colour bytes and the pre-decoded linear source are hoisted out of
+//     the loop (the sRGB LUT reads depend only on the colour, not the pixel),
+//   · rows that lie entirely inside the surface skip the per-pixel bounds
+//     test and the call, writing the three bytes directly,
+//   · the per-pixel LUT encode is the same expression blend() uses, minus the
+//     clampi that is provably a no-op (see blend).
+// The arithmetic and the rounding are untouched, so the output is identical.
+// Light theme: the dark UI palette maps 1:1 onto light equivalents at every
+// primitive, so drawing code stays theme-agnostic. Idempotent (no light value
+// is itself a dark key), so nested primitives may map twice safely.
+fn thc(s: *Surface, rgb: i32) i32 {
+    if (s.th == 0) { return rgb; }
+    if (rgb == 0x0E0F12) { return 0xEEF0F3; }
+    if (rgb == 0x141519) { return 0xFDFDFE; }
+    if (rgb == 0x191B20) { return 0xF5F6F8; }
+    if (rgb == 0x202329) { return 0xEBEDF0; }
+    if (rgb == 0x282B33) { return 0xE3E6EB; }
+    if (rgb == 0x31353E) { return 0xD7DBE1; }
+    if (rgb == 0x262932) { return 0xDCDFE5; }
+    if (rgb == 0x1E2027) { return 0xE1E4E9; }
+    if (rgb == 0x363A45) { return 0xC6CBD3; }
+    if (rgb == 0xE2E5EA) { return 0x16181D; }
+    if (rgb == 0xB0B5BE) { return 0x383D47; }
+    if (rgb == 0x959BA6) { return 0x565C67; }
+    if (rgb == 0x81878F) { return 0x6A707A; }
+    if (rgb == 0x4E535E) { return 0xA4AAB3; }
+    if (rgb == 0x0B0C0F) { return 0xF2F4F6; }
+    if (rgb == 0x1B1D23) { return 0xFFFFFE; }
+    if (rgb == 0x2C303A) { return 0xD3D8DF; }
+    if (rgb == 0x2A2E37) { return 0xDEE1E6; }
+    if (rgb == 0x262A33) { return 0xCFD4DB; }
+    if (rgb == 0x1A1D23) { return 0xE4E7EB; }
+    if (rgb == 0x2A2F3A) { return 0xC8CDD5; }
+    if (rgb == 0x353C4A) { return 0xB3BAC5; }
+    if (rgb == 0x2C3038) { return 0xD5D9DF; }
+    if (rgb == 0x23262D) { return 0xE6E8EC; }
+    if (rgb == 0x3A3F4A) { return 0xBFC4CC; }
+    if (rgb == 0x07080A) { return 0xC9CDD4; }
+    if (rgb == 0x6B5530) { return 0xD9B877; }
+    return rgb;
+}
+
+// Per-call table for a constant-colour translucent write. For each destination
+// byte v and channel c: enc[(srgb[v]*inv + srgb[c_src]*alpha) / 255], exactly the
+// expression fill_rect's per-pixel loop evaluates (inv + alpha == 255, so the
+// quotient stays inside the 4096-entry encode table).
+fn fill_tab_build(s: *Surface, rgb: i32, alpha: i32) void {
+    let inv: i32 = 255 - alpha;
+    let lr: i32 = s.srgb[rgb_r(rgb)] * alpha;
+    let lg: i32 = s.srgb[rgb_g(rgb)] * alpha;
+    let lb: i32 = s.srgb[rgb_b(rgb)] * alpha;
+    let v: i32 = 0;
+    while (v < 256) {
+        let sv: i32 = s.srgb[v] * inv;
+        s.ftab[v] = s.enc[(sv + lr) / 255];
+        s.ftab[256 + v] = s.enc[(sv + lg) / 255];
+        s.ftab[512 + v] = s.enc[(sv + lb) / 255];
+        v = v + 1;
+    }
+    s.ftab_rgb = rgb;
+    s.ftab_a = alpha;
+    s.ftab_ok = 1;
+}
+
+fn fill_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    if (w <= 0 || h <= 0 || alpha <= 0) { return; }
+    // clip cull: only the part of the rectangle inside the clip is written
+    let x0: i32 = cl_max(x, s.clx0);
+    let y0: i32 = cl_max(y, s.cly0);
+    let x1: i32 = cl_min(x + w, s.clx1);
+    let y1: i32 = cl_min(y + h, s.cly1);
+    if (x1 <= x0 || y1 <= y0) { return; }
+    let red: i32 = rgb_r(rgb);
+    let grn: i32 = rgb_g(rgb);
+    let blu: i32 = rgb_b(rgb);
+    // translucent fills of any real size: the colour and alpha are constant
+    // for the call, so every destination byte maps through a 256-entry table
+    // per channel (built once per (colour, alpha) and cached on the surface).
+    let use_tab: i32 = 0;
+    if (alpha < 255 && (x1 - x0) * (y1 - y0) >= 96) {
+        use_tab = 1;
+        if (s.ftab_ok == 0 || s.ftab_rgb != rgb || s.ftab_a != alpha) { fill_tab_build(s, rgb, alpha); }
+    }
+    let t0: *u8 = s.ftab;
+    let t1: *u8 = (((s.ftab as i64) + 256) as *u8);
+    let t2: *u8 = (((s.ftab as i64) + 512) as *u8);
+    let py: i32 = y0;
+    while (py < y1) {
+        let row: i32 = (py * s.w) * 3;
+        if (alpha >= 255) {
+            // straight byte writes across the visible span of the row
+            let i: i32 = row + x0 * 3;
+            let xx: i32 = x0;
+            while (xx < x1) {
+                s.px[i] = red as u8;
+                s.px[i + 1] = grn as u8;
+                s.px[i + 2] = blu as u8;
+                i = i + 3;
+                xx = xx + 1;
+            }
+        } else if (use_tab != 0) {
+            // three table reads per pixel, same arithmetic as the branch below.
+            // The frame pointer and the three channel tables are held in locals
+            // so the inner loop touches no struct fields.
+            // four pixels per trip (12 bytes), then the remainder
+            let cnt: i32 = x1 - x0;
+            let i: i32 = row + x0 * 3;
+            let pp: *u8 = s.px;
+            let q: i32 = cnt / 4;
+            while (q > 0) {
+                pp[i] = t0[pp[i] as i32];
+                pp[i + 1] = t1[pp[i + 1] as i32];
+                pp[i + 2] = t2[pp[i + 2] as i32];
+                pp[i + 3] = t0[pp[i + 3] as i32];
+                pp[i + 4] = t1[pp[i + 4] as i32];
+                pp[i + 5] = t2[pp[i + 5] as i32];
+                pp[i + 6] = t0[pp[i + 6] as i32];
+                pp[i + 7] = t1[pp[i + 7] as i32];
+                pp[i + 8] = t2[pp[i + 8] as i32];
+                pp[i + 9] = t0[pp[i + 9] as i32];
+                pp[i + 10] = t1[pp[i + 10] as i32];
+                pp[i + 11] = t2[pp[i + 11] as i32];
+                i = i + 12;
+                q = q - 1;
+            }
+            let rem: i32 = cnt - (cnt / 4) * 4;
+            while (rem > 0) {
+                pp[i] = t0[pp[i] as i32];
+                pp[i + 1] = t1[pp[i + 1] as i32];
+                pp[i + 2] = t2[pp[i + 2] as i32];
+                i = i + 3;
+                rem = rem - 1;
+            }
+        } else {
+            // translucent: hoisted source LUT reads + per-pixel encode
+            let lr: i32 = s.srgb[red];
+            let lg: i32 = s.srgb[grn];
+            let lb: i32 = s.srgb[blu];
+            let inv: i32 = 255 - alpha;
+            let i: i32 = row + x0 * 3;
+            let xx: i32 = x0;
+            while (xx < x1) {
+                let dr: i32 = (s.srgb[s.px[i] as i32] * inv + lr * alpha) / 255;
+                let dg: i32 = (s.srgb[s.px[i + 1] as i32] * inv + lg * alpha) / 255;
+                let db: i32 = (s.srgb[s.px[i + 2] as i32] * inv + lb * alpha) / 255;
+                s.px[i] = s.enc[dr];
+                s.px[i + 1] = s.enc[dg];
+                s.px[i + 2] = s.enc[db];
+                i = i + 3;
+                xx = xx + 1;
+            }
+        }
+        py = py + 1;
+    }
+}
+
+// hairline: lands on whole device pixels, so no coverage error is possible
+fn hline(s: *Surface, x: i32, y: i32, w: i32, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    fill_rect(s, x, y, w, 1, rgb, alpha);
+}
+
+// ------------------------------------------------------------ rounded rect --
+fn inset_for_row(rad: f64, dy: f64) f64 {
+    // horizontal inset of a circle of radius rad at vertical distance dy from centre
+    let d2: f64 = rad * rad - dy * dy;
+    if (d2 <= 0.0) { return rad; }
+    return rad - f64_sqrt(d2);
+}
+
+fn fill_round_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    // clip cull: a box that misses the clip has nothing to draw
+    if (x + w <= s.clx0 || x >= s.clx1 || y + h <= s.cly0 || y >= s.cly1) { return; }
+    let st: i32 = s.pc_on;
+    let rad: f64 = r as f64;
+    let cr: i32 = clampi(r, 0, w / 2);
+    cr = clampi(cr, 0, h / 2);
+    let red: i32 = rgb_r(rgb); let grn: i32 = rgb_g(rgb); let blu: i32 = rgb_b(rgb);
+    // only the rows inside the clip are visited
+    let yy: i32 = cl_max(0, s.cly0 - y);
+    let yend: i32 = cl_min(h, s.cly1 - y);
+    while (yy < yend) {
+        let inset: f64 = 0.0;
+        if (yy < cr) {
+            if (st != 0) { pc_inset(s, rad * rad); }
+            inset = inset_for_row(rad, (cr as f64) - (yy as f64) - 0.5);
+        } else if (yy >= h - cr) {
+            if (st != 0) { pc_inset(s, rad * rad); }
+            inset = inset_for_row(rad, (yy as f64) - ((h - cr) as f64) + 0.5);
+        }
+        // integer part solid, fractional edge pixel with coverage
+        let whole: i32 = inset as i32;
+        let frac: f64 = inset - (whole as f64);
+        if (frac > 0.01) {
+            let cov: i32 = ((1.0 - frac) * 255.0) as i32;
+            blend(s, x + whole, y + yy, red, grn, blu, (alpha * cov) / 255);
+            blend(s, x + w - 1 - whole, y + yy, red, grn, blu, (alpha * cov) / 255);
+            fill_rect(s, x + whole + 1, y + yy, w - 2 - whole * 2, 1, rgb, alpha);
+        } else {
+            fill_rect(s, x + whole, y + yy, w - whole * 2, 1, rgb, alpha);
+        }
+        yy = yy + 1;
+    }
+}
+
+fn stroke_round_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    // clip cull: a box that misses the clip has nothing to draw
+    if (x + w <= s.clx0 || x >= s.clx1 || y + h <= s.cly0 || y >= s.cly1) { return; }
+    // top/bottom edges inset by the corner radius, plus corner arcs drawn as
+    // one-pixel runs so the outline stays crisp at 2x
+    let st: i32 = s.pc_on;
+    let cr: i32 = clampi(r, 0, w / 2);
+    cr = clampi(cr, 0, h / 2);
+    hline(s, x + cr, y, w - cr * 2, rgb, alpha);
+    hline(s, x + cr, y + h - 1, w - cr * 2, rgb, alpha);
+    // only the rows inside the clip are visited
+    let yy: i32 = cl_max(0, s.cly0 - y);
+    let yend: i32 = cl_min(h, s.cly1 - y);
+    while (yy < yend) {
+        let inset: f64 = 0.0;
+        if (yy < cr) {
+            if (st != 0) { pc_inset(s, (cr as f64) * (cr as f64)); }
+            inset = inset_for_row(cr as f64, (cr as f64) - (yy as f64) - 0.5);
+        } else if (yy >= h - cr) {
+            if (st != 0) { pc_inset(s, (cr as f64) * (cr as f64)); }
+            inset = inset_for_row(cr as f64, (yy as f64) - ((h - cr) as f64) + 0.5);
+        }
+        let wl: i32 = inset as i32;
+        if (yy >= cr && yy < h - cr) {
+            blend(s, x, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
+            blend(s, x + w - 1, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
+        } else {
+            blend(s, x + wl, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
+            blend(s, x + w - 1 - wl, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
+        }
+        yy = yy + 1;
+    }
+}
+
+// ------------------------------------------------------------------ shadows --
+const BAYER_HEX: []u8 = "082a4c0e63b19f7d5";
+
+// Analytic soft shadow: signed distance to a rounded rect, mapped through a
+// smooth falloff. No blur passes, no banding (dither), cheap.
+// Fast shadow. The distance argument is exact in quarter units: with integer
+// inputs, 2*dx and 2*dy are integers ex, ey, and the squared distance s2 equals
+// (ex*ex + ey*ey)/4 exactly in f64. So the falloff is a pure function of
+// K = ex*ex + ey*ey, tabulated once per (r, blur, alpha_max) in shT and
+// reused across calls. Each pixel costs integer arithmetic, one table read,
+// one dither read and one black-blend table read. Output is byte-identical to
+// shadow_round_rect_slow (see tests/t_fast.zag).
+const SH_SKIP: i32 = -1000000;
+const SH_KMAX: i32 = 262144;
+
+fn sh_table_build(s: *Surface, r: i32, blur: i32, alpha_max: i32, kcut: i32) void {
+    if (s.shT_cap < kcut) {
+        _zag_free(s.shT as *i8);
+        s.shT = (_zag_malloc(kcut * @sizeOf[i32]()) as *i32);
+        s.shT_cap = kcut;
+    }
+    let rad: f64 = r as f64;
+    let bl: f64 = blur as f64;
+    let amf: f64 = alpha_max as f64;
+    let k: i32 = 0;
+    while (k < kcut) {
+        let s2: f64 = (k as f64) * 0.25;
+        let dist: f64 = f64_sqrt(s2) - rad;
+        if (dist < bl) {
+            let t: f64 = f64_max(0.0, 1.0 - dist / bl);
+            let fall: f64 = t * t * (3.0 - 2.0 * t);   // smoothstep
+            let base: i32 = ((fall * amf) as i32) - 8;
+            // clamping the base to [-16, 256] keeps base + dither (0..15)
+            // on the same side of 0 and 255 as the unclamped value
+            if (base < -16) { base = -16; }
+            if (base > 256) { base = 256; }
+            s.shT[k] = base;
+        } else {
+            s.shT[k] = SH_SKIP;
+        }
+        k = k + 1;
+    }
+    s.shT_r = r; s.shT_b = blur; s.shT_a = alpha_max;
+    s.shT_ok = 1;
+}
+
+fn sh_blk_build(s: *Surface) void {
+    let a: i32 = 1;
+    while (a < 255) {
+        let inv: i32 = 255 - a;
+        let k0: i32 = s.srgb[0] * a;
+        let v: i32 = 0;
+        while (v < 256) {
+            s.shblk[a * 256 + v] = s.enc[(s.srgb[v] * inv + k0) / 255];
+            v = v + 1;
+        }
+        a = a + 1;
+    }
+    s.shblk_ok = 1;
+}
+
+fn shadow_round_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32,
+                     blur: i32, dy: i32, alpha_max: i32) void {
+    // profiling counters are defined per visited pixel: keep the reference loop
+    if (s.pc_on != 0 || r < 0 || blur < 0) {
+        shadow_round_rect_slow(s, x, y, w, h, r, blur, dy, alpha_max);
+        return;
+    }
+    let R: i32 = r + blur;
+    let EXL: i32 = 2 * (R + 1);          // ex or ey at this value means dist >= blur
+    let kcut: i32 = EXL * EXL;
+    if (kcut > SH_KMAX) {
+        shadow_round_rect_slow(s, x, y, w, h, r, blur, dy, alpha_max);
+        return;
+    }
+    if (s.shT_ok == 0 || s.shT_r != r || s.shT_b != blur || s.shT_a != alpha_max) {
+        sh_table_build(s, r, blur, alpha_max, kcut);
+    }
+    if (s.shblk_ok == 0) { sh_blk_build(s); }
+    let q: i32 = 0;
+    while (q < 16) { s.shD[q] = hexd(BAYER_HEX[q]); q = q + 1; }
+    let bx0: i32 = x - blur;
+    let by0: i32 = y + dy - blur;
+    let bx1: i32 = x + w + blur;
+    let by1: i32 = y + h + dy + blur;
+    let py: i32 = cl_max(by0, s.cly0);
+    let pyend: i32 = cl_min(by1, s.cly1);
+    let pxa: i32 = cl_max(bx0, s.clx0);
+    let pxb: i32 = cl_min(bx1, s.clx1);
+    let slack: i32 = w - 2 * r;
+    let vslack: i32 = h - 2 * r;
+    let tbl: *i32 = s.shT;
+    let blk: *u8 = s.shblk;
+    let dit: *i32 = s.shD;
+    while (py < pyend) {
+        // 2*(centre_y - box_centre_y): integer, exact
+        let ey: i32 = 2 * py + 1 - 2 * dy - (2 * y + h);
+        if (ey < 0) { ey = -ey; }
+        ey = ey - vslack;
+        if (ey < 0) { ey = 0; }
+        if (ey < EXL) {
+            let px: i32 = pxa;
+            let row: i32 = py * s.w;
+            let drow: i32 = (py & 3) * 4;
+            let pp: *u8 = s.px;
+            while (px < pxb) {
+                let ex: i32 = 2 * px + 1 - (2 * x + w);
+                if (ex < 0) { ex = -ex; }
+                ex = ex - slack;
+                if (ex < 0) { ex = 0; }
+                if (ex < EXL) {
+                    let kk: i32 = ex * ex + ey * ey;
+                    if (kk < kcut) {
+                        let st: i32 = tbl[kk];
+                        if (st != SH_SKIP) {
+                            let a: i32 = st + dit[drow + (px & 3)];
+                            if (a > 0) {
+                                let i: i32 = (row + px) * 3;
+                                if (a >= 255) {
+                                    pp[i] = 0; pp[i + 1] = 0; pp[i + 2] = 0;
+                                } else {
+                                    let bb: i32 = a * 256;
+                                    pp[i] = blk[bb + (pp[i] as i32)];
+                                    pp[i + 1] = blk[bb + (pp[i + 1] as i32)];
+                                    pp[i + 2] = blk[bb + (pp[i + 2] as i32)];
+                                }
+                            }
+                        }
+                    }
+                }
+                px = px + 1;
+            }
+        }
+        py = py + 1;
+    }
+}
+
+fn shadow_round_rect_slow(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32,
+                          blur: i32, dy: i32, alpha_max: i32) void {
+    let st: i32 = s.pc_on;
+    let rad: f64 = r as f64;
+    let bx0: i32 = x - blur;
+    let by0: i32 = y + dy - blur;
+    let bx1: i32 = x + w + blur;
+    let by1: i32 = y + h + dy + blur;
+    // the shadow's box is clipped first: pixels outside the clip are never visited
+    let py: i32 = cl_max(by0, s.cly0);
+    let pyend: i32 = cl_min(by1, s.cly1);
+    let pxa: i32 = cl_max(bx0, s.clx0);
+    let pxb: i32 = cl_min(bx1, s.clx1);
+    while (py < pyend) {
+        let px: i32 = pxa;
+        while (px < pxb) {
+            if (st != 0) { s.pc_shadow = s.pc_shadow + 1; }
+            // distance from pixel centre to the rounded-rect boundary
+            let cx: f64 = (px as f64) + 0.5;
+            let cy: f64 = (py as f64) + 0.5 - (dy as f64);
+            let dx: f64 = f64_max(f64_abs(cx - ((x as f64) + (w as f64) * 0.5)) - ((w as f64) * 0.5 - rad), 0.0);
+            let dyy: f64 = f64_max(f64_abs(cy - ((y as f64) + (h as f64) * 0.5)) - ((h as f64) * 0.5 - rad), 0.0);
+            let s2: f64 = dx * dx + dyy * dyy;
+            if (st != 0) { pc_sqrt(s, s2); }
+            let dist: f64 = f64_sqrt(s2) - rad;
+            if (dist < (blur as f64)) {
+                let t: f64 = f64_max(0.0, 1.0 - dist / (blur as f64));
+                let fall: f64 = t * t * (3.0 - 2.0 * t);   // smoothstep
+                let dith: i32 = hexd(BAYER_HEX[(py & 3) * 4 + (px & 3)]);
+                let a: i32 = ((fall * (alpha_max as f64)) as i32) - 8 + (dith * 16) / 16;
+                blend(s, px, py, 0, 0, 0, clampi(a, 0, 255));
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// --------------------------------------------------------------- path fill ---
+// Edge list for one glyph/one polygon set: quadratic curves are already
+// flattened into line segments by the caller.
+struct PathBuf {
+    ex0: *f64, ey0: *f64, ex1: *f64, ey1: *f64,
+    len: i32,
+    cap: i32
+}
+
+fn path_make(cap: i32) PathBuf {
+    // one block for all four arrays: repeated same-size allocations can alias
+    let plane: i32 = (cap + 8) * 8;
+    let mem: *u8 = (_zag_malloc(plane * 4 + 32) as *u8);
+    let b: PathBuf = PathBuf{
+        .ex0 = (mem as *f64),
+        .ey0 = ((mem + plane) as *f64),
+        .ex1 = ((mem + plane * 2) as *f64),
+        .ey1 = ((mem + plane * 3) as *f64),
+        .len = 0,
+        .cap = cap
+    };
+    return b;
+}
+
+// per-primitive allocation out of the surface's frame arena (see arena.zag).
+// Same byte layout and indexing as the _zag_malloc version: one block, four
+// f64 planes at byte offsets 0/plane/2*plane/3*plane.
+fn ar_alloc(s: *Surface, n: i32) *u8 {
+    if (s.pc_on != 0) {
+        s.pc_arena = s.pc_arena + 1;
+        s.pc_arena_bytes = s.pc_arena_bytes + (n as i64);
+    }
+    return arena_alloc(&s.ar, n);
+}
+
+fn path_make_arena(a: *Arena, cap: i32) PathBuf {
+    let plane: i32 = (cap + 8) * 8;
+    let mem: *u8 = arena_alloc(a, plane * 4 + 32);
+    let b: PathBuf = PathBuf{
+        .ex0 = (mem as *f64),
+        .ey0 = ((mem + plane) as *f64),
+        .ex1 = ((mem + plane * 2) as *f64),
+        .ey1 = ((mem + plane * 3) as *f64),
+        .len = 0,
+        .cap = cap
+    };
+    return b;
+}
+
+// path edges bump-allocated from the surface's frame arena. The arena is
+// rewound here: at every call site this is the first geometry allocation of the
+// primitive (stroke_polyline, workbench's fillpolya), so the previous
+// primitive's path/coverage buffers are dead by the time we get here.
+fn path_make_on(s: *Surface, cap: i32) PathBuf {
+    arena_reset(&s.ar);
+    return path_make_arena(&s.ar, cap);
+}
+
+// same, but without the rewind: for callers that already hold live arena
+// buffers (ribbon_fill's normal arrays) and only want a path buffer.
+fn path_make_on_keep(s: *Surface, cap: i32) PathBuf {
+    return path_make_arena(&s.ar, cap);
+}
+
+fn path_reset(p: *PathBuf) void { p.len = 0; }
+
+fn path_line(p: *PathBuf, x0: f64, y0: f64, x1: f64, y1: f64) void {
+    if (p.len >= p.cap) { return; }
+    let i: i32 = p.len;
+    p.ex0[i] = x0; p.ey0[i] = y0; p.ex1[i] = x1; p.ey1[i] = y1;
+    p.len = i + 1;
+}
+
+const SUB: i32 = 16;  // sub-scanlines per pixel row
+
+// ceil(v) as an integer, clamped into +-1e9 so the cast is always in range. The
+// bucket arithmetic in path_fill is allowed to be one sub-scanline EARLY (the
+// exact half-open test in the scan walk is what admits a crossing), so clamping
+// can only make an edge activate sooner, never later.
+fn path_ceil_i(v: f64) i32 {
+    if (v > 1000000000.0) { v = 1000000000.0; }
+    if (v < -1000000000.0) { v = -1000000000.0; }
+    let t: i64 = v as i64;
+    if ((t as f64) < v) { t = t + 1; }
+    return t as i32;
+}
+
+// ceil(a / 32) for an integer a (plain / truncates toward zero in this backend,
+// so the negative branch has to round the other way).
+fn path_ceil32(a: i32) i32 {
+    if (a >= 0) { return (a + 31) / 32; }
+    return 0 - ((0 - a) / 32);
+}
+
+// Active-edge table: AEF f64 slots per edge (x0, y0, x1, y1, lo, hi) plus AEI
+// i32 slots (direction, edge index). The table is kept in EDGE-INDEX order:
+// that is the order a full 0..p.len scan emitted crossings in, so the stable
+// insertion sort below lands ties exactly as the old scan did.
+const AEF: i32 = 6;
+const AEI: i32 = 2;
+
+// shift one table entry from slot `from` to slot `to` (insertion / compaction)
+fn ae_up(af: *f64, ai: *i32, from: i32, to: i32) void {
+    let f6: i32 = from * AEF;
+    let t6: i32 = to * AEF;
+    af[t6] = af[f6]; af[t6 + 1] = af[f6 + 1]; af[t6 + 2] = af[f6 + 2];
+    af[t6 + 3] = af[f6 + 3]; af[t6 + 4] = af[f6 + 4]; af[t6 + 5] = af[f6 + 5];
+    let g2: i32 = from * AEI;
+    let h2: i32 = to * AEI;
+    ai[h2] = ai[g2]; ai[h2 + 1] = ai[g2 + 1];
+}
+
+// Coverage accumulator: 16 subrows -> 16*255 units per pixel.
+//
+// Active-edge-table rewrite of the old "test every edge on every sub-scanline"
+// loop. The contract is unchanged — the same half-open [lo,hi) rule, the same
+// sample positions, the same winding walk, the same span arithmetic, the same
+// composite expression — so the composited alphas are bit-identical; the only
+// difference is that a row now visits the edges that can actually cross it:
+//
+//   · once per call every non-horizontal edge is bucketed by the pixel row
+//     whose LAST sub-scanline first reaches its top (a chain per row, O(1) per
+//     edge, O(bbox_h) to clear);
+//   · per row the bucket is merged into an active list, kept sorted by edge
+//     index, and the x extent of the live entries bounds the pixels this row
+//     can cover, so cov[] is zeroed (and composited) only over that range;
+//   · each of the 16 sub-scanlines walks ONLY the active list. The exact
+//     f64 half-open test on the stored endpoints decides every crossing, so
+//     the bucket only has to be early, never late. Expired entries are
+//     tombstoned and compacted in place once a quarter of the list is dead.
+//
+// Everything comes out of one block of the surface's frame arena (8-byte slots:
+// this backend gives an i32 slot the same 8 bytes an f64 uses, and `p + n` is
+// a byte offset), so the steady state performs no allocation of its own.
+fn path_fill(s: *Surface, p: *PathBuf, rgb: i32, alpha: i32, bbox_x0: i32, bbox_y0: i32,
+             bbox_w: i32, bbox_h: i32) void {
+    rgb = thc(s, rgb);
+    if (p.len == 0 || bbox_w <= 0 || bbox_h <= 0) { return; }
+    // clip cull: rebase the box onto the part of it inside the clip. Edge
+    // buckets, the row walk and coverage are then sized to that part only; the
+    // sample positions are absolute, so every pixel keeps its exact coverage.
+    let ox0: i32 = cl_max(bbox_x0, s.clx0);
+    let oy0: i32 = cl_max(bbox_y0, s.cly0);
+    let ox1: i32 = cl_min(bbox_x0 + bbox_w, s.clx1);
+    let oy1: i32 = cl_min(bbox_y0 + bbox_h, s.cly1);
+    if (ox1 <= ox0 || oy1 <= oy0) { return; }
+    bbox_x0 = ox0; bbox_y0 = oy0; bbox_w = ox1 - ox0; bbox_h = oy1 - oy0;
+    let st: i32 = s.pc_on;
+    if (st != 0) { s.pc_pathfill = s.pc_pathfill + 1; }
+    let n: i32 = p.len;
+    let bw: i32 = bbox_w;
+    let bh: i32 = bbox_h;
+    let nx: i32 = n + 8;
+    // sub-ranges of one block, all in 8-byte slots:
+    //   cov [bw]      coverage, 0..16*255 per pixel
+    //   xs  [nx] f64  crossing x
+    //   ds  [nx] i32  crossing direction
+    //   bk  [bh] i32  bucket head per pixel row (-1 = empty)
+    //   nk  [n]  i32  per-edge bucket chain link
+    //   af  [6nx] f64 active edge table, f64 slots
+    //   ai  [2nx] i32 active edge table, i32 slots
+    // dif [bw+2]: range-add difference array. A span [lo,hi) adds 255 to every
+    // pixel in it as dif[lo] += 255, dif[hi] -= 255; one prefix sum per row then
+    // gives the same integers the old per-subscanline span loop produced, at
+    // O(1) per span instead of O(span width) per sub-scanline (16x per row).
+    let o_dif: i32 = bw + 2;
+    let o_xs: i32 = o_dif + bw + 2;
+    let o_ds: i32 = o_xs + nx;
+    let o_bk: i32 = o_ds + nx;
+    let o_nk: i32 = o_bk + bh;
+    let o_af: i32 = o_nk + n;
+    let o_ai: i32 = o_af + nx * AEF;
+    let slots: i32 = o_ai + nx * AEI;
+    // refuse a path whose table would not fit in i32 byte arithmetic instead of
+    // letting the sizing wrap (the same spirit as the bbox guard in pathfill.zag)
+    if (slots <= 0 || slots > 60000000) { return; }
+    let mem: *u8 = ar_alloc(s, slots * 8 + 16);
+    let cov: *i32 = (mem as *i32);
+    let dif: *i32 = ((mem + o_dif * 8) as *i32);
+    let xs: *f64 = ((mem + o_xs * 8) as *f64);
+    let dirs: *i32 = ((mem + o_ds * 8) as *i32);
+    let bk: *i32 = ((mem + o_bk * 8) as *i32);
+    let nk: *i32 = ((mem + o_nk * 8) as *i32);
+    let af: *f64 = ((mem + o_af * 8) as *f64);
+    let ai: *i32 = ((mem + o_ai * 8) as *i32);
+    // Sample positions are exact doubles: bbox_y0 and row are integers and
+    // (2*sr+1)/32 is dyadic, so sy0 is exactly the value the sub-scanline loop
+    // below recomputes for row 0, sub-scanline 0.
+    let yb: f64 = (bbox_y0 as f64);
+    let sy0: f64 = yb + 0.5 / (SUB as f64);
+    let rr: i32 = 0;
+    while (rr < bh) { bk[rr] = -1; rr = rr + 1; }
+
+    // ---- bucket the edges ----------------------------------------------------
+    // sy(row,sr) = yb + row + (2*sr+1)/32, so with m = row*32 + sr*2 the test
+    // "sy >= ymin" is "m >= 32*(ymin - yb) - 1", and the first pixel row whose
+    // last sub-scanline (offset 30) reaches that m is ceil((m-30)/32). One
+    // sub-scanline of slack is subtracted: an edge may be activated early and
+    // then filtered by the exact test, but never the other way round.
+    let e: i32 = 0;
+    while (e < n) {
+        let ay: f64 = p.ey0[e];
+        let by2: f64 = p.ey1[e];
+        if (ay == by2) { e = e + 1; continue; }        // horizontal: never counts
+        let lo: f64 = ay;
+        let hi: f64 = by2;
+        if (by2 < ay) { lo = by2; hi = ay; }
+        if (hi <= sy0) { e = e + 1; continue; }        // below every sample line
+        let lv: i32 = path_ceil_i((32.0 * (lo - yb)) - 1.0) - 1;
+        let er: i32 = path_ceil32(lv - 30);
+        if (er < 0) { er = 0; }                        // live from row 0
+        if (er >= bh) { e = e + 1; continue; }         // above every sample line
+        nk[e] = bk[er];
+        bk[er] = e;
+        e = e + 1;
+    }
+
+    let cr: i32 = rgb_r(rgb);
+    let cg: i32 = rgb_g(rgb);
+    let cb: i32 = rgb_b(rgb);
+    let sr: *i32 = s.srgb;
+    let lr: i32 = sr[cr];
+    let lg: i32 = sr[cg];
+    let lb: i32 = sr[cb];
+    let enc: *u8 = s.enc;
+    let nact: i32 = 0;
+    let ndead: i32 = 0;
+    // cov and dif start the call all zero; each row composites and clears the
+    // entries it touched, so this one pass is the only zeroing the call does.
+    let zc: i32 = 0;
+    while (zc < bw + 2) { cov[zc] = 0; dif[zc] = 0; zc = zc + 1; }
+    let row: i32 = 0;
+    while (row < bh) {
+        // ---- merge this row's bucket into the active edge table, keeping it
+        // sorted by edge index: insert at the sorted position, tail shifted up.
+        // Insertions happen once per edge, so the shift is O(active) at worst
+        // and stops after one slot in practice.
+        let head: i32 = bk[row];
+        while (head >= 0) {
+            let ax: f64 = p.ex0[head];
+            let ay: f64 = p.ey0[head];
+            let bx2: f64 = p.ex1[head];
+            let by2: f64 = p.ey1[head];
+            let lo: f64 = ay;
+            let hi: f64 = by2;
+            if (by2 < ay) { lo = by2; hi = ay; }
+            let dir: i32 = -1;
+            if (by2 > ay) { dir = 1; }
+            let ins: i32 = nact;
+            while (ins > 0) {
+                let j: i32 = (ins - 1) * AEI;
+                if (ai[j + 1] < head) { break; }        // insert after this one
+                ae_up(af, ai, ins - 1, ins);
+                ins = ins - 1;
+            }
+            let f6: i32 = ins * AEF;
+            af[f6] = ax; af[f6 + 1] = ay; af[f6 + 2] = bx2; af[f6 + 3] = by2;
+            af[f6 + 4] = lo; af[f6 + 5] = hi;
+            let i2: i32 = ins * AEI;
+            ai[i2] = dir;
+            ai[i2 + 1] = head;
+            nact = nact + 1;
+            head = nk[head];
+        }
+        // ---- is any entry live in this row? A row no entry can cover has
+        // nothing to accumulate and nothing to composite.
+        let k: i32 = 0;
+        let nliv: i32 = 0;
+        while (k < nact) {
+            let f6: i32 = k * AEF;
+            if (sy0 < af[f6 + 5]) { nliv = nliv + 1; }   // not yet expired
+            k = k + 1;
+        }
+        if (nliv == 0) { row = row + 1; continue; }
+        // touched range of cov/dif this row: every write lands in [rmin, rmax].
+        // cov and dif are all zero on entry (zeroed once per call below) and the
+        // composite pass clears every entry it reads, so no per-row zeroing.
+        let rmin: i32 = bw;
+        let rmax: i32 = -1;
+
+        let srow: i32 = 0;
+        // row base, then the sub-scanline offset (2*srow+1)/32: both are exact
+        // dyadic values, so this is the same double as the divide it replaces.
+        let yrow: f64 = (bbox_y0 as f64) + (row as f64);
+        while (srow < SUB) {
+            let sy: f64 = yrow + ((2 * srow + 1) as f64) * 0.03125;
+            // ---- walk the active table: collect this sub-scanline's crossings.
+            // Every entry is visited in edge-index order, which is the order the
+            // old full scan visited edges in, so the crossings come out in the
+            // same order and the stable insertion sort needs no tie-break key.
+            let nc: i32 = 0;
+            let k2: i32 = 0;
+            while (k2 < nact) {
+                let f6: i32 = k2 * AEF;
+                let ay0: f64 = af[f6 + 1];
+                let ay1: f64 = af[f6 + 3];
+                let hi: f64 = af[f6 + 5];
+                if (sy >= af[f6 + 4] && sy < hi) {
+                    let t: f64 = (sy - ay0) / (ay1 - ay0);
+                    let ax: f64 = af[f6];
+                    let bx2: f64 = af[f6 + 2];
+                    xs[nc] = ax + (bx2 - ax) * t;
+                    dirs[nc] = ai[k2 * AEI];
+                    nc = nc + 1;
+                } else {
+                    if (sy >= hi) { ndead = ndead + 1; }
+                }
+                k2 = k2 + 1;
+            }
+            if (st != 0) { s.pc_edge = s.pc_edge + (nact as i64); }
+            // insertion sort by x (nc is small per scanline)
+            let a: i32 = 1;
+            while (a < nc) {
+                let vx: f64 = xs[a];
+                let vd: i32 = dirs[a];
+                let b: i32 = a - 1;
+                while (b >= 0 && xs[b] > vx) {
+                    xs[b + 1] = xs[b]; dirs[b + 1] = dirs[b];
+                    b = b - 1;
+                }
+                xs[b + 1] = vx; dirs[b + 1] = vd;
+                a = a + 1;
+            }
+            // walk crossings with winding; span opens at 0 and closes on return to 0
+            let wind: i32 = 0;
+            let span_start: f64 = 0.0;
+            let k3: i32 = 0;
+            while (k3 < nc) {
+                if (wind == 0) {
+                    span_start = xs[k3];
+                    wind = wind + dirs[k3];
+                } else {
+                    wind = wind + dirs[k3];
+                    if (wind == 0) {
+                        let xa: f64 = span_start - (bbox_x0 as f64);
+                        let xb: f64 = xs[k3] - (bbox_x0 as f64);
+                        // the box may start inside the path (clip rebase), so a span can
+                        // begin left of it. Clamp to the box's whole-pixel edges: `as i32`
+                        // truncates toward zero, which would over-count a negative start.
+                        if (xa < 0.0) { xa = 0.0; }
+                        if (xb > (bw as f64)) { xb = bw as f64; }
+                        if (xb > xa) {
+                            let ia: i32 = xa as i32;
+                            let ib: i32 = xb as i32;
+                            let fa: f64 = xa - (ia as f64);
+                            let fb: f64 = xb - (ib as f64);
+                            if (ia == ib) {
+                                let c1: i32 = ((xb - xa) * 255.0) as i32;
+                                if (ia >= 0 && ia < bw) {
+                                    cov[ia] = cov[ia] + c1;
+                                    if (ia < rmin) { rmin = ia; }
+                                    if (ia > rmax) { rmax = ia; }
+                                }
+                            } else {
+                                if (ia >= 0 && ia < bw) {
+                                    let c2: i32 = ((1.0 - fa) * 255.0) as i32;
+                                    cov[ia] = cov[ia] + c2;
+                                    if (ia < rmin) { rmin = ia; }
+                                    if (ia > rmax) { rmax = ia; }
+                                }
+                                let xi: i32 = ia + 1;
+                                let lo2: i32 = xi;
+                                if (lo2 < 0) { lo2 = 0; }
+                                let hi2: i32 = ib;
+                                if (hi2 > bw) { hi2 = bw; }
+                                if (lo2 < hi2) {
+                                    dif[lo2] = dif[lo2] + 255;
+                                    dif[hi2] = dif[hi2] - 255;
+                                    if (lo2 < rmin) { rmin = lo2; }
+                                    if (hi2 > rmax) { rmax = hi2; }
+                                }
+                                if (ib >= 0 && ib < bw) {
+                                    let c3: i32 = (fb * 255.0) as i32;
+                                    cov[ib] = cov[ib] + c3;
+                                    if (ib < rmin) { rmin = ib; }
+                                    if (ib > rmax) { rmax = ib; }
+                                }
+                            }
+                        }
+                    }
+                }
+                k3 = k3 + 1;
+            }
+            srow = srow + 1;
+            // ---- lazy compaction, order preserving: an expired entry is a
+            // tombstone (never swap-with-last: that scrambles the table and the
+            // insertion sort loses its nearly sorted input). Once a quarter of
+            // the table is dead it is compacted in one O(nact) pass.
+            if (ndead > 0 && ndead * 4 >= nact) {
+                let w: i32 = 0;
+                let k4: i32 = 0;
+                while (k4 < nact) {
+                    let f6: i32 = k4 * AEF;
+                    if (af[f6 + 5] <= sy) { k4 = k4 + 1; continue; }
+                    if (k4 != w) { ae_up(af, ai, k4, w); }
+                    w = w + 1;
+                    k4 = k4 + 1;
+                }
+                nact = w;
+                ndead = 0;
+            }
+        }
+        // composite the row: only [z0, z1) can be non-zero. This is blend()'s
+        // own arithmetic with the colour bytes and the decoded linear source
+        // hoisted out of the loop, and rows that lie entirely inside the
+        // surface skip the per-pixel call and bounds test — the bytes written
+        // are the ones blend() would have written.
+        let py: i32 = bbox_y0 + row;
+        let inrow: i32 = 0;
+        if (py >= 0 && py < s.h && bbox_x0 + rmin >= 0 && bbox_x0 + rmax < s.w) { inrow = 1; }
+        // only derived when the row is inside the surface, so a wild bbox cannot
+        // overflow the index arithmetic (blend() only ever formed it in range)
+        let base: i32 = 0;
+        if (inrow == 1) { base = (py * s.w + bbox_x0) * 3; }
+        // running sum of the range adds: run(x) = sum of dif[k] for k <= x, so
+        // cov(x) + run(x) is the coverage the per-span loop used to build. The
+        // sum starts at rmin, below which nothing was written this row, and each
+        // entry is cleared as it is read so the arrays are zero for the next row.
+        let run: i32 = 0;
+        let x: i32 = rmin;
+        while (x <= rmax) {
+            run = run + dif[x];
+            let c: i32 = cov[x] + run;
+            dif[x] = 0;
+            cov[x] = 0;
+            if (c > 0) {
+                if (st != 0) { s.pc_px = s.pc_px + 1; }
+                let aa: i32 = clampi((c * alpha) / (SUB * 255), 0, 255);
+                if (aa > 0) {
+                    if (inrow == 1) {
+                        // the counters blend() would have bumped, so the reporting
+                        // tools still see one blend per composited pixel
+                        if (st != 0) {
+                            s.pc_blend = s.pc_blend + 1;
+                            if (aa >= 255) { s.pc_blend_opaque = s.pc_blend_opaque + 1; }
+                            else { s.pc_blend_alpha = s.pc_blend_alpha + 1; }
+                        }
+                        let i: i32 = base + x * 3;
+                        if (aa >= 255) {
+                            s.px[i] = cr as u8; s.px[i + 1] = cg as u8; s.px[i + 2] = cb as u8;
+                        } else {
+                            let inv: i32 = 255 - aa;
+                            let dr: i32 = (sr[s.px[i] as i32] * inv + lr * aa) / 255;
+                            let dg: i32 = (sr[s.px[i + 1] as i32] * inv + lg * aa) / 255;
+                            let db: i32 = (sr[s.px[i + 2] as i32] * inv + lb * aa) / 255;
+                            s.px[i] = enc[dr];
+                            s.px[i + 1] = enc[dg];
+                            s.px[i + 2] = enc[db];
+                        }
+                    } else {
+                        blend(s, bbox_x0 + x, py, cr, cg, cb, aa);
+                    }
+                }
+            }
+            x = x + 1;
+        }
+        row = row + 1;
+    }
+}
+
+
+// ------------------------------------------------------------------- stroke --
+// Polyline stroke as round-capped, round-joined quads + joint discs.
+fn stroke_polyline(s: *Surface, pts: *f64, count: i32, width: f64, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    if (count < 2) { return; }
+    let st: i32 = s.pc_on;
+    let half: f64 = width * 0.5;
+
+    // bbox from the points first. A stroke whose box misses the clip is culled
+    // before any of its quads or joints are built; path_fill clips the same box.
+    let minx: f64 = pts[0];
+    let maxx: f64 = pts[0];
+    let miny: f64 = pts[1];
+    let maxy: f64 = pts[1];
+    let m: i32 = 0;
+    while (m < count) {
+        if (pts[m * 2] < minx) { minx = pts[m * 2]; }
+        if (pts[m * 2] > maxx) { maxx = pts[m * 2]; }
+        if (pts[m * 2 + 1] < miny) { miny = pts[m * 2 + 1]; }
+        if (pts[m * 2 + 1] > maxy) { maxy = pts[m * 2 + 1]; }
+        m = m + 1;
+    }
+    let bx: i32 = (minx - half - 2.0) as i32;
+    let by: i32 = (miny - half - 2.0) as i32;
+    let bw: i32 = (maxx - minx + width + 4.0) as i32;
+    let bh: i32 = (maxy - miny + width + 4.0) as i32;
+    if (bx + bw <= s.clx0 || bx >= s.clx1 || by + bh <= s.cly0 || by >= s.cly1) { return; }
+
+    let p: PathBuf = path_make_on(s, count * 40 + 64);
+    let i: i32 = 0;
+    while (i < count - 1) {
+        let x0: f64 = pts[i * 2]; let y0: f64 = pts[i * 2 + 1];
+        let x1: f64 = pts[(i + 1) * 2]; let y1: f64 = pts[(i + 1) * 2 + 1];
+        let dx: f64 = x1 - x0; let dy: f64 = y1 - y0;
+        let l2: f64 = dx * dx + dy * dy;
+        if (st != 0) { pc_sqrt(s, l2); }
+        let len: f64 = f64_sqrt(l2);
+        if (len > 0.0001) {
+            let nx: f64 = -dy / len * half;
+            let ny: f64 = dx / len * half;
+            // overlap each quad by half a pixel so abutting AA edges cannot seam
+            let ex: f64 = dx / len * 0.5;
+            let ey: f64 = dy / len * 0.5;
+            // wound the same way as the joint discs below: under nonzero
+            // winding, opposite orientations cancel and punch holes at caps
+            path_line(&p, x0 + nx - ex, y0 + ny - ey, x0 - nx - ex, y0 - ny - ey);
+            path_line(&p, x0 - nx - ex, y0 - ny - ey, x1 - nx + ex, y1 - ny + ey);
+            path_line(&p, x1 - nx + ex, y1 - ny + ey, x1 + nx + ex, y1 + ny + ey);
+            path_line(&p, x1 + nx + ex, y1 + ny + ey, x0 + nx - ex, y0 + ny - ey);
+        }
+        i = i + 1;
+    }
+
+    // round joints and caps as polygons in the same path. The 16-gon's unit
+    // vertices are the same for every joint, so the 17 cos/sin pairs are
+    // evaluated once here (same arguments, same functions: the same doubles)
+    // instead of 64 trig calls per joint.
+    let cu: *f64 = (ar_alloc(s, 17 * 8 + 64) as *f64);
+    let su: *f64 = (ar_alloc(s, 17 * 8 + 64) as *f64);
+    let q: i32 = 0;
+    while (q <= 16) {
+        let aq: f64 = (q as f64) / 16.0 * 6.283185307179586;
+        cu[q] = fcos(aq);
+        su[q] = fsin(aq);
+        q = q + 1;
+    }
+    let j: i32 = 0;
+    while (j < count) {
+        let cx: f64 = pts[j * 2];
+        let cy: f64 = pts[j * 2 + 1];
+        let k: i32 = 0;
+        while (k < 16) {
+            path_line(&p, cx + half * cu[k], cy + half * su[k],
+                      cx + half * cu[k + 1], cy + half * su[k + 1]);
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+
+    path_fill(s, &p, rgb, alpha, bx, by, bw, bh);
+}
+
+fn fill_disc(s: *Surface, cx: f64, cy: f64, r: f64, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    let st: i32 = s.pc_on;
+    let x0: i32 = (cx - r - 1.0) as i32;
+    let y0: i32 = (cy - r - 1.0) as i32;
+    let x1: i32 = (cx + r + 1.0) as i32;
+    let y1: i32 = (cy + r + 1.0) as i32;
+    // clip cull: the loops visit only the disc's box inside the clip (inclusive bounds)
+    let ya: i32 = cl_max(y0, s.cly0);
+    let yb: i32 = cl_min(y1, s.cly1 - 1);
+    let xa: i32 = cl_max(x0, s.clx0);
+    let xb: i32 = cl_min(x1, s.clx1 - 1);
+    let y: i32 = ya;
+    while (y <= yb) {
+        let x: i32 = xa;
+        while (x <= xb) {
+            let dx: f64 = (x as f64) + 0.5 - cx;
+            let dy: f64 = (y as f64) + 0.5 - cy;
+            let d2: f64 = dx * dx + dy * dy;
+            if (st != 0) { pc_sqrt(s, d2); }
+            let d: f64 = f64_sqrt(d2);
+            let cov: f64 = f64_min(1.0, f64_max(0.0, r - d + 0.5));
+            if (cov > 0.004) {
+                blend(s, x, y, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), (cov * (alpha as f64)) as i32);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn fsin(x: f64) f64 {
+    // wrap into [-pi, pi] with truncation-safe reduction
+    let two_pi: f64 = 6.283185307179586;
+    let t: f64 = x;
+    let k: i32 = (t / two_pi) as i32;
+    let mut_out: f64 = t - (k as f64) * two_pi;
+    if (mut_out > 3.14159265358979) { mut_out = mut_out - two_pi; }
+    if (mut_out < -3.14159265358979) { mut_out = mut_out + two_pi; }
+    let t2: f64 = mut_out * mut_out;
+    return mut_out * (1.0 - t2 / 6.0 + t2 * t2 / 120.0 - t2 * t2 * t2 / 5040.0
+        + t2 * t2 * t2 * t2 / 362880.0);
+}
+
+fn fcos(x: f64) f64 { return fsin(x + 1.5707963267948966); }
+
+// ------------------------------------------------------- waveguide ribbons --
+// Filled tapered ribbon along a polyline: left edge forward, right edge
+// backward, one closed polygon through the AA path filler. Width tapers
+// w0 -> w1 along the polyline; joints use neighbour-averaged normals.
+// Ends are butt caps: the two edge crossings per scanline pair up, so the
+// region fills without needing explicit cap edges.
+fn ribbon_fill(s: *Surface, pts: *f64, count: i32, w0: f64, w1: f64,
+               rgb: i32, alpha: i32) void {
+    if (count < 2) { return; }
+    let st: i32 = s.pc_on;
+    // the ribbon's box first (the same box path_fill is given): a ribbon that
+    // misses the clip is culled before any normal or edge is built
+    let minx: f64 = pts[0]; let maxx: f64 = pts[0];
+    let miny: f64 = pts[1]; let maxy: f64 = pts[1];
+    let m: i32 = 0;
+    while (m < count) {
+        if (pts[m * 2] < minx) { minx = pts[m * 2]; }
+        if (pts[m * 2] > maxx) { maxx = pts[m * 2]; }
+        if (pts[m * 2 + 1] < miny) { miny = pts[m * 2 + 1]; }
+        if (pts[m * 2 + 1] > maxy) { maxy = pts[m * 2 + 1]; }
+        m = m + 1;
+    }
+    let bx2: i32 = (minx - w0 - 2.0) as i32;
+    let by2: i32 = (miny - w0 - 2.0) as i32;
+    let bw2: i32 = (maxx - minx + w0 + w1 + 4.0) as i32;
+    let bh2: i32 = (maxy - miny + w0 + w1 + 4.0) as i32;
+    if (bx2 + bw2 <= s.clx0 || bx2 >= s.clx1 || by2 + bh2 <= s.cly0 || by2 >= s.cly1) { return; }
+
+    // the normal arrays are live across the path build below, so the arena is
+    // rewound HERE (first allocation of the primitive) and the path buffer is
+    // taken without a second rewind.
+    arena_reset(&s.ar);
+    let nx: *f64 = (ar_alloc(s, count * 8 + 64) as *f64);
+    let ny: *f64 = (ar_alloc(s, count * 8 + 64) as *f64);
+    if (st != 0) { s.pc_alloc = s.pc_alloc + 2; }
+    let i: i32 = 0;
+    while (i < count) {
+        let mut_ax: f64 = 0.0;
+        let mut_ay: f64 = 1.0;
+        if (i == 0) {
+            mut_ax = pts[2] - pts[0]; mut_ay = pts[3] - pts[1];
+        } else if (i == count - 1) {
+            let k: i32 = (count - 2) * 2;
+            mut_ax = pts[i * 2] - pts[k]; mut_ay = pts[i * 2 + 1] - pts[k + 1];
+        } else {
+            mut_ax = pts[(i + 1) * 2] - pts[(i - 1) * 2];
+            mut_ay = pts[(i + 1) * 2 + 1] - pts[(i - 1) * 2 + 1];
+        }
+        let al2: f64 = mut_ax * mut_ax + mut_ay * mut_ay;
+        if (st != 0) { pc_sqrt(s, al2); }
+        let al: f64 = f64_sqrt(al2);
+        if (al < 0.0001) { nx[i] = 0.0; ny[i] = 1.0; }
+        else { nx[i] = -mut_ay / al; ny[i] = mut_ax / al; }
+        i = i + 1;
+    }
+    let p: PathBuf = path_make_on_keep(s, count * 4 + 64);
+    let j: i32 = 1;
+    while (j < count) {
+        let f1: f64 = ((j - 1) as f64) / ((count - 1) as f64);
+        let f2: f64 = (j as f64) / ((count - 1) as f64);
+        let h1: f64 = (w0 + (w1 - w0) * f1) * 0.5;
+        let h2: f64 = (w0 + (w1 - w0) * f2) * 0.5;
+        path_line(&p, pts[(j - 1) * 2] + nx[j - 1] * h1, pts[(j - 1) * 2 + 1] + ny[j - 1] * h1,
+                     pts[j * 2] + nx[j] * h2, pts[j * 2 + 1] + ny[j] * h2);
+        j = j + 1;
+    }
+    j = count - 1;
+    while (j > 0) {
+        let f1: f64 = ((j - 1) as f64) / ((count - 1) as f64);
+        let f2: f64 = (j as f64) / ((count - 1) as f64);
+        let h1: f64 = (w0 + (w1 - w0) * f1) * 0.5;
+        let h2: f64 = (w0 + (w1 - w0) * f2) * 0.5;
+        path_line(&p, pts[j * 2] - nx[j] * h2, pts[j * 2 + 1] - ny[j] * h2,
+                     pts[(j - 1) * 2] - nx[j - 1] * h1, pts[(j - 1) * 2 + 1] - ny[j - 1] * h1);
+        j = j - 1;
+    }
+    // explicit end caps so the polygon is closed: right0 -> left0, leftN -> rightN
+    let h0: f64 = w0 * 0.5;
+    path_line(&p, pts[0] - nx[0] * h0, pts[1] - ny[0] * h0, pts[0] + nx[0] * h0, pts[1] + ny[0] * h0);
+    let hn: f64 = w1 * 0.5;
+    let kn: i32 = (count - 1) * 2;
+    path_line(&p, pts[kn] + nx[count - 1] * hn, pts[kn + 1] + ny[count - 1] * hn,
+                 pts[kn] - nx[count - 1] * hn, pts[kn + 1] - ny[count - 1] * hn);
+    path_fill(s, &p, rgb, alpha, bx2, by2, bw2, bh2);
+    // nx/ny came from the frame arena, so there is nothing to free: the next
+    // outer primitive rewinds them (see arena.zag).
+}

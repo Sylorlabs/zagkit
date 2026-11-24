@@ -1,0 +1,1140 @@
+@import("../std/rt.zag")
+@import("hex.zag")
+@import("raster.zag")
+
+// ============================================================================
+//  font.zag — TrueType reader + text rasterizer (native, no FreeType).
+//
+//  Scope (per the type review): head, hhea, maxp, hmtx, cmap 4/12, loca,
+//  glyf simple+composite, kern format 0, OS/2 typo metrics. Static fonts only.
+// ============================================================================
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+extern fn _zag_free(ptr: *i8) void;
+extern fn _zag_slice_ptr(s: []u8) *i8;
+
+struct Face {
+    data: []u8,
+    upem: i32,
+    loca_long: i32,
+    num_glyphs: i32,
+    n_hmetrics: i32,
+    ascender: i32,
+    descender: i32,
+    line_gap: i32,
+    cap_height: i32,
+    x_height: i32,
+    t_hea: i32,
+    t_hhea: i32,
+    t_maxp: i32,
+    t_hmtx: i32,
+    t_cmap: i32,
+    t_loca: i32,
+    t_glyf: i32,
+    t_kern: i32,
+    cmap_sub: i32,
+    cmap_fmt: i32,
+    // reusable per-face scratch (text outline, glyph decode, coverage)
+    tmp: *Outline,
+    dcap: i32,
+    dfx: *u8,
+    dxs: *f64,
+    dys: *f64,
+    gs: *GlyphScratch,
+    gw: i32,
+    ge: i32,
+    gc: *GlyphCache
+}
+
+fn u8at(f: *Face, o: i32) i32 { return f.data[o] as i32; }
+
+fn u16at(f: *Face, o: i32) i32 {
+    return (f.data[o] as i32) * 256 + (f.data[o + 1] as i32);
+}
+
+fn i16at(f: *Face, o: i32) i32 {
+    let v: i32 = u16at(f, o);
+    if (v >= 32768) { return v - 65536; }
+    return v;
+}
+
+fn u32at(f: *Face, o: i32) i32 {
+    return u16at(f, o) * 65536 + u16at(f, o + 2);
+}
+
+fn tag_of(f: *Face, o: i32) i32 {
+    return u32at(f, o);
+}
+
+fn tag4(a: i32, b: i32, c: i32, d: i32) i32 {
+    return a * 16777216 + b * 65536 + c * 256 + d;
+}
+
+fn find_table(f: *Face, tag: i32) i32 {
+    let n: i32 = u16at(f, 4);
+    let i: i32 = 0;
+    while (i < n) {
+        let rec: i32 = 12 + i * 16;
+        if (tag_of(f, rec) == tag) { return u32at(f, rec + 8); }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn face_open(path: []u8) Face {
+    let bytes: []u8 = _zag_read_file(path);
+    let f: Face = Face{
+        .data = bytes, .upem = 2048, .loca_long = 1, .num_glyphs = 0, .n_hmetrics = 0,
+        .ascender = 0, .descender = 0, .line_gap = 0, .cap_height = 0, .x_height = 0,
+        .t_hea = -1, .t_hhea = -1, .t_maxp = -1, .t_hmtx = -1, .t_cmap = -1,
+        .t_loca = -1, .t_glyf = -1, .t_kern = -1, .cmap_sub = -1, .cmap_fmt = 0,
+        .tmp = outline_new(8192), .dcap = 0, .dfx = (_zag_malloc(8) as *u8),
+        .dxs = (_zag_malloc(8) as *f64), .dys = (_zag_malloc(8) as *f64),
+        .gs = scratch_new(64, 64), .gw = 64, .ge = 64,
+        .gc = glyph_cache_new()
+    };
+    f.t_hea = find_table(&f, tag4(104, 101, 97, 100));      // head
+    f.t_hhea = find_table(&f, tag4(104, 104, 101, 97));     // hhea
+    f.t_maxp = find_table(&f, tag4(109, 97, 120, 112));     // maxp
+    f.t_hmtx = find_table(&f, tag4(104, 109, 116, 120));    // hmtx
+    f.t_cmap = find_table(&f, tag4(99, 109, 97, 112));      // cmap
+    f.t_loca = find_table(&f, tag4(108, 111, 99, 97));      // loca
+    f.t_glyf = find_table(&f, tag4(103, 108, 121, 102));    // glyf
+    f.t_kern = find_table(&f, tag4(107, 101, 114, 110));    // kern
+    let os2: i32 = find_table(&f, tag4(79, 83, 47, 50));    // OS/2
+
+    if (f.t_hea >= 0) {
+        f.upem = u16at(&f, f.t_hea + 18);
+        f.loca_long = i16at(&f, f.t_hea + 50);
+    }
+    if (f.t_hhea >= 0) {
+        f.ascender = i16at(&f, f.t_hhea + 4);
+        f.descender = i16at(&f, f.t_hhea + 6);
+        f.line_gap = i16at(&f, f.t_hhea + 8);
+        f.n_hmetrics = u16at(&f, f.t_hhea + 34);
+    }
+    if (f.t_maxp >= 0) { f.num_glyphs = u16at(&f, f.t_maxp + 4); }
+    if (os2 >= 0) {
+        let fs: i32 = u16at(&f, os2 + 62);
+        if ((fs & 128) != 0) {
+            // typo metrics are authoritative when USE_TYPO_METRICS is set
+            f.ascender = i16at(&f, os2 + 68);
+            f.descender = i16at(&f, os2 + 70);
+            f.line_gap = i16at(&f, os2 + 72);
+        }
+        let ver: i32 = u16at(&f, os2);
+        if (ver >= 2) {
+            f.x_height = i16at(&f, os2 + 86);
+            f.cap_height = i16at(&f, os2 + 88);
+        }
+    }
+    cmap_select(&f);
+    return f;
+}
+
+fn cmap_select(f: *Face) void {
+    if (f.t_cmap < 0) { return; }
+    let n: i32 = u16at(f, f.t_cmap + 2);
+    let i: i32 = 0;
+    let best: i32 = -1;
+    let best_score: i32 = -1;
+    while (i < n) {
+        let rec: i32 = f.t_cmap + 4 + i * 8;
+        let plat: i32 = u16at(f, rec);
+        let enc: i32 = u16at(f, rec + 2);
+        let off: i32 = f.t_cmap + u32at(f, rec + 4);
+        let fmt: i32 = u16at(f, off);
+        let score: i32 = 0;
+        if (plat == 3 && enc == 10 && fmt == 12) { score = 100; }
+        else if (plat == 3 && enc == 1 && fmt == 4) { score = 80; }
+        else if (plat == 0 && fmt == 4) { score = 60; }
+        else if (fmt == 4) { score = 40; }
+        else if (fmt == 12) { score = 50; }
+        if (score > best_score) { best_score = score; best = off; }
+        i = i + 1;
+    }
+    if (best >= 0) {
+        f.cmap_sub = best;
+        f.cmap_fmt = u16at(f, best);
+    }
+}
+
+fn glyph_index(f: *Face, code: i32) i32 {
+    if (f.cmap_sub < 0) { return 0; }
+    if (f.cmap_fmt == 12) { return glyph_index_12(f, code); }
+    return glyph_index_4(f, code);
+}
+
+fn glyph_index_12(f: *Face, code: i32) i32 {
+    let base: i32 = f.cmap_sub;
+    let n: i32 = u32at(f, base + 12);
+    let i: i32 = 0;
+    while (i < n) {
+        let g: i32 = base + 16 + i * 12;
+        let s: i32 = u32at(f, g);
+        let e: i32 = u32at(f, g + 4);
+        if (code >= s && code <= e) { return u32at(f, g + 8) + (code - s); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn glyph_index_4(f: *Face, code: i32) i32 {
+    let base: i32 = f.cmap_sub;
+    let seg_x2: i32 = u16at(f, base + 6);
+    let segs: i32 = seg_x2 / 2;
+    let end_base: i32 = base + 14;
+    let start_base: i32 = end_base + seg_x2 + 2;
+    let delta_base: i32 = start_base + seg_x2;
+    let range_base: i32 = delta_base + seg_x2;
+
+    let i: i32 = 0;
+    while (i < segs) {
+        let end_c: i32 = u16at(f, end_base + i * 2);
+        if (code > end_c) { i = i + 1; continue; }
+        let start_c: i32 = u16at(f, start_base + i * 2);
+        if (code < start_c) { return 0; }
+        let delta: i32 = i16at(f, delta_base + i * 2);
+        let ro: i32 = u16at(f, range_base + i * 2);
+        if (ro == 0) {
+            let g0: i32 = (code + delta) & 65535;
+            return g0;
+        }
+        // idRangeOffset is relative to its own slot
+        let slot: i32 = range_base + i * 2;
+        let gaddr: i32 = slot + ro + (code - start_c) * 2;
+        let g1: i32 = u16at(f, gaddr);
+        if (g1 == 0) { return 0; }
+        let g2: i32 = (g1 + delta) & 65535;
+        return g2;
+    }
+    return 0;
+}
+
+fn advance_of(f: *Face, gid: i32) i32 {
+    if (f.t_hmtx < 0 || f.n_hmetrics <= 0) { return f.upem / 2; }
+    let i: i32 = gid;
+    if (i >= f.n_hmetrics) { i = f.n_hmetrics - 1; }
+    return u16at(f, f.t_hmtx + i * 4);
+}
+
+fn glyph_offset(f: *Face, gid: i32) i32 {
+    if (f.t_loca < 0) { return -1; }
+    if (f.loca_long != 0) { return u32at(f, f.t_loca + gid * 4); }
+    return u16at(f, f.t_loca + gid * 2) * 2;
+}
+
+// ---------------------------------------------------------------- contours --
+// One flat float array: [nContours, then per contour: nPoints, then x,y pairs]
+struct Outline {
+    v: *f64,
+    n: i32,
+    cap: i32
+}
+
+fn outline_new(cap: i32) *Outline {
+    let o: *Outline = (_zag_malloc(@sizeOf[Outline]()) as *Outline);
+    o.v = (_zag_malloc(cap * 8 + 64) as *f64);
+    o.n = 0;
+    o.cap = cap;
+    return o;
+}
+
+fn outline_reset(o: *Outline) void { o.n = 0; }
+
+fn outline_push(o: *Outline, x: f64, y: f64) void {
+    if (o.n + 2 > o.cap) { return; }
+    o.v[o.n] = x;
+    o.v[o.n + 1] = y;
+    o.n = o.n + 2;
+}
+
+// decode one glyph into `o` (device-space relative, scaled by `scale`, baseline at 0)
+fn glyph_outline(f: *Face, gid: i32, scale: f64, o: *Outline, depth: i32) void {
+    if (depth > 6 || gid < 0 || gid >= f.num_glyphs) { return; }
+    let off: i32 = glyph_offset(f, gid);
+    if (off < 0) { return; }
+    let g: i32 = f.t_glyf + off;
+    let nc: i32 = i16at(f, g);
+    if (nc >= 0) { simple_glyph(f, g, nc, scale, o); return; }
+    composite_glyph(f, g, scale, o, depth);
+}
+
+fn simple_glyph(f: *Face, g: i32, nc: i32, scale: f64, o: *Outline) void {
+    if (nc == 0) { return; }
+    let end_pts: i32 = g + 10;
+    let npts: i32 = u16at(f, end_pts + (nc - 1) * 2) + 1;
+    let instr_len: i32 = u16at(f, end_pts + nc * 2);
+    let flags_at: i32 = end_pts + nc * 2 + 2 + instr_len;
+
+    // flags (with repeat), then x deltas, then y deltas
+    if (npts > f.dcap) {
+        _zag_free(f.dfx as *i8); _zag_free(f.dxs as *i8); _zag_free(f.dys as *i8);
+        f.dcap = npts + 64;
+        f.dfx = (_zag_malloc(f.dcap) as *u8);
+        f.dxs = (_zag_malloc(f.dcap * 8 + 8) as *f64);
+        f.dys = (_zag_malloc(f.dcap * 8 + 8) as *f64);
+    }
+    let fx: *u8 = f.dfx;
+    let p: i32 = flags_at;
+    let i: i32 = 0;
+    while (i < npts) {
+        let fl: i32 = u8at(f, p);
+        p = p + 1;
+        fx[i] = fl as u8;
+        let rep: i32 = fl & 8;
+        if (rep != 0) {
+            let cnt: i32 = u8at(f, p);
+            p = p + 1;
+            let k: i32 = 0;
+            while (k < cnt && i + 1 < npts) {
+                i = i + 1;
+                fx[i] = fl as u8;
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    let xs: *f64 = f.dxs;
+    let ys: *f64 = f.dys;
+    let xv: i32 = 0;
+    i = 0;
+    while (i < npts) {
+        let fl: i32 = fx[i] as i32;
+        if ((fl & 2) != 0) {
+            let d: i32 = u8at(f, p);
+            p = p + 1;
+            if ((fl & 16) == 0) { xv = xv - d; } else { xv = xv + d; }
+        } else if ((fl & 16) == 0) {
+            xv = xv + i16at(f, p);
+            p = p + 2;
+        }
+        xs[i] = (xv as f64) * scale;
+        i = i + 1;
+    }
+    let yv: i32 = 0;
+    i = 0;
+    while (i < npts) {
+        let fl: i32 = fx[i] as i32;
+        if ((fl & 4) != 0) {
+            let d: i32 = u8at(f, p);
+            p = p + 1;
+            if ((fl & 32) == 0) { yv = yv - d; } else { yv = yv + d; }
+        } else if ((fl & 32) == 0) {
+            yv = yv + i16at(f, p);
+            p = p + 2;
+        }
+        ys[i] = -(yv as f64) * scale;
+        i = i + 1;
+    }
+
+    // emit contours: on-curve flag is bit 0
+    let c: i32 = 0;
+    let start: i32 = 0;
+    while (c < nc) {
+        let endp: i32 = u16at(f, end_pts + c * 2);
+        emit_contour(f, fx, xs, ys, start, endp, o);
+        start = endp + 1;
+        c = c + 1;
+    }
+}
+
+// flatten one contour of quadratic segments into line edges
+fn emit_contour(f: *Face, fx: *u8, xs: *f64, ys: *f64, start: i32, endp: i32, o: *Outline) void {
+    let n: i32 = endp - start + 1;
+    if (n < 2) { return; }
+
+    // find a starting on-curve point (or synthesise the midpoint of two off-curve)
+    let first_on: i32 = -1;
+    let k: i32 = 0;
+    while (k < n) {
+        if ((fx[start + k] as i32 & 1) != 0) { first_on = k; break; }
+        k = k + 1;
+    }
+    let mut_sx: f64 = 0.0;
+    let mut_sy: f64 = 0.0;
+    if (first_on >= 0) {
+        mut_sx = xs[start + first_on];
+        mut_sy = ys[start + first_on];
+    } else {
+        let a: i32 = start;
+        let b: i32 = start + 1;
+        mut_sx = (xs[a] + xs[b]) * 0.5;
+        mut_sy = (ys[a] + ys[b]) * 0.5;
+    }
+
+    let mut_cx: f64 = mut_sx;
+    let mut_cy: f64 = mut_sy;
+    let steps: i32 = n + 1;
+    let mut_idx0: i32 = 0;
+    if (first_on >= 0) { mut_idx0 = first_on + 1; }
+    let mut_i: i32 = 0;
+    while (mut_i < steps) {
+        let pi: i32 = start + ((mut_idx0 + mut_i) % n);
+        let px: f64 = xs[pi];
+        let py: f64 = ys[pi];
+        let on: i32 = (fx[pi] as i32) & 1;
+        if (on != 0) {
+            o_push_line(o, mut_cx, mut_cy, px, py);
+            mut_cx = px;
+            mut_cy = py;
+        } else {
+            // quadratic: previous point -> this control -> next point
+            let ni: i32 = start + ((mut_idx0 + mut_i + 1) % n);
+            let nx: f64 = xs[ni];
+            let ny: f64 = ys[ni];
+            let n_on: i32 = (fx[ni] as i32) & 1;
+            let mut_ex: f64 = (px + nx) * 0.5;
+            if (n_on != 0) { mut_ex = nx; }
+            let mut_ey: f64 = (py + ny) * 0.5;
+            if (n_on != 0) { mut_ey = ny; }
+            quad_flatten(o, mut_cx, mut_cy, px, py, mut_ex, mut_ey);
+            mut_cx = mut_ex;
+            mut_cy = mut_ey;
+            mut_i = mut_i + 1;   // consumed the next point as the end point
+        }
+        mut_i = mut_i + 1;
+    }
+    // close the contour back to its start point
+    if (mut_cx != mut_sx || mut_cy != mut_sy) {
+        o_push_line(o, mut_cx, mut_cy, mut_sx, mut_sy);
+    }
+}
+
+fn quad_flatten(o: *Outline, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64) void {
+    // adaptive step count from the control-point deviation
+    let dx: f64 = x0 - 2.0 * cx + x1;
+    let dy: f64 = y0 - 2.0 * cy + y1;
+    let dev: f64 = f64_sqrt(dx * dx + dy * dy);
+    let mut_steps: i32 = (dev * 0.5) as i32;
+    if (mut_steps < 1) { mut_steps = 1; }
+    if (mut_steps > 12) { mut_steps = 12; }
+    let mut_px: f64 = x0;
+    let mut_py: f64 = y0;
+    let i: i32 = 1;
+    while (i <= mut_steps) {
+        let t: f64 = (i as f64) / (mut_steps as f64);
+        let it: f64 = 1.0 - t;
+        let qx: f64 = it * it * x0 + 2.0 * it * t * cx + t * t * x1;
+        let qy: f64 = it * it * y0 + 2.0 * it * t * cy + t * t * y1;
+        o_push_line(o, mut_px, mut_py, qx, qy);
+        mut_px = qx;
+        mut_py = qy;
+        i = i + 1;
+    }
+}
+
+fn composite_glyph(f: *Face, g: i32, scale: f64, o: *Outline, depth: i32) void {
+    let p: i32 = g + 10;
+    let mut_more: i32 = 1;
+    while (mut_more != 0) {
+        let flags: i32 = u16at(f, p);
+        let cgid: i32 = u16at(f, p + 2);
+        p = p + 4;
+        let mut_arg1: i32 = 0;
+        let mut_arg2: i32 = 0;
+        if ((flags & 1) != 0) {
+            mut_arg1 = i16at(f, p); mut_arg2 = i16at(f, p + 2); p = p + 4;
+        } else {
+            let a1: i32 = u8at(f, p);
+            let a2: i32 = u8at(f, p + 1);
+            mut_arg1 = a1;
+            mut_arg2 = a2;
+            if (a1 >= 128) { mut_arg1 = a1 - 256; }
+            if (a2 >= 128) { mut_arg2 = a2 - 256; }
+            p = p + 2;
+        }
+        let mut_scale: f64 = 1.0;
+        let mut_has_scale: i32 = 0;
+        if ((flags & 8) != 0) {
+            mut_scale = (i16at(f, p) as f64) / 16384.0;
+            mut_has_scale = 1;
+            p = p + 2;
+        } else if ((flags & 64) != 0) {
+            p = p + 4;
+        } else if ((flags & 128) != 0) {
+            p = p + 8;
+        }
+        // sub-glyph into a scratch outline, then translate by the offset
+        let sub: *Outline = outline_new(o.cap);
+        glyph_outline(f, cgid, scale * mut_scale, sub, depth + 1);
+        // outlines are y-down device space (simple_glyph negates y), so the
+        // font-unit (y-up) component offset must be negated too
+        translate_into(o, sub, (mut_arg1 as f64) * scale, -(mut_arg2 as f64) * scale);
+        _zag_free(sub.v as *i8);
+        _zag_free(sub as *i8);
+        if ((flags & 32) == 0) { mut_more = 0; }
+    }
+}
+
+fn translate_into(dst: *Outline, src: *Outline, tx: f64, ty: f64) void {
+    let i: i32 = 0;
+    while (i < src.n) {
+        outline_push(dst, src.v[i] + tx, src.v[i + 1] + ty);
+        i = i + 2;
+    }
+}
+
+fn o_push_line(o: *Outline, x0: f64, y0: f64, x1: f64, y1: f64) void {
+    outline_push(o, x0, y0);
+    outline_push(o, x1, y1);
+    // separators are not needed: contours are implicit runs of segments
+}
+
+
+// ============================================================================
+//  Glyph rasterization + text layout.
+//
+//  Coverage is 4x4 supersampled against the flattened edge list with a
+//  non-zero winding test. Deliberately simple: no span bookkeeping, so there is
+//  no state to get wrong. Text is composited with a stem-darkening curve so
+//  light-on-dark glyphs keep their weight.
+// ============================================================================
+
+const SS: i32 = 4;            // supersample grid per pixel
+const SUBROWS: i32 = 4;
+
+struct GlyphScratch {
+    xs: *f64,      // crossings
+    ds: *i32,
+    acc: *i32,     // per-pixel accumulator
+    cap: i32
+}
+
+fn scratch_new(w: i32, edges: i32) *GlyphScratch {
+    let g: *GlyphScratch = (_zag_malloc(@sizeOf[GlyphScratch]()) as *GlyphScratch);
+    g.cap = w;
+    g.xs = (_zag_malloc(edges * 8 + 64) as *f64);
+    g.ds = (_zag_malloc(edges * @sizeOf[i32]() + 64) as *i32);
+    g.acc = (_zag_malloc(w * @sizeOf[i32]() + 64) as *i32);
+    return g;
+}
+
+// fill a flattened outline (segment list) with nonzero winding
+fn outline_fill(s: *Surface, o: *Outline, ox: f64, oy: f64, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    let nseg: i32 = o.n / 4;
+    if (nseg < 1) { return; }
+
+    let minx: f64 = o.v[0];
+    let maxx: f64 = o.v[0];
+    let miny: f64 = o.v[1];
+    let maxy: f64 = o.v[1];
+    let i: i32 = 0;
+    while (i < o.n) {
+        if (o.v[i] < minx) { minx = o.v[i]; }
+        if (o.v[i] > maxx) { maxx = o.v[i]; }
+        if (o.v[i + 1] < miny) { miny = o.v[i + 1]; }
+        if (o.v[i + 1] > maxy) { maxy = o.v[i + 1]; }
+        i = i + 2;
+    }
+    let px0: i32 = (minx + ox) as i32 - 1;
+    let py0: i32 = (miny + oy) as i32 - 1;
+    let px1: i32 = (maxx + ox) as i32 + 2;
+    let py1: i32 = (maxy + oy) as i32 + 2;
+    let bw: i32 = px1 - px0;
+    let bh: i32 = py1 - py0;
+    if (bw <= 0 || bh <= 0 || bw > 2048 || bh > 2048) { return; }
+    // clip cull: rebase the box onto the part of it inside the clip. Pixels
+    // outside the clip are never written, and sample positions are absolute, so
+    // the pixels that remain get exactly the coverage they got before.
+    if (px1 > s.clx1) { px1 = s.clx1; }
+    if (py1 > s.cly1) { py1 = s.cly1; }
+    if (px0 < s.clx0) { px0 = s.clx0; }
+    if (py0 < s.cly0) { py0 = s.cly0; }
+    if (px1 <= px0 || py1 <= py0) { return; }
+    bw = px1 - px0;
+    bh = py1 - py0;
+
+    let g: *GlyphScratch = scratch_new(bw, nseg + 8);
+    let row: i32 = 0;
+    while (row < bh) {
+        let c: i32 = 0;
+        while (c < bw) { g.acc[c] = 0; c = c + 1; }
+
+        let sr: i32 = 0;
+        while (sr < SUBROWS) {
+            let sy: f64 = (py0 as f64) + (row as f64) + ((sr as f64) + 0.5) / (SUBROWS as f64);
+            // crossings for this sub-row
+            let n: i32 = 0;
+            let e: i32 = 0;
+            while (e < o.n) {
+                let y0: f64 = o.v[e + 1] + oy;
+                let y1: f64 = o.v[e + 3] + oy;
+                let lo: f64 = y0;
+                let hi: f64 = y1;
+                if (y1 < y0) { lo = y1; hi = y0; }
+                if (sy >= lo && sy < hi) {
+                    let x0: f64 = o.v[e] + ox;
+                    let x1: f64 = o.v[e + 2] + ox;
+                    let t: f64 = (sy - y0) / (y1 - y0);
+                    g.xs[n] = x0 + (x1 - x0) * t;
+                    let d: i32 = -1;
+                    if (y1 > y0) { d = 1; }
+                    g.ds[n] = d;
+                    n = n + 1;
+                }
+                e = e + 4;
+            }
+            // sort crossings
+            let a: i32 = 1;
+            while (a < n) {
+                let vx: f64 = g.xs[a];
+                let vd: i32 = g.ds[a];
+                let b: i32 = a - 1;
+                while (b >= 0 && g.xs[b] > vx) {
+                    g.xs[b + 1] = g.xs[b];
+                    g.ds[b + 1] = g.ds[b];
+                    b = b - 1;
+                }
+                g.xs[b + 1] = vx;
+                g.ds[b + 1] = vd;
+                a = a + 1;
+            }
+            // sample SS x-positions per pixel and count inside samples
+            let sx: i32 = 0;
+            while (sx < bw) {
+                let hits: i32 = 0;
+                let k: i32 = 0;
+                while (k < SS) {
+                    let x: f64 = (px0 as f64) + (sx as f64) + ((k as f64) + 0.5) / (SS as f64);
+                    let wind: i32 = 0;
+                    let q: i32 = 0;
+                    while (q < n) {
+                        if (g.xs[q] <= x) { wind = wind + g.ds[q]; }
+                        q = q + 1;
+                    }
+                    if (wind != 0) { hits = hits + 1; }
+                    k = k + 1;
+                }
+                g.acc[sx] = g.acc[sx] + hits;
+                sx = sx + 1;
+            }
+            sr = sr + 1;
+        }
+
+        let yy: i32 = py0 + row;
+        let x2: i32 = 0;
+        while (x2 < bw) {
+            let cov: i32 = g.acc[x2];
+            if (cov > 0) {
+                // cov is out of SUBROWS*SS samples
+                let a2: i32 = (cov * 255) / (SUBROWS * SS);
+                // stem darkening for light-on-dark text: lift mid coverage
+                let boosted: i32 = a2 + (a2 * (255 - a2)) / 1400;
+                blend(s, px0 + x2, yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb),
+                    clampi((boosted * alpha) / 255, 0, 255));
+            }
+            x2 = x2 + 1;
+        }
+        row = row + 1;
+    }
+}
+
+// coverage counts for one pixel row into g.acc[0..bw): SUBROWS*SS samples per
+// pixel, non-zero winding. The direct fill and the cached mask builder both go
+// through here, so they run the same arithmetic.
+fn fill_row_acc(g: *GlyphScratch, o: *Outline, ox: f64, oy: f64, px0: i32, py0: i32, row: i32, bw: i32) void {
+    let c: i32 = 0;
+    while (c < bw) { g.acc[c] = 0; c = c + 1; }
+
+    let sr: i32 = 0;
+    while (sr < SUBROWS) {
+        let sy: f64 = (py0 as f64) + (row as f64) + ((sr as f64) + 0.5) / (SUBROWS as f64);
+        // crossings for this sub-row
+        let n: i32 = 0;
+        let e: i32 = 0;
+        while (e < o.n) {
+            let y0: f64 = o.v[e + 1] + oy;
+            let y1: f64 = o.v[e + 3] + oy;
+            let lo: f64 = y0;
+            let hi: f64 = y1;
+            if (y1 < y0) { lo = y1; hi = y0; }
+            if (sy >= lo && sy < hi) {
+                let x0: f64 = o.v[e] + ox;
+                let x1: f64 = o.v[e + 2] + ox;
+                let t: f64 = (sy - y0) / (y1 - y0);
+                g.xs[n] = x0 + (x1 - x0) * t;
+                let d: i32 = -1;
+                if (y1 > y0) { d = 1; }
+                g.ds[n] = d;
+                n = n + 1;
+            }
+            e = e + 4;
+        }
+        // sort crossings
+        let a: i32 = 1;
+        while (a < n) {
+            let vx: f64 = g.xs[a];
+            let vd: i32 = g.ds[a];
+            let b: i32 = a - 1;
+            while (b >= 0 && g.xs[b] > vx) {
+                g.xs[b + 1] = g.xs[b];
+                g.ds[b + 1] = g.ds[b];
+                b = b - 1;
+            }
+            g.xs[b + 1] = vx;
+            g.ds[b + 1] = vd;
+            a = a + 1;
+        }
+        // sample SS x-positions per pixel and count inside samples
+        let sx: i32 = 0;
+        while (sx < bw) {
+            let hits: i32 = 0;
+            let k: i32 = 0;
+            while (k < SS) {
+                let x: f64 = (px0 as f64) + (sx as f64) + ((k as f64) + 0.5) / (SS as f64);
+                let wind: i32 = 0;
+                let q: i32 = 0;
+                while (q < n) {
+                    if (g.xs[q] <= x) { wind = wind + g.ds[q]; }
+                    q = q + 1;
+                }
+                if (wind != 0) { hits = hits + 1; }
+                k = k + 1;
+            }
+            g.acc[sx] = g.acc[sx] + hits;
+            sx = sx + 1;
+        }
+        sr = sr + 1;
+    }
+}
+
+// stored coverage byte for an accumulated sample count: 0 when uncovered,
+// otherwise the stem-darkened 0..255 value that blend() scales by alpha
+fn cov_boost(cov: i32) i32 {
+    if (cov <= 0) { return 0; }
+    // cov is out of SUBROWS*SS samples
+    let a2: i32 = (cov * 255) / (SUBROWS * SS);
+    // stem darkening for light-on-dark text: lift mid coverage
+    return a2 + (a2 * (255 - a2)) / 1400;
+}
+
+// same fill, scratch reused from the face (text hot path)
+fn outline_fill_f(s: *Surface, f: *Face, o: *Outline, ox: f64, oy: f64, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    let nseg: i32 = o.n / 4;
+    if (nseg < 1) { return; }
+
+    let minx: f64 = o.v[0];
+    let maxx: f64 = o.v[0];
+    let miny: f64 = o.v[1];
+    let maxy: f64 = o.v[1];
+    let i: i32 = 0;
+    while (i < o.n) {
+        if (o.v[i] < minx) { minx = o.v[i]; }
+        if (o.v[i] > maxx) { maxx = o.v[i]; }
+        if (o.v[i + 1] < miny) { miny = o.v[i + 1]; }
+        if (o.v[i + 1] > maxy) { maxy = o.v[i + 1]; }
+        i = i + 2;
+    }
+    let px0: i32 = (minx + ox) as i32 - 1;
+    let py0: i32 = (miny + oy) as i32 - 1;
+    let px1: i32 = (maxx + ox) as i32 + 2;
+    let py1: i32 = (maxy + oy) as i32 + 2;
+    let bw: i32 = px1 - px0;
+    let bh: i32 = py1 - py0;
+    if (bw <= 0 || bh <= 0 || bw > 2048 || bh > 2048) { return; }
+    // clip cull: rebase the box onto the part of it inside the clip. Pixels
+    // outside the clip are never written, and sample positions are absolute, so
+    // the pixels that remain get exactly the coverage they got before.
+    if (px1 > s.clx1) { px1 = s.clx1; }
+    if (py1 > s.cly1) { py1 = s.cly1; }
+    if (px0 < s.clx0) { px0 = s.clx0; }
+    if (py0 < s.cly0) { py0 = s.cly0; }
+    if (px1 <= px0 || py1 <= py0) { return; }
+    bw = px1 - px0;
+    bh = py1 - py0;
+
+    if (bw > f.gw || nseg + 8 > f.ge) {
+        if (bw > f.gw) { f.gw = bw + 64; }
+        if (nseg + 8 > f.ge) { f.ge = nseg + 72; }
+        f.gs = scratch_new(f.gw, f.ge);
+    }
+    let g: *GlyphScratch = f.gs;
+    let row: i32 = 0;
+    while (row < bh) {
+        fill_row_acc(g, o, ox, oy, px0, py0, row, bw);
+        let yy: i32 = py0 + row;
+        let x2: i32 = 0;
+        while (x2 < bw) {
+            let cov: i32 = g.acc[x2];
+            if (cov > 0) {
+                blend(s, px0 + x2, yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb),
+                    clampi((cov_boost(cov) * alpha) / 255, 0, 255));
+            }
+            x2 = x2 + 1;
+        }
+        row = row + 1;
+    }
+}
+
+// ------------------------------------------------------------ glyph cache --
+// Rasterized coverage per (glyph, size, horizontal 1/64 phase). The pen is
+// already quantized to 1/64 and the baseline is an integer, so coverage is a
+// pure function of that key: a mask is built once with the pen at x = phase/64
+// and baseline y = 0, and a hit only translates it by the integer pen and
+// baseline. Masks live in a per-face arena and the hash table is flushed
+// wholesale when full, so nothing is freed per glyph.
+const GC_SLOTS: i32 = 16384;     // hash slots, power of two
+const GC_ENTS: i32 = 8192;       // entries, at most half the slots
+const GC_ARENA: i32 = 8388608;   // mask bytes (a mask is at most 2048*2048)
+
+struct GlyphCache {
+    slot: *i32,      // open addressing: entry index + 1, 0 = empty
+    gid: *i32,
+    size: *i32,
+    phase: *i32,
+    mw: *i32,        // mask size in pixels (0 = nothing to draw)
+    mh: *i32,
+    mx0: *i32,       // mask origin, x relative to the pen's integer part
+    my0: *i32,       // mask origin, y relative to the baseline
+    moff: *i32,      // byte offset of the mask in the arena
+    arena: *u8,
+    nent: i32,
+    aused: i32,
+    hits: i32,
+    misses: i32,
+    flushes: i32
+}
+
+fn glyph_cache_new() *GlyphCache {
+    let gc: *GlyphCache = (_zag_malloc(256) as *GlyphCache);
+    gc.slot = (_zag_malloc(GC_SLOTS * @sizeOf[i32]()) as *i32);
+    gc.gid = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.size = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.phase = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.mw = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.mh = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.mx0 = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.my0 = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.moff = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
+    gc.arena = (_zag_malloc(GC_ARENA) as *u8);
+    gc.hits = 0;
+    gc.misses = 0;
+    gc.flushes = 0;
+    gc_clear(gc);
+    return gc;
+}
+
+fn gc_clear(gc: *GlyphCache) void {
+    let i: i32 = 0;
+    while (i < GC_SLOTS) { gc.slot[i] = 0; i = i + 1; }
+    gc.nent = 0;
+    gc.aused = 0;
+}
+
+fn gc_flush(gc: *GlyphCache) void {
+    gc_clear(gc);
+    gc.flushes = gc.flushes + 1;
+}
+
+fn gc_hash(gid: i32, size: i32, ph: i32) i32 {
+    let h: i32 = (gid * 64 + ph) * 131 + size;
+    h = h ^ (h >> 9);
+    return h & (GC_SLOTS - 1);
+}
+
+// entry index for (gid, size, phase), or -1
+fn gc_find(gc: *GlyphCache, gid: i32, size: i32, ph: i32) i32 {
+    let h: i32 = gc_hash(gid, size, ph);
+    let probes: i32 = 0;
+    while (probes < GC_SLOTS) {
+        let e: i32 = gc.slot[h] - 1;
+        if (e < 0) { return -1; }
+        if (gc.gid[e] == gid && gc.size[e] == size && gc.phase[e] == ph) { return e; }
+        h = (h + 1) & (GC_SLOTS - 1);
+        probes = probes + 1;
+    }
+    return -1;
+}
+
+// rasterize (gid, size, phase) into the arena and enter it in the table
+fn gc_build(f: *Face, gid: i32, size: i32, scale: f64, ph: i32) i32 {
+    let gc: *GlyphCache = f.gc;
+    let o: *Outline = f.tmp;
+    outline_reset(o);
+    glyph_outline(f, gid, scale, o, 0);
+
+    // bbox in the phase frame: pen x = ph/64, baseline y = 0 (same rule as outline_fill_f)
+    let ox: f64 = (ph as f64) / 64.0;
+    let nseg: i32 = o.n / 4;
+    let px0: i32 = 0;
+    let py0: i32 = 0;
+    let bw: i32 = 0;
+    let bh: i32 = 0;
+    if (nseg >= 1) {
+        let minx: f64 = o.v[0];
+        let maxx: f64 = o.v[0];
+        let miny: f64 = o.v[1];
+        let maxy: f64 = o.v[1];
+        let i: i32 = 0;
+        while (i < o.n) {
+            if (o.v[i] < minx) { minx = o.v[i]; }
+            if (o.v[i] > maxx) { maxx = o.v[i]; }
+            if (o.v[i + 1] < miny) { miny = o.v[i + 1]; }
+            if (o.v[i + 1] > maxy) { maxy = o.v[i + 1]; }
+            i = i + 2;
+        }
+        px0 = (minx + ox) as i32 - 1;
+        py0 = miny as i32 - 1;
+        bw = ((maxx + ox) as i32 + 2) - px0;
+        bh = (maxy as i32 + 2) - py0;
+        if (bw <= 0 || bh <= 0 || bw > 2048 || bh > 2048) { bw = 0; bh = 0; }
+    }
+
+    let need: i32 = bw * bh;
+    if (gc.nent >= GC_ENTS || gc.aused + need > GC_ARENA) { gc_flush(gc); }
+    let n: i32 = gc.nent;
+    let base: i32 = gc.aused;
+    gc.aused = gc.aused + need;
+
+    if (need > 0) {
+        if (bw > f.gw || nseg + 8 > f.ge) {
+            if (bw > f.gw) { f.gw = bw + 64; }
+            if (nseg + 8 > f.ge) { f.ge = nseg + 72; }
+            f.gs = scratch_new(f.gw, f.ge);
+        }
+        let g: *GlyphScratch = f.gs;
+        let row: i32 = 0;
+        while (row < bh) {
+            fill_row_acc(g, o, ox, 0.0, px0, py0, row, bw);
+            let x2: i32 = 0;
+            while (x2 < bw) {
+                gc.arena[base + row * bw + x2] = cov_boost(g.acc[x2]) as u8;
+                x2 = x2 + 1;
+            }
+            row = row + 1;
+        }
+    }
+
+    gc.gid[n] = gid;
+    gc.size[n] = size;
+    gc.phase[n] = ph;
+    gc.mw[n] = bw;
+    gc.mh[n] = bh;
+    gc.mx0[n] = px0;
+    gc.my0[n] = py0;
+    gc.moff[n] = base;
+    let h: i32 = gc_hash(gid, size, ph);
+    while (gc.slot[h] != 0) { h = (h + 1) & (GC_SLOTS - 1); }
+    gc.slot[h] = n + 1;
+    gc.nent = n + 1;
+    return n;
+}
+
+// blend a cached mask with the pen's integer part ix and the baseline; the
+// per-pixel blend is the one outline_fill_f makes for every covered pixel
+fn gc_blit(s: *Surface, gc: *GlyphCache, e: i32, ix: i32, baseline: i32, rgb: i32, alpha: i32) void {
+    rgb = thc(s, rgb);
+    let w: i32 = gc.mw[e];
+    let h: i32 = gc.mh[e];
+    if (w <= 0 || h <= 0) { return; }
+    let x0: i32 = ix + gc.mx0[e];
+    let y0: i32 = baseline + gc.my0[e];
+    // clip cull: only the mask cells that land inside the clip are read
+    let cx0: i32 = cl_max(x0, s.clx0);
+    let cy0: i32 = cl_max(y0, s.cly0);
+    let cx1: i32 = cl_min(x0 + w, s.clx1);
+    let cy1: i32 = cl_min(y0 + h, s.cly1);
+    if (cx1 <= cx0 || cy1 <= cy0) { return; }
+    let base: i32 = gc.moff[e];
+    let r: i32 = rgb_r(rgb);
+    let g: i32 = rgb_g(rgb);
+    let b: i32 = rgb_b(rgb);
+    let row: i32 = cy0 - y0;
+    let rend: i32 = cy1 - y0;
+    let colb: i32 = cx0 - x0;
+    let cole: i32 = cx1 - x0;
+    while (row < rend) {
+        let col: i32 = colb;
+        while (col < cole) {
+            let v: i32 = gc.arena[base + row * w + col] as i32;
+            if (v > 0) {
+                blend(s, x0 + col, y0 + row, r, g, b, clampi((v * alpha) / 255, 0, 255));
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+}
+
+// one glyph at pen x (already on the 1/64 grid): cached coverage, built on a miss
+fn glyph_draw_cached(s: *Surface, f: *Face, gid: i32, size: i32, scale: f64, pen: f64,
+                     baseline: i32, rgb: i32, alpha: i32) void {
+    let ix: i32 = ifloor(pen);
+    // clip cull before any cache lookup or mask build. Ink stays well within one
+    // em of the pen and the baseline, so a box with a 2*size+4 margin can only
+    // miss the clip when the glyph cannot reach it.
+    let m: i32 = size * 2 + 4;
+    if (ix + m <= s.clx0 || ix - m >= s.clx1 || baseline + m <= s.cly0 || baseline - m >= s.cly1) { return; }
+    let ph: i32 = ((pen - (ix as f64)) * 64.0) as i32;
+    let gc: *GlyphCache = f.gc;
+    let e: i32 = gc_find(gc, gid, size, ph);
+    if (e >= 0) {
+        gc.hits = gc.hits + 1;
+    } else {
+        gc.misses = gc.misses + 1;
+        e = gc_build(f, gid, size, scale, ph);
+    }
+    gc_blit(s, gc, e, ix, baseline, rgb, alpha);
+}
+
+// floor for doubles (as i32 truncates toward zero)
+fn ifloor(v: f64) i32 {
+    let t: i32 = v as i32;
+    if ((t as f64) > v) { return t - 1; }
+    return t;
+}
+
+
+// pen quantized to 1/64 px: subpixel glyph origins stay stable frame-to-frame
+// instead of jittering as the float pen drifts
+fn pen64(v: f64) f64 { return (((v * 64.0) + 0.5) as i32) as f64 / 64.0; }
+
+// line height for a size, from hhea/typo metrics
+fn text_line_height(f: *Face, size: i32) f64 {
+    return ((f.ascender - f.descender + f.line_gap) as f64) * ((size as f64) / (f.upem as f64));
+}
+
+// tracking in em for a device-pixel size (Inter's curve, from the type review)
+fn tracking_for(size: i32) f64 {
+    if (size <= 20) { return 0.010; }
+    if (size <= 22) { return 0.005; }
+    if (size <= 24) { return 0.000; }
+    if (size <= 28) { return -0.006; }
+    if (size <= 34) { return -0.012; }
+    return -0.020;
+}
+
+// kerning from the legacy kern table (format 0), in font units
+fn kern_of(f: *Face, a: i32, b: i32) i32 {
+    if (f.t_kern < 0) { return 0; }
+    let base: i32 = f.t_kern;
+    let ntables: i32 = u16at(f, base + 2);
+    let t: i32 = 0;
+    while (t < ntables) {
+        let sub: i32 = base + 4 + t * 8;
+        let len: i32 = u16at(f, sub + 2);
+        let cov: i32 = u16at(f, sub + 4);
+        let fmt: i32 = (cov >> 8) & 255;
+        if (fmt == 0) {
+            let npairs: i32 = u16at(f, sub + 6);
+            let pairs: i32 = sub + 14;
+            let lo: i32 = 0;
+            let hi: i32 = npairs - 1;
+            let key: i32 = a * 65536 + b;
+            while (lo <= hi) {
+                let mid: i32 = (lo + hi) / 2;
+                let at: i32 = pairs + mid * 6;
+                let k: i32 = u16at(f, at) * 65536 + u16at(f, at + 2);
+                if (k == key) { return i16at(f, at + 4); }
+                if (k < key) { lo = mid + 1; } else { hi = mid - 1; }
+            }
+        }
+        t = t + 1;
+    }
+    return 0;
+}
+
+// UTF-8: code point and byte length of the sequence starting at str[i].
+// Malformed or truncated sequences decode as the single byte (Latin-1).
+fn utf8_len(str: []u8, i: i32) i32 {
+    let b: i32 = str[i] as i32;
+    let n: i32 = 1;
+    if (b >= 0xF0) { n = 4; } else if (b >= 0xE0) { n = 3; } else if (b >= 0xC0) { n = 2; }
+    if (i + n > str.len) { return 1; }
+    let k: i32 = 1;
+    while (k < n) {
+        if (((str[i + k] as i32) & 0xC0) != 0x80) { return 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+fn utf8_code(str: []u8, i: i32) i32 {
+    let n: i32 = utf8_len(str, i);
+    let b: i32 = str[i] as i32;
+    if (n == 1) { return b; }
+    let cp: i32 = b & 0x1F;
+    if (n == 3) { cp = b & 0x0F; }
+    if (n == 4) { cp = b & 0x07; }
+    let k: i32 = 1;
+    while (k < n) { cp = (cp << 6) | ((str[i + k] as i32) & 0x3F); k = k + 1; }
+    return cp;
+}
+
+struct TextMetrics {
+    width: f64,
+    ascent: f64,
+    descent: f64,
+    line_height: f64,
+    cap_height: f64
+}
+
+fn text_measure2(f: *Face, str: []u8, size: i32, tnum: i32) TextMetrics {
+    let scale: f64 = (size as f64) / (f.upem as f64);
+    let track: f64 = tracking_for(size) * (size as f64);
+    let dig_adv: i32 = advance_of(f, glyph_index(f, 48));
+    let pen: f64 = 0.0;
+    let i: i32 = 0;
+    let prev: i32 = -1;
+    while (i < str.len) {
+        let code: i32 = utf8_code(str, i);
+        let gid: i32 = glyph_index(f, code);
+        if (prev >= 0) { pen = pen + (kern_of(f, prev, gid) as f64) * scale; }
+        pen = pen64(pen);
+        let adv: i32 = advance_of(f, gid);
+        if (tnum != 0 && code >= 48 && code <= 57) { adv = dig_adv; }
+        pen = pen + (adv as f64) * scale + track;
+        prev = gid;
+        i = i + utf8_len(str, i);
+    }
+    if (str.len > 0) { pen = pen - track; }
+    let m: TextMetrics = TextMetrics{
+        .width = pen,
+        .ascent = (f.ascender as f64) * scale,
+        .descent = (-(f.descender) as f64) * scale,
+        .line_height = text_line_height(f, size),
+        .cap_height = (f.cap_height as f64) * scale
+    };
+    return m;
+}
+
+fn text_measure(f: *Face, str: []u8, size: i32) TextMetrics {
+    return text_measure2(f, str, size, 0);
+}
+
+// draw text with the baseline at `baseline` (pen quantized to 1/64),
+// `tnum` forces every digit to the '0' advance, returns total advance.
+// Glyph coverage comes from the face's glyph cache (see glyph_draw_cached).
+fn text_draw2(s: *Surface, f: *Face, str: []u8, x: f64, baseline: i32, size: i32,
+             rgb: i32, alpha: i32, tnum: i32) f64 {
+    let scale: f64 = (size as f64) / (f.upem as f64);
+    let track: f64 = tracking_for(size) * (size as f64);
+    let dig_adv: i32 = advance_of(f, glyph_index(f, 48));
+    let mut_pen: f64 = x;
+    let i: i32 = 0;
+    let prev: i32 = -1;
+    while (i < str.len) {
+        let code: i32 = utf8_code(str, i);
+        let gid: i32 = glyph_index(f, code);
+        if (prev >= 0) { mut_pen = mut_pen + (kern_of(f, prev, gid) as f64) * scale; }
+        mut_pen = pen64(mut_pen);
+        if (code != 32) {
+            glyph_draw_cached(s, f, gid, size, scale, mut_pen, baseline, rgb, alpha);
+        }
+        let adv: i32 = advance_of(f, gid);
+        if (tnum != 0 && code >= 48 && code <= 57) { adv = dig_adv; }
+        mut_pen = mut_pen + (adv as f64) * scale + track;
+        prev = gid;
+        i = i + utf8_len(str, i);
+    }
+    return mut_pen - x;
+}
+
+fn text_draw(s: *Surface, f: *Face, str: []u8, x: f64, baseline: i32, size: i32,
+             rgb: i32, alpha: i32) f64 {
+    return text_draw2(s, f, str, x, baseline, size, rgb, alpha, 0);
+}

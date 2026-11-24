@@ -1,0 +1,374 @@
+// ============================================================================
+//  kit/scroll.zag — scroll container + virtualized list (ZagKit).
+//
+//  A Scroll carries a logical content offset in points. sv_begin narrows the
+//  surface clip to the viewport and returns the content-space cursor the
+//  caller draws from; sv_end records the measured content extent, restores
+//  the clip and draws the chrome (edge fade, scroll indicator, pull-to-
+//  refresh, jump-to-latest).
+//
+//  Hit-test clipping is free: kit.zag records targets against the narrowed
+//  clip, so a target scrolled outside the viewport is never offered and a
+//  partially visible one is offered only for its visible rect (>= 44pt both
+//  dimensions or it is dropped, the frames.txt `dropped=` semantics).
+//
+//  Drag events are mobile-side event kinds (EV_PRESS/EV_MOVE/EV_RELEASE,
+//  handled by nav.zag): a press that stays inside ~10pt of slop is a tap,
+//  past that it is a drag. Release flings into momentum (fixed-decay),
+//  overscroll rubber-bands with diminishing resistance and springs back via
+//  ../motion.zag at deterministic 240 Hz substeps.
+//
+//  Transcripts pin to the end (scrollToEnd): new content keeps the offset at
+//  max while `pinned`, a user drag up unpins and reveals the jump-to-latest
+//  pill.
+// ============================================================================
+
+@import("kit.zag")
+@import("../gfx/motion.zag")
+
+// mobile-side gesture event kinds (app.zag only defines 0..4)
+const EV_PRESS: i32 = 5;
+const EV_MOVE: i32 = 6;
+const EV_RELEASE: i32 = 7;
+
+// scroll actions
+const ACT_SCROLL_END: i32 = 13;   // jump-to-latest pill; arg = scroll key
+
+// modes
+const SV_IDLE: i32 = 0;
+const SV_PRESS: i32 = 1;
+const SV_DRAG: i32 = 2;
+const SV_MOMENTUM: i32 = 3;
+const SV_SPRING: i32 = 4;
+
+const SV_SLOP: i32 = 10;          // tap-vs-drag threshold (pt)
+const SV_PULL_MIN: i32 = 72;      // pull-to-refresh trigger distance (pt)
+const SV_PULL_HOLD: i32 = 56;     // overscroll held while refreshing (pt)
+const SV_OVERSCAN: i32 = 120;     // virtualization margin beyond viewport (pt)
+const SV_BAND_MAX: i32 = 140;     // rubber-band distance cap (pt)
+const SV_DT: f64 = 0.0166666667;  // one 60 Hz pump step
+const SV_DECEL: f64 = 0.945;      // momentum decay per step (~iOS UITableView)
+const SV_FLING_MIN: f64 = 80.0;   // pt/s needed to start momentum
+const ID_JUMP: i32 = 118;
+
+struct Scroll {
+    key: i32,
+    used: i32,
+    // viewport in absolute points, re-registered by sv_begin each frame
+    vx: i32, vy: i32, vw: i32, vh: i32,
+    off: f64,             // content offset (pt)
+    content: i32,         // measured content extent (pt)
+    max_off: i32,         // imax(0, content - vh) from the last layout
+    mode: i32,
+    vel: f64,             // momentum velocity (pt/s)
+    spring: Spring,       // edge-return / refresh-hold spring
+    // drag bookkeeping
+    down_y: i32, last_y: i32,
+    // horizontal pan mode (code blocks / wide tables): 0 = vertical,
+    // 1 = the drag axis is x; off/max_off then measure points horizontally
+    dir: i32,
+    down_x: i32, last_x: i32,
+    // velocity samples: last 4 (y, tick) pairs
+    samp_y: *i32, samp_t: *i32, samp_n: i32,
+    // scroll indicator fade (frames since the offset last moved)
+    ind_t: i32,
+    // pull-to-refresh
+    pull: f64,            // current top overscroll (pt, >= 0)
+    refresh: i32,         // 1 once released past SV_PULL_MIN until done
+    // transcript anchoring
+    pinned: i32,          // keep offset at max while content grows
+    jcap: i32,            // transcript-style scroll: offers jump-to-latest
+    jump: i32             // draw the jump-to-latest affordance
+}
+
+fn sv_init(sc: *Scroll, key: i32, pinned: i32) void {
+    sc.key = key; sc.used = 1;
+    sc.vx = 0; sc.vy = 0; sc.vw = 0; sc.vh = 0;
+    sc.off = 0.0; sc.content = 0; sc.max_off = 0;
+    sc.mode = SV_IDLE; sc.vel = 0.0;
+    sc.spring = spring_snappy(0.0, 0.0);
+    sc.down_y = 0; sc.last_y = 0;
+    sc.dir = 0; sc.down_x = 0; sc.last_x = 0;
+    sc.samp_y = (_zag_malloc(@sizeOf[i32]() * 8 + 32) as *i32);
+    sc.samp_t = (_zag_malloc(@sizeOf[i32]() * 8 + 32) as *i32);
+    sc.samp_n = 0;
+    sc.ind_t = 90;        // starts faded
+    sc.pull = 0.0; sc.refresh = 0;
+    sc.pinned = pinned; sc.jcap = pinned; sc.jump = 0;
+}
+
+// ------------------------------------------------------- scroll sets --
+// Per-screen scroll state keyed by an app-chosen integer. Routers own one
+// set; widgets that pan (markdown code/tables) take a *Scrolls instead of a
+// router type, so they stay app-agnostic.
+struct Scrolls {
+    a: *Scroll,
+    n: i32,
+    cap: i32
+}
+
+fn scrolls_new(cap: i32) *Scrolls {
+    let ss: *Scrolls = (_zag_malloc(@sizeOf[Scrolls]() + 64) as *Scrolls);
+    ss.cap = cap;
+    ss.a = (_zag_malloc(@sizeOf[Scroll]() * cap + 64) as *Scroll);
+    ss.n = 0;
+    return ss;
+}
+
+// lazily created slot for `key` (pinned=1 starts anchored at the end)
+fn scrolls_get(ss: *Scrolls, key: i32, pinned: i32) *Scroll {
+    let i: i32 = 0;
+    while (i < ss.n) {
+        if (ss.a[i].key == key) { return &ss.a[i]; }
+        i = i + 1;
+    }
+    if (ss.n >= ss.cap) { return &ss.a[ss.cap - 1]; }   // saturated: share a slot
+    let sc: *Scroll = &ss.a[ss.n];
+    sv_init(sc, key, pinned);
+    ss.n = ss.n + 1;
+    return sc;
+}
+
+// one 60 Hz pump step for every live scroll in the set
+fn scrolls_step(ss: *Scrolls) void {
+    let i: i32 = 0;
+    while (i < ss.n) { sv_step(&ss.a[i]); i = i + 1; }
+}
+
+fn scrolls_copy(dst: *Scrolls, src: *Scrolls) void {
+    let i: i32 = 0;
+    while (i < src.n && i < dst.cap) { dst.a[i] = src.a[i]; i = i + 1; }
+    dst.n = src.n;
+}
+
+// register this frame's viewport and narrow the clip to it (bx lets the
+// clip bleed horizontally for shadows while the viewport/hit routing and
+// virtualization stay tight); returns the content-space cursor the caller
+// draws from (viewport top minus offset)
+fn sv_beginx(ui: *Ui, sc: *Scroll, x: i32, y: i32, w: i32, h: i32, bx: i32) i32 {
+    sc.vx = x; sc.vy = y; sc.vw = w; sc.vh = h;
+    if (ui.nsv < 16) {
+        ui.svx[ui.nsv] = x; ui.svy[ui.nsv] = y;
+        ui.svw[ui.nsv] = w; ui.svh[ui.nsv] = h;
+        ui.svk[ui.nsv] = sc.key;
+        ui.nsv = ui.nsv + 1;
+    }
+    ui_clip(ui, x - bx, y, w + bx * 2, h);
+    // virtualization window in drawn coordinates, viewport plus overscan
+    ui.v_on = 1; ui.vy0 = y - SV_OVERSCAN; ui.vy1 = y + h + SV_OVERSCAN;
+    ui.vitems = 0; ui.vdrawn = 0; ui.vskip = 0;
+    let off_i: i32 = (sc.off + 0.5) as i32;
+    if (sc.off < 0.0) { off_i = (sc.off - 0.5) as i32; }
+    return y - off_i;
+}
+
+fn sv_begin(ui: *Ui, sc: *Scroll, x: i32, y: i32, w: i32, h: i32) i32 {
+    return sv_beginx(ui, sc, x, y, w, h, 0);
+}
+
+// horizontal pan region (code blocks, wide tables): registers the viewport
+// for gesture routing on the x axis, clips to the rect and returns the
+// content-space x origin (x - off). max_off is set by the caller once the
+// content width is known.
+fn sv_begin_h(ui: *Ui, sc: *Scroll, x: i32, y: i32, w: i32, h: i32) i32 {
+    sc.dir = 1;
+    sc.vx = x; sc.vy = y; sc.vw = w; sc.vh = h;
+    if (ui.nsv < 16) {
+        ui.svx[ui.nsv] = x; ui.svy[ui.nsv] = y;
+        ui.svw[ui.nsv] = w; ui.svh[ui.nsv] = h;
+        ui.svk[ui.nsv] = sc.key;
+        ui.nsv = ui.nsv + 1;
+    }
+    ui_clip(ui, x, y, w, h);
+    let off_i: i32 = (sc.off + 0.5) as i32;
+    if (sc.off < 0.0) { off_i = (sc.off - 0.5) as i32; }
+    return x - off_i;
+}
+
+// is an item at drawn-y `y` with height `h` inside the virtualization window?
+// counts it either way; callers wrap expensive draws
+fn sv_vis(ui: *Ui, y: i32, h: i32) i32 {
+    if (ui.v_on == 0) { return 1; }
+    ui.vitems = ui.vitems + 1;
+    if (y + h <= ui.vy0 || y >= ui.vy1) { ui.vskip = ui.vskip + 1; return 0; }
+    ui.vdrawn = ui.vdrawn + 1;
+    return 1;
+}
+
+fn sv_indicator_a(sc: *Scroll) i32 {
+    if (sc.content <= sc.vh) { return 0; }
+    if (sc.mode == SV_PRESS || sc.mode == SV_DRAG || sc.mode == SV_MOMENTUM || sc.mode == SV_SPRING) { return 200; }
+    if (sc.ind_t < 18) { return 200; }
+    if (sc.ind_t >= 44) { return 0; }
+    return 200 - (sc.ind_t - 18) * 8;
+}
+
+fn sv_pull_draw(ui: *Ui, sc: *Scroll) void {
+    if (sc.pull <= 0.5 && sc.refresh == 0) { return; }
+    let gap: i32 = (sc.pull + 0.5) as i32;
+    if (sc.refresh != 0) { gap = SV_PULL_HOLD; }
+    if (gap < 30) { return; }
+    let cx: f64 = (sc.vx + sc.vw / 2) as f64;
+    let cy: f64 = (sc.vy + gap / 2) as f64;
+    let lab: []u8 = "Pull to refresh";
+    if (sc.pull >= (SV_PULL_MIN as f64) || sc.refresh != 0) { lab = "Release to refresh"; }
+    if (sc.refresh != 0) { lab = "Refreshing"; }
+    let phase: i32 = ((sc.pull / 9.0) as i32) % 12;
+    if (sc.refresh != 0) { phase = (sc.ind_t % 6); }
+    k_spinner(ui, cx - 20.0, cy, 8.0, ui.th.accent, phase);
+    k_text(ui, ui.fm, lab, cx - 4.0, cy + 5.0, TY_XS, ui.th.text3);
+}
+
+// chrome drawn after the clip is restored: scroll indicator, pull hint,
+// jump-to-latest pill
+fn sv_end(ui: *Ui, sc: *Scroll, saved: Clip, content_h: i32) void {
+    sc.content = content_h;
+    sc.max_off = content_h - sc.vh;
+    if (sc.max_off < 0) { sc.max_off = 0; }
+    if (sc.off < 0.0) { sc.pull = -sc.off; } else { sc.pull = 0.0; }
+    // a pinned transcript re-anchors when content grows, but never fights
+    // an active drag or an in-flight edge spring
+    if (sc.pinned != 0 && (sc.mode == SV_IDLE || sc.mode == SV_PRESS)) {
+        sc.off = sc.max_off as f64;
+    }
+    ui_clip_set(ui, saved);
+    ui.v_on = 0; ui.vy0 = -100000; ui.vy1 = 100000;
+    sv_pull_draw(ui, sc);
+    // scroll indicator: a fading thumb on the trailing edge, iOS proportions
+    let a: i32 = sv_indicator_a(sc);
+    if (a > 0 && sc.vh > 0) {
+        let th: i32 = imax(24, (sc.vh * sc.vh) / sc.content);
+        let travel: i32 = sc.vh - th;
+        let ty: i32 = sc.vy + (travel * (((sc.off * 1000.0) as i32) / imax(1, sc.max_off))) / 1000;
+        k_rrect_a(ui, sc.vx + sc.vw - 5, ty, 3, th, 2, ui.th.text3, (a * 140) / 200);
+    }
+    // jump-to-latest: bottom-anchored pill while the transcript is unpinned
+    sc.jump = 0;
+    if (sc.jcap != 0 && sc.pinned == 0 && sc.max_off > 8 && sc.off < (sc.max_off as f64) - 12.0) {
+        sc.jump = 1;
+        let pw: i32 = 96;
+        let py: i32 = sc.vy + sc.vh - 48;
+        k_shadow(ui, sc.vx + sc.vw - pw - 10, py, pw, 36, 18, 8, 2, ui.th.shadow_a);
+        k_rrect(ui, sc.vx + sc.vw - pw - 10, py, pw, 36, 18, ui.th.accent);
+        k_icon(ui, IC_CHEV_D, ((sc.vx + sc.vw - pw + 6) as f64), (py as f64) + 18.0, 16.0, ui.th.on_accent);
+        k_text(ui, ui.fb, "Latest", ((sc.vx + sc.vw - pw + 20) as f64),
+               mid_base(ui.fb, py as f64, 36.0, TY_SM), TY_SM, ui.th.on_accent);
+        k_hit(ui, sc.vx + sc.vw - pw - 10, py - 4, pw, 44, ID_JUMP, ROLE_BUTTON, ST_DEFAULT,
+              ACT_SCROLL_END, sc.key, "Jump to latest");
+    }
+}
+
+// ---------------------------------------------------------------- drag --
+// rubber-band resistance: beyond the bounds the delta shrinks with distance
+fn sv_drag_off(sc: *Scroll, dy: i32) void {
+    let mo: f64 = sc.max_off as f64;
+    let d: f64 = dy as f64;
+    let no: f64 = sc.off - d;
+    if (no < 0.0) {
+        // resistance grows from 1.0 to 0.25 across SV_BAND_MAX of overscroll
+        let over: f64 = fmin(-sc.off, (SV_BAND_MAX as f64));
+        let f: f64 = 1.0 - 0.75 * (over / (SV_BAND_MAX as f64));
+        if (sc.off > 0.0) { no = sc.off - d * 0.6; }
+        else { no = sc.off - d * f; }
+        if (no < -(SV_BAND_MAX as f64)) { no = -(SV_BAND_MAX as f64); }
+    } else if (no > mo) {
+        let over: f64 = fmin(sc.off - mo, (SV_BAND_MAX as f64));
+        let f: f64 = 1.0 - 0.75 * (over / (SV_BAND_MAX as f64));
+        if (sc.off < mo) { no = sc.off - d * 0.6; }
+        else { no = sc.off - d * f; }
+        if (no > mo + (SV_BAND_MAX as f64)) { no = mo + (SV_BAND_MAX as f64); }
+    }
+    sc.off = no;
+    if (sc.off < 0.0) { sc.pull = -sc.off; } else { sc.pull = 0.0; }
+    sc.ind_t = 0;
+    // a pinned transcript unpins the moment the user scrolls up; pulling
+    // past the top while already at the top is pull-to-refresh, not unpin
+    if (sc.max_off > 0 && sc.off < (sc.max_off as f64) - 1.0) { sc.pinned = 0; }
+}
+
+fn sv_sample(sc: *Scroll, y: i32, tick: i32) void {
+    let i: i32 = sc.samp_n % 4;
+    sc.samp_y[i] = y; sc.samp_t[i] = tick;
+    sc.samp_n = sc.samp_n + 1;
+}
+
+// drag velocity (pt/s) from the oldest of the last four samples
+fn sv_vel(sc: *Scroll) f64 {
+    if (sc.samp_n < 2) { return 0.0; }
+    let n: i32 = sc.samp_n;
+    let last: i32 = (n - 1) % 4;
+    let first: i32 = 0;
+    if (n >= 4) { first = n % 4; } else { first = 0; }
+    let dt: i32 = sc.samp_t[last] - sc.samp_t[first];
+    if (dt <= 0) { return 0.0; }
+    let dy: f64 = (sc.samp_y[last] - sc.samp_y[first]) as f64;
+    // content moves opposite the finger
+    return -(dy * 60.0) / (dt as f64);
+}
+
+fn sv_spring_to(sc: *Scroll, target: f64, vel: f64) void {
+    sc.spring = spring_snappy(sc.off, target);
+    sc.spring.v = vel;
+    sc.mode = SV_SPRING;
+}
+
+// release a drag: pull-to-refresh first, then edge spring or momentum
+fn sv_release(sc: *Scroll) void {
+    let mo: f64 = sc.max_off as f64;
+    if (sc.dir == 0 && sc.pull >= (SV_PULL_MIN as f64)) {
+        sc.refresh = 1;
+        sv_spring_to(sc, -(SV_PULL_HOLD as f64), 0.0);
+        return;
+    }
+    if (sc.off < 0.0) { sv_spring_to(sc, 0.0, sc.vel); return; }
+    if (sc.off > mo) { sv_spring_to(sc, mo, sc.vel); return; }
+    if (m_abs(sc.vel) > SV_FLING_MIN) { sc.mode = SV_MOMENTUM; return; }
+    sc.mode = SV_IDLE;
+    if (sc.off > mo - 4.0 && mo > 0.0) { sc.pinned = 1; }
+}
+
+// a completed refresh releases the hold: the overscroll springs back
+fn sv_refresh_done(sc: *Scroll) void {
+    sc.refresh = 0;
+    if (sc.off < 0.0) { sv_spring_to(sc, 0.0, 0.0); }
+}
+
+// one 60 Hz pump step: momentum decay and edge springs
+fn sv_step(sc: *Scroll) void {
+    if (sc.used == 0) { return; }
+    if (sc.mode == SV_MOMENTUM) {
+        sc.off = sc.off + sc.vel * SV_DT;
+        sc.vel = sc.vel * SV_DECEL;
+        sc.ind_t = 0;
+        let mo: f64 = sc.max_off as f64;
+        if (sc.off <= 0.0 && sc.vel < 0.0) {
+            let v: f64 = sc.vel;
+            if (v < -2400.0) { v = -2400.0; }
+            sv_spring_to(sc, 0.0, v);
+        } else if (sc.off >= mo && sc.vel > 0.0) {
+            let v: f64 = sc.vel;
+            if (v > 2400.0) { v = 2400.0; }
+            sv_spring_to(sc, mo, v);
+        } else if (m_abs(sc.vel) < 6.0) {
+            sc.mode = SV_IDLE;
+            if (sc.off > mo - 4.0 && mo > 0.0) { sc.pinned = 1; }
+        }
+    } else if (sc.mode == SV_SPRING) {
+        spring_advance(&sc.spring, SV_DT);
+        sc.off = sc.spring.x;
+        sc.ind_t = 0;
+        if (sc.dir == 0) {
+            if (sc.off < 0.0) { sc.pull = -sc.off; } else { sc.pull = 0.0; }
+        }
+        if (spring_at_rest(&sc.spring, 0.05) != 0) {
+            sc.off = sc.spring.target;
+            sc.mode = SV_IDLE;
+            if (sc.dir == 0) {
+                if (sc.off < 0.0) { sc.pull = -sc.off; } else { sc.pull = 0.0; }
+            }
+            if (sc.off > (sc.max_off as f64) - 4.0 && sc.max_off > 0) { sc.pinned = 1; }
+        }
+    } else {
+        sc.ind_t = sc.ind_t + 1;
+    }
+}

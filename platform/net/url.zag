@@ -1,0 +1,113 @@
+// ============================================================================
+//  mobile/net/url.zag — parse http:// / ws:// URLs for the direct-mode client.
+//
+//  Deliberate limits: no userinfo, no IPv6 literals, no TLS transport (https /
+//  wss parse and flag .secure so the caller can fail closed). Hostnames are
+//  carried as text; net_ipv4 needs a dotted quad, so url_ipv4 resolves only
+//  literals and "localhost" — DNS is recorded as a gap in net/CONTRACT gaps
+//  (dns_ipv4 needs a resolver address, out of W3 scope).
+// ============================================================================
+
+struct NetUrl {
+    ok: i32,
+    secure: i32,      // https / wss — caller must refuse until TLS exists
+    host: []u8,
+    port: i32,
+    path: []u8,       // path + query, always starts with '/' or is "/"
+}
+
+fn url_bad() NetUrl {
+    return NetUrl{ .ok = 0, .secure = 0, .host = "", .port = 0, .path = "" };
+}
+
+fn url_is_digit(b: u8) i32 { return (b >= 48 && b <= 57) as i32; }
+
+// dotted-quad "a.b.c.d" -> net_ipv4 host-order address, or -1
+fn url_ipv4(host: []u8) i64 {
+    if (host.len < 7 || host.len > 15) { return 0 - 1; }
+    let addr: i64 = 0;
+    let octet: i32 = 0;
+    let parts: i32 = 0;
+    let i: i32 = 0;
+    while (i < host.len) {
+        let b: u8 = host[i];
+        if (b == 46) {
+            if (octet > 255) { return 0 - 1; }
+            addr = addr * 256 + octet as i64;
+            octet = 0;
+            parts = parts + 1;
+            if (parts > 3) { return 0 - 1; }
+        } else {
+            if (url_is_digit(b) == 0) { return 0 - 1; }
+            octet = octet * 10 + (b as i32) - 48;
+            if (octet > 255) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    if (parts != 3 || octet > 255) { return 0 - 1; }
+    return addr * 256 + octet as i64;
+}
+
+// localhost is always loopback
+fn url_host_ipv4(host: []u8) i64 {
+    if (@strEq(host, "localhost")) { return 2130706433; }
+    return url_ipv4(host);
+}
+
+fn url_parse(raw: []u8) NetUrl {
+    let rest: []u8 = raw;
+    let secure: i32 = 0;
+    if (raw.len >= 7 && @strEq(raw[0..7], "http://")) { rest = raw[7..raw.len]; }
+    else if (raw.len >= 8 && @strEq(raw[0..8], "https://")) { rest = raw[8..raw.len]; secure = 1; }
+    else if (raw.len >= 5 && @strEq(raw[0..5], "ws://")) { rest = raw[5..raw.len]; }
+    else if (raw.len >= 6 && @strEq(raw[0..6], "wss://")) { rest = raw[6..raw.len]; secure = 1; }
+    else { return url_bad(); }
+    if (rest.len == 0) { return url_bad(); }
+
+    // host[:port][/path] — strip any userinfo fail-closed: auth in URLs is
+    // a credential-leak hazard, so '@' anywhere before the path rejects.
+    let slash: i32 = 0 - 1;
+    let i: i32 = 0;
+    while (i < rest.len) {
+        if (rest[i] == 47) { slash = i; i = rest.len; }
+        else { i = i + 1; }
+    }
+    let authority: []u8 = rest;
+    let path: []u8 = "/";
+    if (slash >= 0) {
+        authority = rest[0..slash];
+        path = rest[slash..rest.len];
+    }
+    if (authority.len == 0) { return url_bad(); }
+    let at: i32 = 0 - 1;
+    i = 0;
+    while (i < authority.len) {
+        if (authority[i] == 64) { at = i; }
+        i = i + 1;
+    }
+    if (at >= 0) { return url_bad(); }
+
+    let colon: i32 = 0 - 1;
+    i = authority.len - 1;
+    while (i >= 0) {
+        if (authority[i] == 58) { colon = i; i = 0 - 1; }
+        else { i = i - 1; }
+    }
+    let host: []u8 = authority;
+    let port: i32 = 0;
+    if (colon >= 0) {
+        host = authority[0..colon];
+        let ps: []u8 = authority[colon + 1..authority.len];
+        if (ps.len == 0 || ps.len > 5) { return url_bad(); }
+        i = 0;
+        while (i < ps.len) {
+            if (url_is_digit(ps[i]) == 0) { return url_bad(); }
+            port = port * 10 + (ps[i] as i32) - 48;
+            i = i + 1;
+        }
+        if (port < 1 || port > 65535) { return url_bad(); }
+    }
+    if (host.len == 0 || host.len > 255) { return url_bad(); }
+    if (port == 0) { port = 80; if (secure != 0) { port = 443; } }
+    return NetUrl{ .ok = 1, .secure = secure, .host = host, .port = port, .path = path };
+}

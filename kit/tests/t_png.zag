@@ -1,0 +1,89 @@
+//  tests/t_png.zag — png_decode: color types, filters, CRC, truncation,
+//  interlace/16-bit rejection, pngz round-trip, and the real logo asset.
+@import("../kit.zag")
+
+fn expect(c: i32, what: []u8, fails: *i32) void {
+    if (c == 0) { _zag_eprintln(cat("FAIL ", what)); fails[0] = fails[0] + 1; }
+}
+
+// decode a fixture and compare every decoded byte with the .rgba expected
+// file (4-byte w then h, then w*h*4 RGBA) written by gen_png_fixtures.py
+fn check_fixture(dir: []u8, name: []u8, fails: *i32) void {
+    let img: PngImg = png_decode_file(cat3(dir, "/", name));
+    expect(img.err == PNG_OK, cat3("decode ", name, cat(" ", img.msg)), fails);
+    if (img.err != PNG_OK) { return; }
+    let exp: []u8 = _zag_read_file(cat3(dir, "/", cat(name, ".rgba")));
+    expect(exp.len > 8, cat(name, " expected file"), fails);
+    let ew: i32 = (exp[0] as i32 << 24) | (exp[1] as i32 << 16) | (exp[2] as i32 << 8) | exp[3] as i32;
+    let eh: i32 = (exp[4] as i32 << 24) | (exp[5] as i32 << 16) | (exp[6] as i32 << 8) | exp[7] as i32;
+    expect(img.w == ew && img.h == eh, cat(name, " dimensions"), fails);
+    let n: i32 = ew * eh * 4;
+    let i: i32 = 0; let bad: i32 = 0;
+    while (i < n) {
+        if (img.px[i] != exp[8 + i]) { bad = i; i = n; }
+        i = i + 1;
+    }
+    expect(bad == 0, cat(name, " pixel bytes"), fails);
+}
+
+fn check_err(dir: []u8, name: []u8, code: i32, fails: *i32) void {
+    let img: PngImg = png_decode_file(cat3(dir, "/", name));
+    expect(img.err == code, cat3(name, " -> ", cat(img.msg, "")), fails);
+}
+
+fn main() i32 {
+    let f: i32 = 0;
+    let dir: []u8 = "tests/fixtures";
+    if (_zag_file_exists("tests/fixtures/rgb.png") == 0) { dir = "fixtures"; }
+    // every supported color type
+    check_fixture(dir, "rgb.png", &f);
+    check_fixture(dir, "rgba.png", &f);
+    check_fixture(dir, "gray.png", &f);
+    check_fixture(dir, "gray_alpha.png", &f);
+    check_fixture(dir, "palette.png", &f);
+    check_fixture(dir, "palette_opaque.png", &f);
+    // every row filter
+    check_fixture(dir, "filter0.png", &f);
+    check_fixture(dir, "filter1.png", &f);
+    check_fixture(dir, "filter2.png", &f);
+    check_fixture(dir, "filter3.png", &f);
+    check_fixture(dir, "filter4.png", &f);
+    // typed failures
+    check_err(dir, "crc_bad.png", PNG_E_CRC, &f);
+    check_err(dir, "trunc.png", PNG_E_TRUNC, &f);
+    check_err(dir, "interlaced.png", PNG_E_INTER, &f);
+    check_err(dir, "depth16.png", PNG_E_DEPTH, &f);
+    check_err(dir, "badsig.png", PNG_E_SIG, &f);
+
+    // pngz round-trip: write an RGB frame, read it back through the decoder
+    let w: i32 = 17; let h: i32 = 9;
+    let px: *u8 = (_zag_malloc(w * h * 3 + 64) as *u8);
+    let i: i32 = 0;
+    while (i < w * h) {
+        px[i * 3] = ((i * 37) & 255) as u8;
+        px[i * 3 + 1] = ((i * 91) & 255) as u8;
+        px[i * 3 + 2] = ((i * 13) & 255) as u8;
+        i = i + 1;
+    }
+    expect(pngz_write("/tmp/t_png_rt.png", px, w, h) == 0, "pngz write", &f);
+    let rt: PngImg = png_decode_file("/tmp/t_png_rt.png");
+    expect(rt.err == PNG_OK && rt.w == w && rt.h == h, "round-trip decode", &f);
+    let bad: i32 = 0;
+    if (rt.err == PNG_OK) {
+        i = 0;
+        while (i < w * h) {
+            if (rt.px[i * 4] != px[i * 3] || rt.px[i * 4 + 1] != px[i * 3 + 1] ||
+                rt.px[i * 4 + 2] != px[i * 3 + 2] || rt.px[i * 4 + 3] != 255) { bad = i; i = w * h; }
+            i = i + 1;
+        }
+    }
+    expect(bad == 0, "round-trip pixels", &f);
+
+    // the real logo decodes
+    let logo: PngImg = png_decode_file("/Users/Shared/micah/Documents/koryphaios-mobile/assets/kory-logo.png");
+    expect(logo.err == PNG_OK, cat("logo decode ", logo.msg), &f);
+    expect(logo.w == 512 && logo.h == 512, "logo is 512x512", &f);
+
+    if (f == 0) { _zag_println("t_png: checks complete, failures 0"); }
+    return f;
+}

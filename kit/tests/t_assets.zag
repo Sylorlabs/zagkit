@@ -1,0 +1,80 @@
+// kit/tests/t_assets.zag — asset registry, fit math, k_image/k_image_tint
+// pixels, Style/k_box, tab spec, brand fallback. Run from Zagkit/kit.
+@import("../kit.zag")
+
+fn chk(fails: *i32, ok: i32, what: []u8) void {
+    if (ok == 0) { fails.* = fails.* + 1; _zag_eprintln(cat("FAIL ", what)); }
+}
+
+fn px_at(ui: *Ui, xpt: i32, ypt: i32) i32 {
+    let i: i32 = (dv(ui, ypt) * ui.s.w + dv(ui, xpt)) * 3;
+    return ((ui.s.px[i] as i32) << 16) | ((ui.s.px[i + 1] as i32) << 8) | (ui.s.px[i + 2] as i32);
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fc: *Faces = faces_new();
+    chk(&fails, faces_load(fc), "fonts load");
+    let ui: *Ui = ui_new(DEV_SMALL, theme_kintsugi(), fc);
+
+    // registry: idempotent ids, unknown ids safe
+    let a: i32 = asset_add(ui.assets, "demo/assets/kory-logo.png");
+    let b: i32 = asset_add(ui.assets, "demo/assets/kory-logo.png");
+    let m: i32 = asset_add(ui.assets, "demo/assets/mono.png");
+    let bad: i32 = asset_add(ui.assets, "demo/assets/nope.png");
+    chk(&fails, a == b, "asset_add idempotent");
+    chk(&fails, a != m, "distinct ids");
+    chk(&fails, asset_ok(ui.assets, a), "logo decodes");
+    chk(&fails, asset_w(ui.assets, a) == 512, "logo width 512");
+    chk(&fails, asset_ok(ui.assets, bad) == 0, "missing asset not ok");
+    chk(&fails, asset_ok(ui.assets, 999) == 0, "unknown id not ok");
+    chk(&fails, asset_ok(ui.assets, -1) == 0, "negative id not ok");
+
+    // fit math
+    let rx: i32 = 0; let ry: i32 = 0; let rw: i32 = 0; let rh: i32 = 0;
+    fit_rect(200, 100, 0, 0, 100, 100, FIT_CONTAIN, &rx, &ry, &rw, &rh);
+    chk(&fails, rw == 100 && rh == 50 && ry == 25, "contain wide");
+    fit_rect(100, 200, 0, 0, 100, 100, FIT_CONTAIN, &rx, &ry, &rw, &rh);
+    chk(&fails, rw == 50 && rh == 100 && rx == 25, "contain tall");
+    fit_rect(200, 100, 0, 0, 100, 100, FIT_COVER, &rx, &ry, &rw, &rh);
+    chk(&fails, rh == 100 && rw == 200 && rx == -50, "cover wide");
+    fit_rect(200, 100, 10, 20, 30, 40, FIT_FILL, &rx, &ry, &rw, &rh);
+    chk(&fails, rx == 10 && ry == 20 && rw == 30 && rh == 40, "fill");
+
+    // drawing: tinted mono mask paints the tint where alpha is solid
+    ui_begin(ui);
+    let bg: i32 = px_at(ui, 5, 5);
+    chk(&fails, k_image(ui, bad, 0, 0, 40, 40, FIT_CONTAIN) != PNG_OK, "missing draws nothing, returns err");
+    chk(&fails, px_at(ui, 20, 20) == bg, "missing left bg");
+    chk(&fails, k_image_tint(ui, m, 0, 0, 40, 40, 0xFF0000) == PNG_OK, "tint draws");
+    chk(&fails, px_at(ui, 20, 20) == 0xFF0000, "tint centre is pure tint");
+    chk(&fails, px_at(ui, 1, 1) == bg, "tint transparent corner untouched");
+    // cache: second draw at the same size reuses the scaled copy
+    let cp: *u8 = ui.assets.a[m].cpx;
+    k_image_tint(ui, m, 0, 0, 40, 40, 0x00FF00);
+    chk(&fails, ui.assets.a[m].cpx == cp, "scaled cache reused");
+    chk(&fails, px_at(ui, 20, 20) == 0x00FF00, "retint");
+
+    // style: solid box fills its middle, gradient ends differ
+    ui_begin(ui);
+    k_box(ui, 50, 50, 100, 60, st_fill(0x123456, 8));
+    chk(&fails, px_at(ui, 100, 80) == 0x123456, "k_box fill");
+    k_box(ui, 50, 150, 100, 100, st_grad_v(0xFFFFFF, 0x000000, 0));
+    chk(&fails, px_at(ui, 100, 151) > px_at(ui, 100, 248), "gradient top lighter");
+    let st: Style = st_card(ui);
+    chk(&fails, st.shadow == ELEV_1 && st.border == ui.th.border, "card preset");
+    chk(&fails, ui.ov == 0, "no overflow");
+
+    // tabs
+    ui_tab(ui, 0, "One", IC_HOUSE);
+    ui_tab(ui, 1, "Two", IC_BOT);
+    chk(&fails, ui.tab_n == 2, "tab count");
+    chk(&fails, _zag_strcmp(ui_tab_label(ui, 1), "Two") != 0, "tab label");
+    ui_begin(ui);
+    k_tabbar(ui, 0, -1);
+    chk(&fails, ui.nhit == 2, "tabbar hits per tab");
+
+    if (fails == 0) { _zag_println("t_assets: PASS"); return 0; }
+    _zag_println(cat("t_assets: FAIL ", itos(fails)));
+    return 1;
+}

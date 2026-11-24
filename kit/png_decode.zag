@@ -1,0 +1,212 @@
+//  mobile/png_decode.zag — PNG reader: 8-bit gray / RGB / palette / gray+alpha
+//  / RGBA, all five row filters, non-interlaced only. 16-bit and interlaced
+//  files are rejected with typed errors. Decoded output is straight-alpha
+//  RGBA8 (premultiply happens in the scaler, k_logo).
+@import("../std/list.zag")
+@import("../std/zlib_inflate.zag")
+@import("pngz.zag")
+
+struct PngImg {
+    w: i32, h: i32,
+    px: *u8,          // RGBA8, w*h*4 (valid only when err == PNG_OK)
+    err: i32,
+    msg: []u8
+}
+
+const PNG_OK: i32 = 0;
+const PNG_E_SIG: i32 = 1;
+const PNG_E_CHUNK: i32 = 2;
+const PNG_E_CRC: i32 = 3;
+const PNG_E_TRUNC: i32 = 4;
+const PNG_E_DEPTH: i32 = 5;
+const PNG_E_INTER: i32 = 6;
+const PNG_E_COLOR: i32 = 7;
+const PNG_E_INFLATE: i32 = 8;
+const PNG_E_SIZE: i32 = 9;
+
+fn png_fail(code: i32, msg: []u8) PngImg {
+    return PngImg{ .w = 0, .h = 0, .px = 0 as *u8, .err = code, .msg = msg };
+}
+
+fn rd32(b: []u8, o: i32) i32 {
+    return (b[o] as i32 << 24) | (b[o + 1] as i32 << 16) | (b[o + 2] as i32 << 8) | (b[o + 3] as i32);
+}
+
+fn png_paeth(a: i32, b: i32, c: i32) i32 {
+    let p: i32 = a + b - c;
+    let pa: i32 = absi(p - a); let pb: i32 = absi(p - b); let pc: i32 = absi(p - c);
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+// channels for a color type (0 gray, 2 rgb, 3 palette, 4 ga, 6 rgba); -1 bad
+fn png_channels(ct: i32) i32 {
+    if (ct == 0) { return 1; }
+    if (ct == 2) { return 3; }
+    if (ct == 3) { return 1; }
+    if (ct == 4) { return 2; }
+    if (ct == 6) { return 4; }
+    return -1;
+}
+
+fn png_decode(bytes: []u8) PngImg {
+    if (bytes.len < 8) { return png_fail(PNG_E_TRUNC, "png: truncated header"); }
+    // signature
+    if (bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
+        bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10) {
+        return png_fail(PNG_E_SIG, "png: bad signature");
+    }
+    let ct: *i64 = crc_tab_new();
+    let base: *u8 = (_zag_slice_ptr(bytes) as *u8);
+    let w: i32 = 0; let h: i32 = 0; let depth: i32 = 0; let color: i32 = -1; let inter: i32 = 0;
+    let plte: *u8 = (_zag_malloc(768 + 8) as *u8);      // 256 rgb
+    let trns: *u8 = (_zag_malloc(256 + 8) as *u8);     // 256 alpha
+    let ntrns: i32 = 0; let nplte: i32 = 0;
+    // gray/rgb tRNS key (rare; applied when present)
+    let tg: i32 = -1; let tr: i32 = -1; let tgc: i32 = -1; let tb: i32 = -1;
+    let idat: *u8 = (_zag_malloc(bytes.len + 8) as *u8);
+    let nidat: i32 = 0;
+    let off: i32 = 8;
+    let saw_ihdr: i32 = 0; let saw_iend: i32 = 0;
+    while (off < bytes.len && saw_iend == 0) {
+        if (off + 12 > bytes.len) { return png_fail(PNG_E_TRUNC, "png: truncated chunk"); }
+        let clen: i32 = rd32(bytes, off);
+        if (clen < 0 || off + 12 + clen > bytes.len) { return png_fail(PNG_E_TRUNC, "png: truncated chunk data"); }
+        let ty: i32 = rd32(bytes, off + 4);
+        // crc covers type || data
+        let want: i64 = rd32(bytes, off + 8 + clen) as i64 & 4294967295;
+        let got: i64 = crc_run(ct, 4294967295, base + off + 4, clen + 4) ^ 4294967295;
+        if (got != want) { return png_fail(PNG_E_CRC, "png: chunk crc mismatch"); }
+        if (ty == 1229472850) {                    // IHDR
+            if (saw_ihdr != 0 || clen != 13) { return png_fail(PNG_E_CHUNK, "png: bad IHDR"); }
+            saw_ihdr = 1;
+            w = rd32(bytes, off + 8); h = rd32(bytes, off + 12);
+            depth = bytes[off + 16] as i32; color = bytes[off + 17] as i32;
+            inter = bytes[off + 20] as i32;
+        } else if (ty == 1347179589) {             // PLTE
+            if (clen % 3 != 0 || clen > 768) { return png_fail(PNG_E_CHUNK, "png: bad PLTE"); }
+            nplte = clen / 3;
+            let k: i32 = 0;
+            while (k < clen) { plte[k] = bytes[off + 8 + k]; k = k + 1; }
+        } else if (ty == 1951551059) {             // tRNS
+            if (color == 3) {
+                if (clen > 256) { return png_fail(PNG_E_CHUNK, "png: bad tRNS"); }
+                let k: i32 = 0;
+                while (k < clen) { trns[k] = bytes[off + 8 + k]; k = k + 1; }
+                ntrns = clen;
+            } else if (color == 0 && clen >= 2) {
+                tg = (bytes[off + 8] as i32 << 8) | bytes[off + 9] as i32;
+            } else if (color == 2 && clen >= 6) {
+                tr = (bytes[off + 8] as i32 << 8) | bytes[off + 9] as i32;
+                tgc = (bytes[off + 10] as i32 << 8) | bytes[off + 11] as i32;
+                tb = (bytes[off + 12] as i32 << 8) | bytes[off + 13] as i32;
+            }
+        } else if (ty == 1229209940) {             // IDAT
+            let k: i32 = 0;
+            while (k < clen) { idat[nidat + k] = bytes[off + 8 + k]; k = k + 1; }
+            nidat = nidat + clen;
+        } else if (ty == 1229278788) {             // IEND
+            saw_iend = 1;
+        }
+        off = off + 12 + clen;
+    }
+    if (saw_ihdr == 0) { return png_fail(PNG_E_CHUNK, "png: missing IHDR"); }
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) { return png_fail(PNG_E_SIZE, "png: bad dimensions"); }
+    if (depth != 8) { return png_fail(PNG_E_DEPTH, "png: only 8-bit channels supported"); }
+    if (inter != 0) { return png_fail(PNG_E_INTER, "png: interlaced (Adam7) not supported"); }
+    let ch: i32 = png_channels(color);
+    if (ch < 0) { return png_fail(PNG_E_COLOR, "png: unsupported color type"); }
+    if (nidat == 0) { return png_fail(PNG_E_CHUNK, "png: missing IDAT"); }
+    let stride: i32 = w * ch;
+    let need: i64 = (h as i64) * (stride as i64 + 1);
+    let zr: ZlibInflateResult = zlib_inflate(idat[0..nidat], need + 64);
+    if (zr.bytes.len as i64 != need) { return png_fail(PNG_E_INFLATE, "png: inflate failed or wrong size"); }
+    let raw: *u8 = _zag_slice_ptr(zr.bytes.data[0..zr.bytes.len]) as *u8;
+    let px: *u8 = (_zag_malloc(w * h * 4 + 64) as *u8);
+    // unfilter + expand a row at a time; prv holds the RECONSTRUCTED row
+    // above (Up/Average/Paeth need decoded bytes, not filtered ones)
+    let cur: *u8 = (_zag_malloc(stride + 8) as *u8);
+    let prv: *u8 = (_zag_malloc(stride + 8) as *u8);
+    let y: i32 = 0;
+    while (y < h) {
+        let f: i32 = raw[y * (stride + 1)] as i32;
+        if (f > 4) { return png_fail(PNG_E_CHUNK, "png: bad row filter"); }
+        let src: i32 = y * (stride + 1) + 1;
+        let x: i32 = 0;
+        while (x < stride) {
+            let v: i32 = raw[src + x] as i32;
+            let a: i32 = 0; let b: i32 = 0; let c: i32 = 0;
+            if (x >= ch) { a = cur[x - ch] as i32; }
+            if (y > 0) { b = prv[x] as i32; }
+            if (x >= ch && y > 0) { c = prv[x - ch] as i32; }
+            let r: i32 = v;
+            if (f == 1) { r = v + a; }
+            else if (f == 2) { r = v + b; }
+            else if (f == 3) { r = v + (a + b) / 2; }
+            else if (f == 4) { r = v + png_paeth(a, b, c); }
+            cur[x] = (r & 255) as u8;
+            x = x + 1;
+        }
+        // copy cur -> prv for the next row's filter predictors
+        x = 0;
+        while (x < stride) { prv[x] = cur[x]; x = x + 1; }
+        // expand to RGBA
+        let o: i32 = y * w * 4;
+        if (color == 6) {
+            x = 0;
+            while (x < w) {
+                px[o + x * 4] = cur[x * 4]; px[o + x * 4 + 1] = cur[x * 4 + 1];
+                px[o + x * 4 + 2] = cur[x * 4 + 2]; px[o + x * 4 + 3] = cur[x * 4 + 3];
+                x = x + 1;
+            }
+        } else if (color == 2) {
+            x = 0;
+            while (x < w) {
+                let r: i32 = cur[x * 3] as i32; let g: i32 = cur[x * 3 + 1] as i32; let bl: i32 = cur[x * 3 + 2] as i32;
+                px[o + x * 4] = r as u8; px[o + x * 4 + 1] = g as u8; px[o + x * 4 + 2] = bl as u8;
+                let al: i32 = 255;
+                if (r == tr && g == tgc && bl == tb) { al = 0; }
+                px[o + x * 4 + 3] = al as u8;
+                x = x + 1;
+            }
+        } else if (color == 0) {
+            x = 0;
+            while (x < w) {
+                let g: i32 = cur[x] as i32;
+                px[o + x * 4] = g as u8; px[o + x * 4 + 1] = g as u8; px[o + x * 4 + 2] = g as u8;
+                let al: i32 = 255;
+                if (g == tg) { al = 0; }
+                px[o + x * 4 + 3] = al as u8;
+                x = x + 1;
+            }
+        } else if (color == 4) {
+            x = 0;
+            while (x < w) {
+                let g: i32 = cur[x * 2] as i32;
+                px[o + x * 4] = g as u8; px[o + x * 4 + 1] = g as u8; px[o + x * 4 + 2] = g as u8;
+                px[o + x * 4 + 3] = cur[x * 2 + 1];
+                x = x + 1;
+            }
+        } else {
+            x = 0;
+            while (x < w) {
+                let idx: i32 = cur[x] as i32;
+                if (idx >= nplte) { return png_fail(PNG_E_CHUNK, "png: palette index out of range"); }
+                px[o + x * 4] = plte[idx * 3]; px[o + x * 4 + 1] = plte[idx * 3 + 1];
+                px[o + x * 4 + 2] = plte[idx * 3 + 2];
+                let al: i32 = 255;
+                if (idx < ntrns) { al = trns[idx] as i32; }
+                px[o + x * 4 + 3] = al as u8;
+                x = x + 1;
+            }
+        }
+        y = y + 1;
+    }
+    return PngImg{ .w = w, .h = h, .px = px, .err = PNG_OK, .msg = "" };
+}
+
+fn png_decode_file(path: []u8) PngImg {
+    if (_zag_file_exists(path) == 0) { return png_fail(PNG_E_TRUNC, "png: file not found"); }
+    return png_decode(_zag_read_file(path));
+}

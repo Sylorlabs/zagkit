@@ -1,0 +1,30 @@
+// kit/tests/t_widgets.zag — markdown + text edit + scroll set compile and
+// render in a kit-only program (no app router). Run from Zagkit/kit.
+@import("../kit.zag")
+@import("../textedit.zag")
+@import("../markdown.zag")
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let fc: *Faces = faces_new();
+    if (faces_load(fc) == 0) { _zag_eprintln("fonts"); return 2; }
+    let ui: *Ui = ui_new(DEV_IPHONE, theme_kintsugi(), fc);
+    let ss: *Scrolls = scrolls_new(16);
+    let md: *Md = md_new();
+    let te: *TextEdit = te_new(500, "Message", TY_BASE);
+    te_insert(te, "héllo wörld");
+    te_backspace(te);
+    if (_zag_strcmp(te_text(te), "héllo wörl") == 0) { fails = fails + 1; _zag_eprintln("FAIL te utf8 backspace"); }
+    ui_begin(ui);
+    let src: []u8 = "# Title\n\nSome **bold** and `code` with a [link](https://x.dev).\n\n- one\n- two\n\n```zag\nfn main() i32 { return 0; } // a line long enough to need horizontal panning in the card\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let h: i32 = md_draw(ui, ss, md, src, 16, 120, ui.w - 32, 2000, 700);
+    if (h < 200) { fails = fails + 1; _zag_eprintln(cat("FAIL md height ", itos(h))); }
+    if (ss.n < 1) { fails = fails + 1; _zag_eprintln("FAIL code block did not claim a pan scroll"); }
+    let th: i32 = te_draw(ui, te, 16, 120 + h + 16, ui.w - 32, IC_SEARCH, 1);
+    if (th < 44) { fails = fails + 1; _zag_eprintln("FAIL te height"); }
+    scrolls_step(ss);
+    pngz_write("../out/kit-tests/widgets.png", ui.s.px, ui.s.w, ui.s.h);
+    if (ui.ov != 0) { fails = fails + 1; _zag_eprintln("FAIL overflow"); }
+    if (fails == 0) { _zag_println("t_widgets: PASS"); return 0; }
+    return 1;
+}

@@ -1,0 +1,134 @@
+// link.zag — transport-agnostic byte link for the client stack.
+//
+// One abstraction over every byte transport the app can run on:
+//   * link_tcp.zag  — plain IPv4 sockets (macOS/Linux; _zag_raw_syscall)
+//   * tls_nw.zag    — Network.framework nw_connection: plain TCP AND TLS,
+//                     hostname DNS via nw_endpoint_create_host (Apple, iOS-legal)
+//
+// NetLink itself is opaque-conn + ops table, so THIS file has no imports that
+// emit platform calls: it compiles under the closed iOS audit and under the
+// stock desktop compiler unchanged. The transport is injected by the caller —
+// http.zag/ws.zag/client.zag take `tls: *LinkTls` and never name a transport.
+//
+// Semantics preserved from the socket stack:
+//   * bounded buffers, per-call timeouts, EOF -> NET_ERR_CLOSED
+//   * secure link requested but ops can't do TLS -> NET_ERR_TLS
+//   * ops missing entirely -> NET_ERR_CONNECT (no transport registered)
+
+@import("url.zag")
+@import("../../std/list.zag")
+
+const NET_OK: i32 = 0;
+const NET_ERR_URL: i32 = 1;
+const NET_ERR_DNS: i32 = 2;
+const NET_ERR_CONNECT: i32 = 3;
+const NET_ERR_TLS: i32 = 4;
+const NET_ERR_IO: i32 = 5;
+const NET_ERR_TIMEOUT: i32 = 6;
+const NET_ERR_CLOSED: i32 = 8;
+const NET_ERR_MALFORMED: i32 = 9;
+const NET_ERR_LIMIT: i32 = 7;
+const NET_ERR_STATUS: i32 = 10;
+
+// transport ops table. conn is an opaque *u8 owned by the impl between
+// connect and close. `can_tls` says the impl may be asked for secure==1.
+// close returns i32 (void fns can't be struct-literal fn values under 2026).
+struct LinkTls {
+    connect: fn(host: []u8, port: i32, secure: i32, timeout_ms: i32) *u8,
+    send: fn(c: *u8, buf: []u8, timeout_ms: i32) i32,
+    recv: fn(c: *u8, out: []u8, n: i32, timeout_ms: i32) i32,
+    readable: fn(c: *u8, timeout_ms: i32) i32,
+    close: fn(c: *u8) i32,
+    live: i32,
+    can_tls: i32,
+}
+
+struct NetLink {
+    conn: *u8,
+    tls: *LinkTls,
+    io_ms: i32,
+}
+
+fn link_dead_connect(host: []u8, port: i32, secure: i32,
+                     timeout_ms: i32) *u8 { return null as *u8; }
+fn link_dead_send(c: *u8, buf: []u8, timeout_ms: i32) i32 { return NET_ERR_CLOSED; }
+fn link_dead_recv(c: *u8, out: []u8, n: i32, timeout_ms: i32) i32 { return NET_ERR_CLOSED; }
+fn link_dead_readable(c: *u8, timeout_ms: i32) i32 { return 0 - 1; }
+fn link_dead_close(c: *u8) i32 { return 0; }
+
+// no transport registered — every link op fails typed without a crash
+fn link_tls_none() LinkTls {
+    return LinkTls{ .connect = link_dead_connect, .send = link_dead_send,
+        .recv = link_dead_recv, .readable = link_dead_readable,
+        .close = link_dead_close, .live = 0, .can_tls = 0 };
+}
+
+fn link_closed_link() NetLink {
+    return NetLink{ .conn = null as *u8, .tls = null as *LinkTls, .io_ms = 30000 };
+}
+
+fn link_io_err(code: i64) i32 {
+    if (code == 0 - 7007 || code == 0 - 11 || code == 0 - 35 ||
+        code == 0 - 60 || code == 0 - 110) { return NET_ERR_TIMEOUT; }
+    if (code == 0 - 7004) { return NET_ERR_CLOSED; }
+    return NET_ERR_MALFORMED;
+}
+
+// open l to host:port through the injected ops. secure==1 requires
+// tls.can_tls; non-literal hosts need an impl that resolves names (nw does
+// via nw_endpoint_create_host; the socket impl only accepts dotted IPv4).
+fn link_connect(l: *NetLink, host: []u8, port: i32, secure: i32,
+                timeout_ms: i32, tls: *LinkTls) i32 {
+    l.* = link_closed_link();
+    if (tls == null as *LinkTls || tls.live == 0) {
+        if (secure != 0) { return NET_ERR_TLS; }
+        return NET_ERR_CONNECT;
+    }
+    if (secure != 0 && tls.can_tls == 0) { return NET_ERR_TLS; }
+    let conn: *u8 = tls.*.connect(host, port, secure, timeout_ms);
+    if (conn == null as *u8) { return NET_ERR_CONNECT; }
+    l.conn = conn;
+    l.tls = tls;
+    l.io_ms = timeout_ms;
+    return NET_OK;
+}
+
+fn link_send_all(l: *NetLink, buf: []u8) i32 {
+    if (l.conn == null as *u8 || l.tls == null as *LinkTls) {
+        return NET_ERR_CLOSED;
+    }
+    return l.tls.*.send(l.conn, buf, l.io_ms);
+}
+
+// recv exactly n bytes appending to out; NET_OK or a mapped error
+fn link_recv_n(l: *NetLink, out: *ArrayList[u8], n: i32) i32 {
+    if (n == 0) { return NET_OK; }
+    if (l.conn == null as *u8 || l.tls == null as *LinkTls) {
+        return NET_ERR_CLOSED;
+    }
+    let base: i32 = out.len;
+    let i: i32 = 0;
+    while (i < n) { push[u8](out, 0); i = i + 1; }
+    let e: i32 = l.tls.*.recv(l.conn, out.data[base..base + n], n, l.io_ms);
+    if (e != NET_OK) { out.len = base; }
+    return e;
+}
+
+fn link_recv_byte(l: *NetLink, out: *ArrayList[u8]) i32 {
+    return link_recv_n(l, out, 1);
+}
+
+// 1 = readable now, 0 = nothing within timeout_ms, -1 = closed/err
+fn link_readable(l: *NetLink, timeout_ms: i32) i32 {
+    if (l.conn == null as *u8 || l.tls == null as *LinkTls) { return 0 - 1; }
+    return l.tls.*.readable(l.conn, timeout_ms);
+}
+
+fn link_set_io_ms(l: *NetLink, ms: i32) void { l.io_ms = ms; }
+
+fn link_close(l: *NetLink) void {
+    if (l.conn != null as *u8 && l.tls != null as *LinkTls) {
+        let _c: i32 = l.tls.*.close(l.conn);
+    }
+    l.conn = null as *u8;
+}

@@ -1,0 +1,69 @@
+// link_tcp.zag — LinkTls ops over the IPv4 socket stack (net_ipv4.zag).
+//
+// Desktop/unix transport: plain TCP on dotted-IPv4 or resolvable-via-
+// url_host_ipv4 hosts only (no TLS, no DNS resolver — secure==1 and
+// non-literal hosts fail in connect). Compiled under the STOCK compiler for
+// tests and any non-Apple build; iOS never imports this file (nw_connection
+// covers TCP+TLS+DNS there, see tls_nw.zag).
+//
+// Conn boxing: connect mallocs a NetTcpStream cell; ops cast back. close
+// releases fd + cell. Per-call timeout_ms re-arms SO_RCVTIMEO/SO_SNDTIMEO so
+// link_set_io_ms stays honest for mid-connection changes.
+
+@import("link.zag")
+@import("url.zag")
+@import("../../std/net_ipv4.zag") as net
+@import("../../std/list.zag")
+
+fn ltcp_connect(host: []u8, port: i32, secure: i32, timeout_ms: i32) *u8 {
+    if (secure != 0) { return null as *u8; }   // can_tls guard catches first
+    let addr: i64 = url_host_ipv4(host);
+    if (addr < 0) { return null as *u8; }
+    let conn: net.NetTcpStreamResult = net.net_tcp_connect_ipv4(
+        net.net_ipv4_endpoint(addr, port), timeout_ms);
+    if (conn.ok == 0) { return null as *u8; }
+    let cell: *net.NetTcpStream = (_zag_malloc(@sizeOf[net.NetTcpStream]()) as *net.NetTcpStream);
+    cell.* = net.net_tcp_stream_take(&conn);
+    return cell as *u8;
+}
+
+fn ltcp_send(c: *u8, buf: []u8, timeout_ms: i32) i32 {
+    let s: *net.NetTcpStream = c as *net.NetTcpStream;
+    if (s.*.open == 0) { return NET_ERR_CLOSED; }
+    let _t: i64 = net.net_set_timeouts(s.*.fd, timeout_ms);
+    let wr: net.NetIoResult = net.net_tcp_send_all(s, buf);
+    if (wr.ok == 0) { return link_io_err(wr.code); }
+    return NET_OK;
+}
+
+fn ltcp_recv(c: *u8, out: []u8, n: i32, timeout_ms: i32) i32 {
+    let s: *net.NetTcpStream = c as *net.NetTcpStream;
+    if (s.*.open == 0) { return NET_ERR_CLOSED; }
+    let _t: i64 = net.net_set_timeouts(s.*.fd, timeout_ms);
+    let r: net.NetIoResult = net.net_tcp_recv_exact(s, out, n);
+    if (r.ok == 0) { return link_io_err(r.code); }
+    return NET_OK;
+}
+
+fn ltcp_readable(c: *u8, timeout_ms: i32) i32 {
+    let s: *net.NetTcpStream = c as *net.NetTcpStream;
+    if (s.*.open == 0) { return 0 - 1; }
+    let revents: i32 = 0;
+    let rc: i64 = net.net_poll_one(s.*.fd, 1, timeout_ms, &revents);
+    if (rc <= 0) { return 0; }
+    if ((revents & 56) != 0) { return 0 - 1; }  // ERR/HUP/NVAL
+    return 1;
+}
+
+fn ltcp_close(c: *u8) i32 {
+    let s: *net.NetTcpStream = c as *net.NetTcpStream;
+    if (s.*.open != 0) { let _rc: i64 = net.net_tcp_stream_close(s); }
+    _zag_free(c as *i8);
+    return 0;
+}
+
+fn link_tcp_ops() LinkTls {
+    return LinkTls{ .connect = ltcp_connect, .send = ltcp_send,
+        .recv = ltcp_recv, .readable = ltcp_readable,
+        .close = ltcp_close, .live = 1, .can_tls = 0 };
+}

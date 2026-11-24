@@ -1,0 +1,167 @@
+// ============================================================================
+//  kit/style.zag — declarative box styling: fill, gradient, radius, border,
+//  elevation shadow, opacity. One call (k_box) replaces the hand-stacked
+//  k_shadow + k_rrect + k_rstroke sequences screens used to write per app.
+//
+//      let st: Style = st_card(ui);            // theme-aware preset
+//      st.shadow = ELEV_2;                     // tweak one property
+//      k_box(ui, x, y, w, h, st);
+//
+//      k_box(ui, x, y, w, h, st_grad_v(ui.th.accent, ui.th.accent_hover, 14));
+//
+//  Elevations are the kit's shadow scale (blur / y-offset in pt, alpha as a
+//  fraction of the theme's shadow_a), so dark and light themes stay balanced.
+// ============================================================================
+
+const ELEV_0: i32 = 0;   // flat
+const ELEV_1: i32 = 1;   // controls, chips          (blur 4,  dy 1)
+const ELEV_2: i32 = 2;   // cards                    (blur 10, dy 3)
+const ELEV_3: i32 = 3;   // popovers, menus          (blur 18, dy 6)
+const ELEV_4: i32 = 4;   // sheets, drawers, modals  (blur 28, dy 10)
+
+const GRAD_NONE: i32 = 0;
+const GRAD_V: i32 = 1;   // fill at top -> fill2 at bottom
+const GRAD_H: i32 = 2;   // fill at left -> fill2 at right
+
+struct Style {
+    fill: i32,       // 0xRRGGBB, or -1 for no fill
+    fill2: i32,      // gradient end colour (used when grad != GRAD_NONE)
+    grad: i32,
+    alpha: i32,      // 0..255 fill opacity
+    radius: i32,     // pt; R_FULL (999) = capsule
+    border: i32,     // hairline colour, or -1
+    shadow: i32,     // ELEV_*
+    shadow_rgb: i32  // reserved: shadows are neutral black today
+}
+
+fn style_none() Style {
+    return Style{ .fill = -1, .fill2 = -1, .grad = GRAD_NONE, .alpha = 255, .radius = 0,
+                  .border = -1, .shadow = ELEV_0, .shadow_rgb = 0 };
+}
+
+fn st_fill(rgb: i32, radius: i32) Style {
+    let s: Style = style_none();
+    s.fill = rgb; s.radius = radius;
+    return s;
+}
+
+fn st_grad_v(top: i32, bottom: i32, radius: i32) Style {
+    let s: Style = st_fill(top, radius);
+    s.fill2 = bottom; s.grad = GRAD_V;
+    return s;
+}
+
+fn st_grad_h(left: i32, right: i32, radius: i32) Style {
+    let s: Style = st_fill(left, radius);
+    s.fill2 = right; s.grad = GRAD_H;
+    return s;
+}
+
+// ------------------------------------------------- theme-aware presets --
+fn st_card(ui: *Ui) Style {
+    let s: Style = st_fill(ui.th.s2, R_XL);
+    s.border = ui.th.border; s.shadow = ELEV_1;
+    return s;
+}
+
+fn st_elevated(ui: *Ui) Style {
+    let s: Style = st_fill(ui.th.s3, R_XL);
+    s.border = ui.th.border; s.shadow = ELEV_3;
+    return s;
+}
+
+fn st_sheet(ui: *Ui) Style {
+    let s: Style = st_fill(ui.th.s1, R_XXL);
+    s.border = ui.th.border; s.shadow = ELEV_4;
+    return s;
+}
+
+fn st_chip(ui: *Ui) Style {
+    let s: Style = st_fill(ui.th.s3, R_FULL);
+    s.border = ui.th.border;
+    return s;
+}
+
+fn st_accent(ui: *Ui) Style {
+    let s: Style = st_grad_v(ui.th.accent_hover, ui.th.accent, R_LG);
+    s.shadow = ELEV_1;
+    return s;
+}
+
+// ----------------------------------------------------------- shadows --
+fn elev_blur(e: i32) i32 {
+    if (e == ELEV_1) { return 4; }
+    if (e == ELEV_2) { return 10; }
+    if (e == ELEV_3) { return 18; }
+    if (e == ELEV_4) { return 28; }
+    return 0;
+}
+fn elev_dy(e: i32) i32 {
+    if (e == ELEV_1) { return 1; }
+    if (e == ELEV_2) { return 3; }
+    if (e == ELEV_3) { return 6; }
+    if (e == ELEV_4) { return 10; }
+    return 0;
+}
+// per-mille of the theme's shadow_a
+fn elev_k(e: i32) i32 {
+    if (e == ELEV_1) { return 450; }
+    if (e == ELEV_2) { return 650; }
+    if (e == ELEV_3) { return 850; }
+    if (e == ELEV_4) { return 1000; }
+    return 0;
+}
+
+fn k_elevation(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, e: i32) void {
+    if (e <= ELEV_0) { return; }
+    let rr: i32 = imin(r, imin(w, h) / 2);
+    k_shadow(ui, x, y, w, h, rr, elev_blur(e), elev_dy(e), (ui.th.shadow_a * elev_k(e)) / 1000);
+}
+
+// ---------------------------------------------------------- gradient --
+fn lerp_rgb(a: i32, b: i32, t1000: i32) i32 { return mix(b, a, t1000); }
+
+// rounded-rect gradient fill, banded one device px at a time through the
+// surface clip (exact AA corners, no extra mask buffers)
+fn k_grad_rrect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, c0: i32, c1: i32,
+                dir: i32, alpha: i32) void {
+    audit_x(ui, x as f64, (x + w) as f64, "gradient");
+    let saved: Clip = ui_clip_get(ui);
+    let s: *Surface = ui.s;
+    let ox0: i32 = s.clx0; let oy0: i32 = s.cly0; let ox1: i32 = s.clx1; let oy1: i32 = s.cly1;
+    let X: i32 = dx(ui, x); let Y: i32 = dv(ui, y);
+    let W: i32 = dv(ui, w); let H: i32 = dv(ui, h); let R: i32 = dv(ui, imin(r, imin(w, h) / 2));
+    let n: i32 = H;
+    if (dir == GRAD_H) { n = W; }
+    let i: i32 = 0;
+    while (i < n) {
+        let t: i32 = 0;
+        if (n > 1) { t = (i * 1000) / (n - 1); }
+        let c: i32 = lerp_rgb(c0, c1, t);
+        if (dir == GRAD_H) {
+            surf_clip(s, cl_max(ox0, X + i), oy0, cl_min(ox1, X + i + 1), oy1);
+        } else {
+            surf_clip(s, ox0, cl_max(oy0, Y + i), ox1, cl_min(oy1, Y + i + 1));
+        }
+        if (s.clx1 > s.clx0 && s.cly1 > s.cly0) {
+            fill_round_rect(s, X, Y, W, H, R, c, alpha);
+        }
+        i = i + 1;
+    }
+    ui_clip_set(ui, saved);
+}
+
+// ---------------------------------------------------------------- box --
+fn k_box(ui: *Ui, x: i32, y: i32, w: i32, h: i32, st: Style) void {
+    if (w <= 0 || h <= 0) { return; }
+    let r: i32 = imin(st.radius, imin(w, h) / 2);
+    k_elevation(ui, x, y, w, h, r, st.shadow);
+    if (st.fill >= 0) {
+        if (st.grad != GRAD_NONE && st.fill2 >= 0) {
+            k_grad_rrect(ui, x, y, w, h, r, st.fill, st.fill2, st.grad, st.alpha);
+        } else {
+            k_rrect_a(ui, x, y, w, h, r, st.fill, st.alpha);
+        }
+    }
+    if (st.border >= 0) { k_rstroke(ui, x, y, w, h, r, st.border); }
+}

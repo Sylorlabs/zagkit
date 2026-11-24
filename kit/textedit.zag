@@ -1,0 +1,522 @@
+// ============================================================================
+//  mobile/textedit.zag — W2 editable text: a UTF-8 buffer with a byte-safe
+//  caret, anchor/focus selection, word ops, caret geometry shared with the
+//  kit's greedy wrapper, tap-to-place, 1..6 line growth with an internal
+//  scroll beyond the cap, placeholder/focus/selection drawing, and the
+//  mobile-side text/key event kinds (no changes to ../app.zag).
+//
+//  Grapheme model: a cursor step never lands inside a multi-byte UTF-8
+//  sequence, inside base+combining-mark runs (incl. variation selectors and
+//  emoji modifiers) or inside an emoji ZWJ chain (E1 ZWJ E2 steps as one).
+//  Regional-indicator flag pairs and emoji tag sequences are NOT grouped —
+//  documented limitation.
+// ============================================================================
+
+@import("scroll.zag")
+
+// mobile-side event kinds (EV_PRESS/MOVE/RELEASE = 5/6/7 live in scroll.zag)
+const EV_TEXT: i32 = 8;      // key = Unicode codepoint to insert at the caret
+const EV_KEYDOWN: i32 = 9;   // key = TEK_* named key; btn bit 0 = Shift
+
+const TEK_BACK: i32 = 1;
+const TEK_DELETE: i32 = 2;
+const TEK_LEFT: i32 = 3;
+const TEK_RIGHT: i32 = 4;
+const TEK_UP: i32 = 5;
+const TEK_DOWN: i32 = 6;
+const TEK_RETURN: i32 = 7;
+const TEK_WORD_L: i32 = 8;
+const TEK_WORD_R: i32 = 9;
+const TEK_DEL_WORD: i32 = 10;
+const TEK_SELECT_ALL: i32 = 11;
+const TEK_HOME: i32 = 12;
+const TEK_END: i32 = 13;
+
+const TE_MAXLINES: i32 = 6;   // 1..6 lines, then internal scrolling
+const TE_LH: i32 = 22;        // draft line pitch (matches transcript 14/22)
+
+struct TextEdit {
+    id: i32,
+    buf: *u8, cap: i32, len: i32,
+    caret: i32,            // byte index, always a cluster boundary
+    anchor: i32,           // selection anchor; == caret → collapsed caret
+    placeholder: []u8,
+    size: i32,             // drawn type size
+    scroll: *Scroll,       // internal scroll when lines > TE_MAXLINES
+    // last drawn layout (tap placement / vertical moves)
+    lx: i32, ly: i32, lmaxw: f64, loff: i32
+}
+
+fn te_new(id: i32, placeholder: []u8, size: i32) *TextEdit {
+    let te: *TextEdit = (_zag_malloc(@sizeOf[TextEdit]() + 64) as *TextEdit);
+    te.id = id;
+    te.cap = 256;
+    te.buf = (_zag_malloc(te.cap + 64) as *u8);
+    te.len = 0; te.caret = 0; te.anchor = 0;
+    te.placeholder = placeholder;
+    te.size = size;
+    te.scroll = (_zag_malloc(@sizeOf[Scroll]() + 64) as *Scroll);
+    sv_init(te.scroll, 0, 0);
+    te.lx = 0; te.ly = 0; te.lmaxw = 0.0; te.loff = 0;
+    return te;
+}
+
+fn te_text(te: *TextEdit) []u8 { return te.buf[0..te.len]; }
+
+fn te_set(te: *TextEdit, s: []u8) void {
+    while (te.cap < s.len + 16) { te.cap = te.cap * 2; te.buf = (_zag_malloc(te.cap + 64) as *u8); }
+    let i: i32 = 0;
+    while (i < s.len) { te.buf[i] = s[i]; i = i + 1; }
+    te.len = s.len;
+    te.caret = te.len; te.anchor = te.caret;
+}
+
+fn te_clear(te: *TextEdit) void { te.len = 0; te.caret = 0; te.anchor = 0; }
+
+// ---------------------------------------------------------- graphemes ==
+fn te_combining(cp: i32) i32 {
+    if (cp >= 0x0300 && cp <= 0x036F) { return 1; }   // combining diacriticals
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) { return 1; }
+    if (cp >= 0x1DC0 && cp <= 0x1DFF) { return 1; }
+    if (cp >= 0x20D0 && cp <= 0x20FF) { return 1; }
+    if (cp >= 0xFE00 && cp <= 0xFE0F) { return 1; }   // variation selectors
+    if (cp >= 0x1F3FB && cp <= 0x1F3FF) { return 1; } // emoji modifiers
+    return 0;
+}
+
+fn te_prev_char(str: []u8, i: i32) i32 {
+    let p: i32 = i - 1;
+    while (p > 0 && ((str[p] as i32) & 0xC0) == 0x80) { p = p - 1; }
+    return p;
+}
+
+// end of the grapheme cluster starting at byte i (i at a char boundary)
+fn te_cluster_end(str: []u8, i: i32) i32 {
+    let e: i32 = i + utf8_len(str, i);
+    let done: i32 = 0;
+    while (e < str.len && done == 0) {
+        let cp: i32 = utf8_code(str, e);
+        if (te_combining(cp) != 0) { e = e + utf8_len(str, e); }
+        else if (cp == 0x200D) {
+            // ZWJ chains the following codepoint into the same cluster
+            e = e + utf8_len(str, e);
+            if (e < str.len) { e = e + utf8_len(str, e); }
+        } else { done = 1; }
+    }
+    return e;
+}
+
+// start of the cluster containing the byte just left of i
+fn te_cluster_start(str: []u8, i: i32) i32 {
+    if (i <= 0) { return 0; }
+    let p: i32 = te_prev_char(str, i);
+    let done: i32 = 0;
+    while (p > 0 && done == 0) {
+        let cp: i32 = utf8_code(str, p);
+        if (te_combining(cp) != 0) { p = te_prev_char(str, p); }
+        else if (cp == 0x200D) { p = te_prev_char(str, p); }
+        else {
+            // joined from the left by a ZWJ? then the cluster starts earlier
+            let q: i32 = te_prev_char(str, p);
+            if (utf8_code(str, q) == 0x200D) { p = q; }
+            else { done = 1; }
+        }
+    }
+    return p;
+}
+
+// byte index -> nearest cluster boundary at or before it
+fn te_clamp(str: []u8, pos: i32) i32 {
+    let p: i32 = 0;
+    while (p < pos) {
+        let q: i32 = te_cluster_end(str, p);
+        if (q > pos) { return p; }
+        if (q <= p) { return pos; }
+        p = q;
+    }
+    return p;
+}
+
+fn te_is_word(cp: i32) i32 {
+    if (cp >= 0x80) { return 1; }
+    if (cp >= 97 && cp <= 122) { return 1; }
+    if (cp >= 65 && cp <= 90) { return 1; }
+    if (cp >= 48 && cp <= 57) { return 1; }
+    if (cp == 95) { return 1; }
+    return 0;
+}
+
+fn te_word_left(str: []u8, i: i32) i32 {
+    let p: i32 = i;
+    let done: i32 = 0;
+    while (p > 0 && done == 0) {
+        let q: i32 = te_cluster_start(str, p);
+        if (te_is_word(utf8_code(str, q)) == 0) { p = q; } else { done = 1; }
+    }
+    done = 0;
+    while (p > 0 && done == 0) {
+        let q: i32 = te_cluster_start(str, p);
+        if (te_is_word(utf8_code(str, q)) != 0) { p = q; } else { done = 1; }
+    }
+    return p;
+}
+
+fn te_word_right(str: []u8, i: i32) i32 {
+    let p: i32 = i;
+    let done: i32 = 0;
+    while (p < str.len && done == 0) {
+        if (te_is_word(utf8_code(str, p)) != 0) { done = 1; }
+        else { p = te_cluster_end(str, p); }
+    }
+    done = 0;
+    while (p < str.len && done == 0) {
+        if (te_is_word(utf8_code(str, p)) == 0) { done = 1; }
+        else { p = te_cluster_end(str, p); }
+    }
+    return p;
+}
+
+// ------------------------------------------------------------- buffer ==
+fn te_reserve(te: *TextEdit, need: i32) void {
+    if (te.len + need <= te.cap - 8) { return; }
+    while (te.cap < te.len + need + 16) { te.cap = te.cap * 2; }
+    let nb: *u8 = (_zag_malloc(te.cap + 64) as *u8);
+    let i: i32 = 0;
+    while (i < te.len) { nb[i] = te.buf[i]; i = i + 1; }
+    te.buf = nb;
+}
+
+fn te_delete_range(te: *TextEdit, a: i32, b: i32) void {
+    let i: i32 = a;
+    while (i < te.len - (b - a)) { te.buf[i] = te.buf[i + (b - a)]; i = i + 1; }
+    te.len = te.len - (b - a);
+    te.caret = a; te.anchor = a;
+}
+
+fn te_sel_lo(te: *TextEdit) i32 { return imin(te.anchor, te.caret); }
+fn te_sel_hi(te: *TextEdit) i32 { return imax(te.anchor, te.caret); }
+fn te_has_sel(te: *TextEdit) i32 { if (te.anchor != te.caret) { return 1; } return 0; }
+
+fn te_del_sel(te: *TextEdit) i32 {
+    if (te.anchor == te.caret) { return 0; }
+    te_delete_range(te, te_sel_lo(te), te_sel_hi(te));
+    return 1;
+}
+
+fn te_insert(te: *TextEdit, s: []u8) void {
+    te_del_sel(te);
+    te_reserve(te, s.len);
+    let i: i32 = te.len;
+    while (i > te.caret) { te.buf[i + s.len - 1] = te.buf[i - 1]; i = i - 1; }
+    i = 0;
+    while (i < s.len) { te.buf[te.caret + i] = s[i]; i = i + 1; }
+    te.caret = te.caret + s.len; te.anchor = te.caret;
+    te.len = te.len + s.len;
+}
+
+// encode cp as UTF-8 and insert (EV_TEXT payload)
+fn te_insert_cp(te: *TextEdit, cp: i32) void {
+    let tmp: *u8 = (_zag_malloc(16) as *u8);
+    let n: i32 = 1;
+    if (cp < 0x80) {
+        tmp[0] = cp as u8;
+    } else if (cp < 0x800) {
+        tmp[0] = (0xC0 | (cp >> 6)) as u8; tmp[1] = (0x80 | (cp & 0x3F)) as u8; n = 2;
+    } else if (cp < 0x10000) {
+        tmp[0] = (0xE0 | (cp >> 12)) as u8; tmp[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        tmp[2] = (0x80 | (cp & 0x3F)) as u8; n = 3;
+    } else {
+        tmp[0] = (0xF0 | (cp >> 18)) as u8; tmp[1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+        tmp[2] = (0x80 | ((cp >> 6) & 0x3F)) as u8; tmp[3] = (0x80 | (cp & 0x3F)) as u8; n = 4;
+    }
+    te_insert(te, tmp[0..n]);
+}
+
+fn te_paste(te: *TextEdit, s: []u8) void { te_insert(te, s); }
+
+fn te_backspace(te: *TextEdit) void {
+    if (te_del_sel(te) != 0) { return; }
+    let q: i32 = te_cluster_start(te.buf[0..te.len], te.caret);
+    if (q < te.caret) { te_delete_range(te, q, te.caret); }
+}
+
+fn te_fwd_delete(te: *TextEdit) void {
+    if (te_del_sel(te) != 0) { return; }
+    if (te.caret >= te.len) { return; }
+    let e: i32 = te_cluster_end(te.buf[0..te.len], te.caret);
+    te_delete_range(te, te.caret, e);
+}
+
+fn te_del_word(te: *TextEdit) void {
+    if (te_del_sel(te) != 0) { return; }
+    let q: i32 = te_word_left(te.buf[0..te.len], te.caret);
+    if (q < te.caret) { te_delete_range(te, q, te.caret); }
+}
+
+fn te_select_all(te: *TextEdit) void { te.anchor = 0; te.caret = te.len; }
+
+// Send enable: trimmed text is non-empty
+fn te_sendable(te: *TextEdit) i32 {
+    let i: i32 = 0;
+    while (i < te.len) {
+        let b: i32 = te.buf[i] as i32;
+        if (b != 32 && b != 9 && b != 10) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// caret move, shift extends the selection
+fn te_move(te: *TextEdit, to: i32, shift: i32) void {
+    te.caret = te_clamp(te.buf[0..te.len], to);
+    if (shift == 0) { te.anchor = te.caret; }
+}
+
+fn te_collapse_left(te: *TextEdit) void {
+    if (te_has_sel(te) != 0) { te_move(te, te_sel_lo(te), 0); }
+    else { te_move(te, te_cluster_start(te.buf[0..te.len], te.caret), 0); }
+}
+fn te_collapse_right(te: *TextEdit) void {
+    if (te_has_sel(te) != 0) { te_move(te, te_sel_hi(te), 0); }
+    else { te_move(te, te_cluster_end(te.buf[0..te.len], te.caret), 0); }
+}
+
+// ----------------------------------------------------- caret geometry ==
+// Wrap the buffer with the kit's greedy wrapper and find (x, line) for the
+// caret. Line assignment: first wrapped line whose end is >= caret, so a
+// caret on a wrapped break lands at the start of the next line.
+fn te_lines(ui: *Ui, te: *TextEdit, maxw: f64) i32 {
+    return k_wrap(ui, ui.fr, te.buf[0..te.len], te.size, maxw);
+}
+
+// caret x (pt within the text column) and line index for byte `pos`
+fn te_caret_line(ui: *Ui, te: *TextEdit, maxw: f64, pos: i32, lx: *f64) i32 {
+    let n: i32 = te_lines(ui, te, maxw);
+    if (n == 0) { lx.* = 0.0; return 0; }
+    let str: []u8 = te.buf[0..te.len];
+    let i: i32 = 0;
+    while (i < n) {
+        let st: i32 = ui.ln[i * 2];
+        let en: i32 = ui.ln[i * 2 + 1];
+        if (pos <= en) {
+            let to: i32 = imax(st, imin(pos, en));
+            lx.* = tw(ui, ui.fr, str[st..to], te.size);
+            return i;
+        }
+        i = i + 1;
+    }
+    let st: i32 = ui.ln[(n - 1) * 2];
+    lx.* = tw(ui, ui.fr, str[st..str.len], te.size);
+    return n - 1;
+}
+
+// tapped point (pt, text-area coords) -> byte index at a cluster boundary
+fn te_place_at(ui: *Ui, te: *TextEdit, maxw: f64, tx: f64, ty: f64) i32 {
+    let n: i32 = te_lines(ui, te, maxw);
+    if (n == 0) { return 0; }
+    let str: []u8 = te.buf[0..te.len];
+    let li: i32 = imin(imax((ty / (TE_LH as f64)) as i32, 0), n - 1);
+    let st: i32 = ui.ln[li * 2];
+    let en: i32 = ui.ln[li * 2 + 1];
+    if (tx <= 0.0) { return st; }
+    let p: i32 = st;
+    while (p < en) {
+        let q: i32 = te_cluster_end(str, p);
+        if (q > en) { q = en; }
+        let w0: f64 = tw(ui, ui.fr, str[st..p], te.size);
+        let w1: f64 = tw(ui, ui.fr, str[st..q], te.size);
+        if (tx < (w0 + w1) / 2.0) { return p; }
+        if (tx <= w1) { return q; }
+        p = q;
+    }
+    return en;
+}
+
+// visible line count / total line count for the current width
+fn te_line_count(ui: *Ui, te: *TextEdit, maxw: f64) i32 {
+    let n: i32 = te_lines(ui, te, maxw);
+    if (n == 0) { n = 1; }
+    return n;
+}
+
+fn te_shown_lines(ui: *Ui, te: *TextEdit, maxw: f64) i32 {
+    return imin(te_line_count(ui, te, maxw), TE_MAXLINES);
+}
+
+// keep the caret inside the internal scroll viewport
+fn te_caret_visible(ui: *Ui, te: *TextEdit, maxw: f64) void {
+    let shown: i32 = te_shown_lines(ui, te, maxw);
+    let total: i32 = te_line_count(ui, te, maxw);
+    if (total <= shown) { te.scroll.off = 0.0; return; }
+    let lx: f64 = 0.0;
+    let line: i32 = te_caret_line(ui, te, maxw, te.caret, &lx);
+    let vis_h: i32 = shown * TE_LH;
+    let top: i32 = line * TE_LH;
+    if ((top as f64) < te.scroll.off) { te.scroll.off = top as f64; }
+    if (((top + TE_LH) as f64) > te.scroll.off + (vis_h as f64)) {
+        te.scroll.off = (top + TE_LH - vis_h) as f64;
+    }
+    let maxo: i32 = total * TE_LH - vis_h;
+    if (te.scroll.off > (maxo as f64)) { te.scroll.off = maxo as f64; }
+    if (te.scroll.off < 0.0) { te.scroll.off = 0.0; }
+}
+
+// Up/Down: same caret x on the adjacent wrapped line
+fn te_move_vert(ui: *Ui, te: *TextEdit, dir: i32, shift: i32) void {
+    let maxw: f64 = te.lmaxw;
+    if (maxw <= 0.0) { maxw = 200.0; }
+    let lx: f64 = 0.0;
+    let line: i32 = te_caret_line(ui, te, maxw, te.caret, &lx);
+    let n: i32 = te_line_count(ui, te, maxw);
+    let to_line: i32 = imin(imax(line + dir, 0), n - 1);
+    if (to_line == line) {
+        if (dir < 0) { te_move(te, 0, shift); } else { te_move(te, te.len, shift); }
+        return;
+    }
+    let str: []u8 = te.buf[0..te.len];
+    let st: i32 = ui.ln[to_line * 2];
+    let en: i32 = ui.ln[to_line * 2 + 1];
+    let p: i32 = st;
+    let best: i32 = en;
+    while (p < en) {
+        let q: i32 = te_cluster_end(str, p);
+        if (q > en) { q = en; }
+        let w0: f64 = tw(ui, ui.fr, str[st..p], te.size);
+        let w1: f64 = tw(ui, ui.fr, str[st..q], te.size);
+        if (lx < (w0 + w1) / 2.0) { best = p; p = en; }
+        else if (lx <= w1) { best = q; p = en; }
+        else { p = q; }
+    }
+    te_move(te, best, shift);
+}
+
+// named keys (EV_KEYDOWN); shift in low bit of the modifier arg
+fn te_key(ui: *Ui, te: *TextEdit, key: i32, shift: i32) void {
+    let str: []u8 = te.buf[0..te.len];
+    if (key == TEK_BACK) { te_backspace(te); }
+    else if (key == TEK_DELETE) { te_fwd_delete(te); }
+    else if (key == TEK_LEFT) {
+        if (shift != 0) { te_move(te, te_cluster_start(str, te.caret), 1); }
+        else { te_collapse_left(te); }
+    }
+    else if (key == TEK_RIGHT) {
+        if (shift != 0) { te_move(te, te_cluster_end(str, te.caret), 1); }
+        else { te_collapse_right(te); }
+    }
+    else if (key == TEK_WORD_L) {
+        if (shift != 0) { te_move(te, te_word_left(str, te.caret), 1); }
+        else { te_move(te, te_word_left(str, te.caret), 0); }
+    }
+    else if (key == TEK_WORD_R) {
+        if (shift != 0) { te_move(te, te_word_right(str, te.caret), 1); }
+        else { te_move(te, te_word_right(str, te.caret), 0); }
+    }
+    else if (key == TEK_UP) { te_move_vert(ui, te, -1, shift); }
+    else if (key == TEK_DOWN) { te_move_vert(ui, te, 1, shift); }
+    else if (key == TEK_RETURN) { te_insert(te, "\n"); }
+    else if (key == TEK_DEL_WORD) { te_del_word(te); }
+    else if (key == TEK_SELECT_ALL) { te_select_all(te); }
+    else if (key == TEK_HOME) { te_move(te, 0, shift); }
+    else if (key == TEK_END) { te_move(te, te.len, shift); }
+}
+
+// ------------------------------------------------------------- draws ==
+// selection band + text + caret inside one line range
+fn te_draw_line(ui: *Ui, te: *TextEdit, str: []u8, st: i32, en: i32, x: f64, base: f64,
+                ypt: f64, focused: i32) void {
+    if (focused != 0 && te_has_sel(te) != 0) {
+        let a: i32 = imax(st, te_sel_lo(te));
+        let b: i32 = imin(en, te_sel_hi(te));
+        if (b > a) {
+            let x0: f64 = x + tw(ui, ui.fr, str[st..a], te.size);
+            let x1: f64 = x + tw(ui, ui.fr, str[st..b], te.size);
+            fill_rect(ui.s, (dxf(ui, x0)) as i32, (ypt * (ui.sc as f64)) as i32,
+                      ((x1 - x0) * (ui.sc as f64)) as i32 + 1, TE_LH * ui.sc, ui.th.accent, 92);
+        }
+    }
+    if (en > st) { k_text(ui, ui.fr, str[st..en], x, base, te.size, ui.th.text1); }
+}
+
+// Text body (no frame): placeholder, wrapped lines with selection bands,
+// internal scroll past 6 lines, caret. (vx,vy,vw,vh) is the clip viewport.
+fn te_draw_body(ui: *Ui, te: *TextEdit, tx: f64, top: f64, maxw: f64, th: i32,
+                vx: i32, vy: i32, vw: i32, vh: i32, focused: i32) void {
+    te.lx = tx as i32; te.ly = top as i32; te.lmaxw = maxw;
+    let str: []u8 = te.buf[0..te.len];
+    if (str.len == 0) {
+        k_text_fit(ui, ui.fr, te.placeholder, tx, mid_base(ui.fr, top, th as f64, te.size),
+                   te.size, ui.th.text3, maxw);
+        te.loff = 0;
+        return;
+    }
+    te_caret_visible(ui, te, maxw);
+    te.loff = te.scroll.off;
+    let saved: Clip = ui_clip_get(ui);
+    ui_clip(ui, vx, vy, vw, vh);
+    let n: i32 = te_lines(ui, te, maxw);
+    let i: i32 = 0;
+    while (i < n) {
+        let yy: f64 = top + ((i * TE_LH) as f64) - te.scroll.off;
+        if (yy + (TE_LH as f64) > top - 2.0 && yy < top + (th as f64) + 2.0) {
+            te_draw_line(ui, te, str, ui.ln[i * 2], ui.ln[i * 2 + 1], tx,
+                         mid_base(ui.fr, yy, TE_LH as f64, te.size), yy, focused);
+        }
+        i = i + 1;
+    }
+    // caret
+    if (focused != 0) {
+        let cx: f64 = 0.0;
+        let cl: i32 = te_caret_line(ui, te, maxw, te.caret, &cx);
+        let cy: f64 = top + ((cl * TE_LH) as f64) - te.scroll.off;
+        if (cy >= top - 1.0 && cy + (TE_LH as f64) <= top + (th as f64) + 1.0) {
+            fill_rect(ui.s, (dxf(ui, tx + cx)) as i32, ((cy + 3.0) * (ui.sc as f64)) as i32,
+                      imax(2, ui.sc), (TE_LH - 6) * ui.sc, ui.th.accent, 255);
+        }
+    }
+    ui_clip_set(ui, saved);
+}
+
+// Editable field: rounded s3 well, optional icon, placeholder, wrapped text
+// (1..6 lines then an internal scroll), selection bands, caret, focus ring.
+// Returns the field height.
+fn te_draw(ui: *Ui, te: *TextEdit, x: i32, y: i32, w: i32, icon: i32, focused: i32) i32 {
+    let tx: f64 = (x + 14) as f64;
+    if (icon != 0) { tx = (x + 40) as f64; }
+    let maxw: f64 = (x + w - 14) as f64 - tx;
+    let lines: i32 = te_shown_lines(ui, te, maxw);
+    let th: i32 = lines * TE_LH;
+    let h: i32 = 11 + imax(TE_LH, th) + 11;
+    if (focused != 0) {
+        k_ring(ui, x - 2, y - 2, w + 4, h + 4, R_XL + 2, 2.0, ui.th.accent, ui.th.s1);
+    }
+    k_rrect(ui, x, y, w, h, R_XL, ui.th.s3);
+    if (icon != 0) { k_icon(ui, icon, (x + 25) as f64, (y + h / 2) as f64, 18.0, ui.th.text3); }
+    let top: f64 = (y + (h - th) / 2) as f64;
+    te_draw_body(ui, te, tx, top, maxw, th, x + 4, y + 4, w - 8, h - 8, focused);
+    let st: i32 = ST_DEFAULT;
+    if (focused != 0) { st = ST_FOCUSED; }
+    k_hit(ui, x, y, w, h, te.id, ROLE_TEXTFIELD, st, ACT_FOCUS, 0, te.placeholder);
+    return h;
+}
+
+// case-insensitive substring match (ASCII fold; used by chats search)
+fn te_icontains(hay: []u8, needle: []u8) i32 {
+    if (needle.len == 0) { return 1; }
+    if (needle.len > hay.len) { return 0; }
+    let i: i32 = 0;
+    while (i <= hay.len - needle.len) {
+        let ok: i32 = 1;
+        let j: i32 = 0;
+        while (j < needle.len && ok != 0) {
+            let a: i32 = hay[i + j] as i32;
+            let b: i32 = needle[j] as i32;
+            if (a >= 97 && a <= 122) { a = a - 32; }
+            if (b >= 97 && b <= 122) { b = b - 32; }
+            if (a != b) { ok = 0; }
+            j = j + 1;
+        }
+        if (ok != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}

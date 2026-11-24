@@ -1,0 +1,331 @@
+// ============================================================================
+//  demo/kit_gallery.zag — static state matrix of every kit primitive, two
+//  columns on the iPad canvas. A gallery is not interaction evidence (see
+//  docs/components/segmented-control.md): the pressed/disabled/busy/focused
+//  states here are set explicitly, not produced by input.
+// ============================================================================
+
+@import("../kit.zag")
+
+fn gal_head(ui: *Ui, x: i32, y: i32, t: []u8) i32 {
+    k_text_ex(ui, ui.fb, t, (x + 4) as f64, (y + 14) as f64, TY_XS, ui.th.text3, 255, 1.2);
+    return 24;
+}
+
+fn render_gallery(ui: *Ui) void {
+    ui.th = theme_kintsugi();
+    gal_tabs(ui);
+    ui_begin(ui);
+    k_rect(ui, 0, 0, ui.w, ui.h, ui.th.s1);
+    k_status_bar(ui, "9:41");
+    let y0: i32 = ui.safe_t;
+    k_navbar(ui, 0, y0, ui.w, "Kit gallery", "Settings", 110);
+    k_hair(ui, 0, y0 + 44, ui.w, ui.th.border);
+    let cw: i32 = 440;
+    let gap: i32 = 48;
+    let x: i32 = (ui.w - cw * 2 - gap) / 2;
+    let w: i32 = cw;
+    let y: i32 = y0 + 64;
+    // ---- column 1: buttons, fields, segmented, pills, switches
+    y = y + gal_head(ui, x, y, "BUTTONS · DEFAULT / PRESSED / DISABLED / BUSY");
+    let bw: i32 = (w - 16) / 3;
+    let row: i32 = 0;
+    while (row < 4) {
+        let v: i32 = 0;
+        while (v < 3) {
+            let lab: []u8 = "Keep";
+            if (v == 1) { lab = "Pause"; }
+            if (v == 2) { lab = "Reject"; }
+            k_button(ui, x + v * (bw + 8), y, bw, 48, lab, v, row, 900 + row * 3 + v, ACT_NONE, 0);
+            v = v + 1;
+        }
+        y = y + 56;
+        row = row + 1;
+    }
+    k_button(ui, x, y, w, 48, "Quiet button", BTN_QUIET, ST_DEFAULT, 912, ACT_NONE, 0);
+    y = y + 64;
+    y = y + gal_head(ui, x, y, "TEXT FIELD");
+    y = y + k_field(ui, x, y, w, "Search", "", "Search chats", IC_SEARCH, 0, 920) + 12;
+    y = y + k_field(ui, x, y, w, "Focused", "Remote gateway", "", IC_SEARCH, 1, 921) + 20;
+    y = y + gal_head(ui, x, y, "SEGMENTED CONTROL");
+    k_segmented(ui, x, y, w, "All", "Running", "Done", 3, 1, 930);
+    y = y + 56;
+    k_segmented(ui, x, y, w, "Kintsugi", "Light", "", 2, 0, 935);
+    y = y + 64;
+    y = y + gal_head(ui, x, y, "STATUS PILLS");
+    let px: f64 = x as f64;
+    px = px + k_pill(ui, px, y as f64, "Running", ui.th.success, ui.th.success_soft, 1) + 8.0;
+    px = px + k_pill(ui, px, y as f64, "Awaiting you", ui.th.warning, ui.th.warning_soft, 1) + 8.0;
+    px = px + k_pill(ui, px, y as f64, "Failed", ui.th.error, ui.th.error_soft, 1) + 8.0;
+    px = px + k_pill(ui, px, y as f64, "Info", ui.th.info, ui.th.info_soft, 1) + 8.0;
+    k_pill(ui, px, y as f64, "Manager", ui.th.accent, ui.th.accent_soft, 0);
+    y = y + 40;
+    y = y + gal_head(ui, x, y, "ICONS");
+    let ic: i32 = 1;
+    let ix: i32 = x;
+    while (ic <= 33) {
+        k_rrect(ui, ix, y, 44, 44, 10, ui.th.s2);
+        k_icon(ui, ic, (ix + 22) as f64, (y + 22) as f64, 22.0, ui.th.text1);
+        ix = ix + 50;
+        if (ix + 44 > x + w) { ix = x; y = y + 50; }
+        ic = ic + 1;
+    }
+    // ---- column 2: rows, sections, messages, composer, chrome
+    let x2: i32 = x + cw + gap;
+    y = y0 + 64;
+    let rows: *Row = rows_new(4);
+    let r0: Row = row_new("Default row", "Title, subtitle, trailing value", 940, ACT_NONE, 0);
+    r0.lead = LEAD_TILE; r0.icon = IC_CPU; r0.tint = 0x5A5FD6; r0.trail = "Value";
+    rows[0] = r0;
+    let r1: Row = row_new("Pressed row", "Pressed state with a count badge", 941, ACT_NONE, 0);
+    r1.lead = LEAD_AVATAR; r1.tint = ui.th.claude; r1.initials = "GA"; r1.status = ui.th.success;
+    r1.state = ST_PRESSED; r1.badge = 3;
+    rows[1] = r1;
+    let r2: Row = row_new("Selected row", "Split-view selection", 942, ACT_NONE, 0);
+    r2.lead = LEAD_SPIN; r2.tint = ui.th.accent; r2.selected = 1; r2.progress = 520;
+    rows[2] = r2;
+    let r3: Row = row_new("Switch row", "", 943, ACT_TOGGLE, 0);
+    r3.lead = LEAD_TILE; r3.icon = IC_MIC; r3.tint = 0xD58C0A; r3.sw = 1; r3.chevron = 0;
+    rows[3] = r3;
+    y = y + k_section(ui, x2, y, w, "Grouped inset section", rows, 4, "Footer text wraps by measured Inter widths inside the inset column.") + 20;
+    y = y + gal_head(ui, x2, y, "CHAT");
+    y = y + k_bubble_user(ui, x2, y, w, "A user bubble wraps by measured Inter widths and keeps a 7pt tail corner.", "11:23 PM") + 16;
+    y = y + k_bubble_agent(ui, x2, y, w, "Kory", "GPT-5.6 Sol · 11:24 PM",
+                           "Assistant copy runs full width beside the agent glyph, with the author and model above it.",
+                           ui.th.accent, "K") + 20;
+    y = y + gal_head(ui, x2, y, "COMPOSER · EMPTY (SEND DISABLED) / DRAFT");
+    k_composer(ui, x2, y, w, "", "Message Koryphaios", "GPT-5.6 Sol", 0);
+    y = y + 68;
+    k_composer_ids(ui, x2, y, w, "Ship the native port", "Message Koryphaios", "Claude Opus", 1, 960);
+    y = y + 76;
+    y = y + gal_head(ui, x2, y, "ICON BUTTONS · AVATARS · PROGRESS");
+    k_icon_button(ui, x2, y, IC_BELL, ui.th.accent, ui.th.accent_soft, 950, "Bell", ACT_NONE, 0, ST_DEFAULT);
+    k_icon_button(ui, x2 + 52, y, IC_PLUS, ui.th.accent, -1, 951, "Plus", ACT_NONE, 0, ST_DEFAULT);
+    k_icon_button(ui, x2 + 104, y, IC_REFRESH, ui.th.text2, ui.th.s2, 952, "Refresh", ACT_NONE, 0, ST_PRESSED);
+    k_icon_button(ui, x2 + 156, y, IC_SEND, ui.th.on_accent, ui.th.accent, 953, "Send", ACT_NONE, 0, ST_DISABLED);
+    k_avatar(ui, (x2 + 236) as f64, (y + 22) as f64, 36.0, ui.th.kory, "K", ui.th.success);
+    k_avatar(ui, (x2 + 284) as f64, (y + 22) as f64, 36.0, ui.th.codex, "IN", ui.th.success);
+    k_avatar(ui, (x2 + 332) as f64, (y + 22) as f64, 36.0, ui.th.google, "DQ", ui.th.text3);
+    k_ring_progress(ui, (x2 + 400) as f64, (y + 22) as f64, 12.0, 3.0, 367, ui.th.s4, ui.th.accent);
+    y = y + 60;
+    k_progress(ui, x2, y, w, 680, ui.th.accent);
+    y = y + 24;
+    y = y + gal_head(ui, x2, y, "TAB BAR (PHONE)");
+    // a phone-width tab bar sample drawn at this offset
+    let ox: i32 = ui.ox;
+    let saved_h: i32 = ui.h;
+    let saved_w: i32 = ui.w;
+    let saved_b: i32 = ui.safe_b;
+    ui.ox = x2;
+    ui.w = w;
+    ui.h = y + TABBAR_H;
+    ui.safe_b = 0;
+    ui.rec = 0;
+    k_tabbar(ui, 1, 3);
+    ui.rec = 1;
+    ui.ox = ox; ui.w = saved_w; ui.h = saved_h; ui.safe_b = saved_b;
+    k_home_indicator(ui);
+}
+
+// all 33 Lucide icons (icons_gen.zag) in a labeled grid — rendered at the
+// iPhone preset's 3x scale for close comparison with the Expo app
+fn render_icons_gallery(ui: *Ui) void {
+    ui.th = theme_kintsugi();
+    ui_begin(ui);
+    k_rect(ui, 0, 0, ui.w, ui.h, ui.th.s1);
+    k_status_bar(ui, "9:41");
+    let y0: i32 = ui.safe_t;
+    k_navbar(ui, 0, y0, ui.w, "Lucide icons", "", 110);
+    k_hair(ui, 0, y0 + 44, ui.w, ui.th.border);
+    let cols: i32 = 4;
+    let cw: i32 = (ui.w - 48) / cols;
+    let i: i32 = 0;
+    while (i < 33) {
+        let cx: i32 = 24 + (i % cols) * cw + cw / 2;
+        let cy: i32 = y0 + 84 + (i / cols) * 78;
+        k_icon(ui, i + 1, cx as f64, (cy - 14) as f64, 28.0, ui.th.text2);
+        k_text_c(ui, ui.fm, icon_name(i + 1), cx as f64, (cy + 22) as f64, TY_XS, ui.th.text3);
+        i = i + 1;
+    }
+}
+
+fn icon_name(kind: i32) []u8 {
+    if (kind == IC_HOUSE) { return "house"; }
+    if (kind == IC_CHATS) { return "messages-square"; }
+    if (kind == IC_BOT) { return "bot"; }
+    if (kind == IC_ACTIVITY) { return "activity"; }
+    if (kind == IC_SETTINGS) { return "settings"; }
+    if (kind == IC_CHEV_R) { return "chevron-right"; }
+    if (kind == IC_CHEV_L) { return "chevron-left"; }
+    if (kind == IC_CHEV_D) { return "chevron-down"; }
+    if (kind == IC_PLUS) { return "plus"; }
+    if (kind == IC_SEND) { return "send"; }
+    if (kind == IC_BELL) { return "bell"; }
+    if (kind == IC_MORE) { return "ellipsis"; }
+    if (kind == IC_CHECK) { return "check"; }
+    if (kind == IC_X) { return "x"; }
+    if (kind == IC_MONITOR) { return "monitor"; }
+    if (kind == IC_SEARCH) { return "search"; }
+    if (kind == IC_CPU) { return "cpu"; }
+    if (kind == IC_WAND) { return "wand-sparkles"; }
+    if (kind == IC_PLUG) { return "plug"; }
+    if (kind == IC_BRAIN) { return "brain"; }
+    if (kind == IC_MIC) { return "mic"; }
+    if (kind == IC_IMAGE) { return "image"; }
+    if (kind == IC_FILM) { return "film"; }
+    if (kind == IC_PALETTE) { return "palette"; }
+    if (kind == IC_CHART) { return "chart-column"; }
+    if (kind == IC_USERS) { return "users"; }
+    if (kind == IC_NOTE) { return "file-text"; }
+    if (kind == IC_ARCHIVE) { return "archive"; }
+    if (kind == IC_FLASK) { return "flask-conical"; }
+    if (kind == IC_FILE) { return "file"; }
+    if (kind == IC_REFRESH) { return "refresh-cw"; }
+    if (kind == IC_PAUSE) { return "pause"; }
+    if (kind == IC_STOP) { return "square"; }
+    return "";
+}
+
+fn gal_tabs(ui: *Ui) void {
+    ui_tab(ui, 0, "Home", IC_HOUSE);
+    ui_tab(ui, 1, "Chats", IC_CHATS);
+    ui_tab(ui, 2, "Agents", IC_BOT);
+    ui_tab(ui, 3, "Activity", IC_ACTIVITY);
+    ui_tab(ui, 4, "Settings", IC_SETTINGS);
+}
+
+// ---------------------------------------------------------------------------
+// Styles + assets page: the "no custom code per app" surface. Every box here
+// is one k_box(Style) call; every image is a registered PNG drawn by id.
+fn render_style_gallery(ui: *Ui) void {
+    gal_tabs(ui);
+    let LOGO: i32 = asset_add(ui.assets, "demo/assets/kory-logo.png");
+    let LOGO2: i32 = asset_add(ui.assets, "demo/assets/logo-192.png");
+    let MONO: i32 = asset_add(ui.assets, "demo/assets/android-icon-monochrome.png");
+    let P1: i32 = asset_add(ui.assets, "demo/assets/venice-color.png");
+    let P2: i32 = asset_add(ui.assets, "demo/assets/runcrate-color.png");
+    let P3: i32 = asset_add(ui.assets, "demo/assets/codebuddy-color.png");
+    let MISSING: i32 = asset_add(ui.assets, "demo/assets/does-not-exist.png");
+    ui.brand = LOGO; ui.brand_mono = "K";
+    ui_begin(ui);
+    k_rect(ui, 0, 0, ui.w, ui.h, ui.th.s1);
+    k_status_bar(ui, "9:41");
+    let y0: i32 = ui.safe_t;
+    k_navbar(ui, 0, y0, ui.w, "Styles & assets", "", 110);
+    k_hair(ui, 0, y0 + 44, ui.w, ui.th.border);
+    let cw: i32 = 440;
+    let gap: i32 = 48;
+    let x: i32 = (ui.w - cw * 2 - gap) / 2;
+    let y: i32 = y0 + 64;
+    y = y + gal_head(ui, x, y, "ELEVATION · ELEV_0 .. ELEV_4");
+    let e: i32 = 0;
+    while (e <= 4) {
+        let st: Style = st_fill(ui.th.s2, R_XL);
+        st.border = ui.th.border; st.shadow = e;
+        k_box(ui, x + e * 88, y + 4, 72, 72, st);
+        k_text_c(ui, ui.fm, cat("ELEV_", itos(e)), (x + e * 88 + 36) as f64, (y + 46) as f64, TY_XS, ui.th.text2);
+        e = e + 1;
+    }
+    y = y + 112;
+    y = y + gal_head(ui, x, y, "PRESETS · CARD / ELEVATED / SHEET / CHIP / ACCENT");
+    k_box(ui, x, y, 130, 80, st_card(ui));
+    k_box(ui, x + 150, y, 130, 80, st_elevated(ui));
+    k_box(ui, x + 300, y, 140, 80, st_sheet(ui));
+    y = y + 100;
+    k_box(ui, x, y, 120, 36, st_chip(ui));
+    k_text_c(ui, ui.fm, "Chip", (x + 60) as f64, (y + 23) as f64, TY_SM, ui.th.text1);
+    k_box(ui, x + 140, y, 160, 44, st_accent(ui));
+    k_text_c(ui, ui.fb, "Accent button", (x + 220) as f64, (y + 27) as f64, TY_BASE, ui.th.on_accent);
+    y = y + 72;
+    y = y + gal_head(ui, x, y, "GRADIENTS · VERTICAL / HORIZONTAL / CAPSULE");
+    k_box(ui, x, y, 200, 90, st_grad_v(ui.th.accent_hover, ui.th.s1, R_XXL));
+    k_box(ui, x + 220, y, 220, 90, st_grad_h(0x5A5FD6, 0xE49B5D, R_LG));
+    y = y + 106;
+    let cap: Style = st_grad_h(ui.th.success, ui.th.info, R_FULL);
+    cap.shadow = ELEV_2;
+    k_box(ui, x, y, cw, 44, cap);
+    // ---- column 2: PNG assets
+    let x2: i32 = x + cw + gap;
+    y = y0 + 64;
+    y = y + gal_head(ui, x2, y, "PNG ASSETS · FULL COLOUR AT 96 / 64 / 40 / 24 PT");
+    k_image(ui, LOGO, x2, y, 96, 96, FIT_CONTAIN);
+    k_image(ui, LOGO, x2 + 112, y + 16, 64, 64, FIT_CONTAIN);
+    k_image(ui, LOGO, x2 + 192, y + 28, 40, 40, FIT_CONTAIN);
+    k_image(ui, LOGO, x2 + 248, y + 36, 24, 24, FIT_CONTAIN);
+    k_image(ui, LOGO2, x2 + 300, y, 96, 96, FIT_CONTAIN);
+    y = y + 116;
+    y = y + gal_head(ui, x2, y, "PROVIDER LOGOS (PNG) IN ROWS");
+    let ids: *i32 = (_zag_malloc(16 + 64) as *i32);
+    ids[0] = P1; ids[1] = P2; ids[2] = P3;
+    let i: i32 = 0;
+    while (i < 3) {
+        k_box(ui, x2, y, cw, 52, st_card(ui));
+        k_image(ui, ids[i], x2 + 12, y + 10, 32, 32, FIT_CONTAIN);
+        let nm: []u8 = "Venice";
+        if (i == 1) { nm = "Runcrate"; }
+        if (i == 2) { nm = "CodeBuddy"; }
+        k_text(ui, ui.fm, nm, (x2 + 56) as f64, (y + 32) as f64, TY_BASE, ui.th.text1);
+        y = y + 60;
+        i = i + 1;
+    }
+    y = y + 8;
+    y = y + gal_head(ui, x2, y, "TINTED MONO PNG · TEXT / ACCENT / SUCCESS / ERROR");
+    k_image_tint(ui, MONO, x2, y, 64, 64, ui.th.text1);
+    k_image_tint(ui, MONO, x2 + 80, y, 64, 64, ui.th.accent);
+    k_image_tint(ui, MONO, x2 + 160, y, 64, 64, ui.th.success);
+    k_image_tint(ui, MONO, x2 + 240, y, 64, 64, ui.th.error);
+    y = y + 84;
+    y = y + gal_head(ui, x2, y, "MISSING ASSET FALLS BACK (BRAND TILE)");
+    if (k_image(ui, MISSING, x2, y, 48, 48, FIT_CONTAIN) != PNG_OK) {
+        ui.brand = -1;
+        k_logo(ui, x2, y, 48);
+        ui.brand = LOGO;
+    }
+    k_logo(ui, x2 + 64, y, 48);
+    y = y + 72;
+    y = y + gal_head(ui, x2, y, "PNG TAB ICON (TINTED) IN A TAB BAR");
+    ui_tab_png(ui, 0, MONO);
+    let ox: i32 = ui.ox; let sh: i32 = ui.h; let sw: i32 = ui.w; let sb: i32 = ui.safe_b;
+    ui.ox = x2; ui.w = cw; ui.h = y + TABBAR_H; ui.safe_b = 0; ui.rec = 0;
+    k_tabbar(ui, 0, -1);
+    ui.rec = 1; ui.ox = ox; ui.w = sw; ui.h = sh; ui.safe_b = sb;
+    k_home_indicator(ui);
+}
+
+fn fnv(p: *u8, n: i32) i64 {
+    let h: i64 = 1469598103934665603;
+    let i: i32 = 0;
+    while (i < n) {
+        h = (h ^ (p[i] as i64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn emit(ui: *Ui, dir: []u8, name: []u8) void {
+    let path: []u8 = cat3(dir, "/", cat(name, ".png"));
+    pngz_write(path, ui.s.px, ui.s.w, ui.s.h);
+    let line: []u8 = cat3("frame ", name, cat3(" fnv=", _zag_i64_to_str(fnv(ui.s.px, ui.s.w * ui.s.h * 3)), ""));
+    line = cat3(line, " hits=", itos(ui.nhit));
+    line = cat3(line, " overflow=", itos(ui.ov));
+    _zag_println(line);
+}
+
+fn main() i32 {
+    let fc: *Faces = faces_new();
+    if (faces_load(fc) == 0) { _zag_eprintln("kit_gallery: fonts not found (run from Zagkit/kit/)"); return 2; }
+    let dir: []u8 = "../out/gallery";
+    let ui: *Ui = ui_new(DEV_IPAD, theme_kintsugi(), fc);
+    render_gallery(ui);
+    emit(ui, dir, "kit-gallery");
+    let ui2: *Ui = ui_new(DEV_IPHONE, theme_kintsugi(), fc);
+    render_icons_gallery(ui2);
+    emit(ui2, dir, "icons-gallery");
+    let ui3: *Ui = ui_new(DEV_IPAD, theme_kintsugi(), fc);
+    render_style_gallery(ui3);
+    emit(ui3, dir, "style-gallery");
+    let ui4: *Ui = ui_new(DEV_IPAD, theme_light(), fc);
+    render_style_gallery(ui4);
+    emit(ui4, dir, "style-gallery-light");
+    return 0;
+}

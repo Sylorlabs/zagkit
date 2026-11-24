@@ -1,0 +1,896 @@
+// ============================================================================
+//  kit/markdown.zag — W6 rich chat rendering at desktop quality.
+//  Block parser + layout for assistant messages: paragraphs (soft/hard
+//  breaks), h1-h3, bold/italic/inline code/links, nested lists, quotes,
+//  rules, fenced code with a lang label, Copy chip, syntax tinting and
+//  horizontal pan via scroll.zag, and GFM tables. Styles mirror the
+//  desktop — see markdown.md for the citation table.
+// ============================================================================
+
+@import("scroll.zag")
+
+const MD_P: i32 = 0;
+const MD_H1: i32 = 1;
+const MD_H2: i32 = 2;
+const MD_H3: i32 = 3;
+const MD_UL: i32 = 4;
+const MD_OL: i32 = 5;
+const MD_QUOTE: i32 = 6;
+const MD_HR: i32 = 7;
+const MD_CODE: i32 = 8;
+const MD_TABLE: i32 = 9;
+
+const MS_PLAIN: i32 = 0;
+const MS_BOLD: i32 = 1;
+const MS_ITAL: i32 = 2;
+const MS_CODE: i32 = 3;
+const MS_LINK: i32 = 4;
+
+struct MdBlock { kind: i32, a: []u8, b: []u8, indent: i32, aux: i32, h: i32 }
+
+struct Md {
+    blocks: *MdBlock, n: i32,
+    jbuf: *u8, jlen: i32, jcap: i32,
+    runs: *i32, nrun: i32,      // inline runs: (start, end, style)
+    uls: *i32, nul: i32,        // link urls: (run idx, url start, url end)
+    ats: *i32, nat: i32,        // wrap atoms: (start, end, style)
+    lns: *i32, nln2: i32        // wrapped lines: (atom lo, atom hi)
+}
+
+fn md_new() *Md {
+    let md: *Md = (_zag_malloc(@sizeOf[Md]() + 64) as *Md);
+    md.blocks = (_zag_malloc(@sizeOf[MdBlock]() * 128 + 64) as *MdBlock);
+    md.n = 0;
+    md.jcap = 16384;
+    md.jbuf = (_zag_malloc(md.jcap + 64) as *u8);
+    md.jlen = 0;
+    md.runs = (_zag_malloc(@sizeOf[i32]() * 3 * 512 + 64) as *i32);
+    md.uls = (_zag_malloc(@sizeOf[i32]() * 3 * 128 + 64) as *i32);
+    md.nul = 0;
+    md.ats = (_zag_malloc(@sizeOf[i32]() * 3 * 1024 + 64) as *i32);
+    md.lns = (_zag_malloc(@sizeOf[i32]() * 2 * 512 + 64) as *i32);
+    return md;
+}
+
+fn md_push(md: *Md, kind: i32, a: []u8, b: []u8, indent: i32, aux: i32) void {
+    if (md.n >= 128) { return; }
+    md.blocks[md.n] = MdBlock{ .kind = kind, .a = a, .b = b, .indent = indent, .aux = aux, .h = 0 };
+    md.n = md.n + 1;
+}
+
+// copy s into the block scratch buffer and return the joined slice
+fn md_join(md: *Md, s: []u8) []u8 {
+    if (md.jlen + s.len + 2 > md.jcap) { return s; }
+    let st: i32 = md.jlen;
+    let i: i32 = 0;
+    while (i < s.len) { md.jbuf[md.jlen] = s[i]; md.jlen = md.jlen + 1; i = i + 1; }
+    return md.jbuf[st..md.jlen];
+}
+
+fn md_push_ch(md: *Md, c: i32) []u8 {
+    if (md.jlen + 2 > md.jcap) { return ""; }
+    let st: i32 = md.jlen;
+    md.jbuf[md.jlen] = c as u8; md.jlen = md.jlen + 1;
+    return md.jbuf[st..md.jlen];
+}
+
+// line [st,en) of src starting at byte i; i advances past the newline
+fn md_line(src: []u8, i: i32, st: *i32, en: *i32) i32 {
+    st.* = i;
+    let e: i32 = i;
+    while (e < src.len && (src[e] as i32) != 10) { e = e + 1; }
+    en.* = e;
+    if (e < src.len) { return e + 1; }
+    return e;
+}
+
+fn md_starts(s: []u8, i: i32, p: []u8) i32 {
+    if (i + p.len > s.len) { return 0; }
+    let k: i32 = 0;
+    while (k < p.len) { if ((s[i + k] as i32) != (p[k] as i32)) { return 0; } k = k + 1; }
+    return 1;
+}
+
+// leading spaces / '>' / bullet or numbered marker detection
+fn md_indent_of(s: []u8) i32 {
+    let sp: i32 = 0;
+    while (sp < s.len && (s[sp] as i32) == 32) { sp = sp + 1; }
+    return sp;
+}
+
+fn md_blank(s: []u8) i32 {
+    let i: i32 = 0;
+    while (i < s.len) { let c: i32 = s[i] as i32; if (c != 32 && c != 9) { return 0; } i = i + 1; }
+    return 1;
+}
+
+fn md_is_hr(s: []u8) i32 {
+    let sp: i32 = 0;
+    while (sp < s.len && (s[sp] as i32) == 32) { sp = sp + 1; }
+    if (s.len - sp < 3) { return 0; }
+    let c: i32 = s[sp] as i32;
+    if (c != 45 && c != 42 && c != 95) { return 0; }
+    let i: i32 = sp;
+    while (i < s.len) { if ((s[i] as i32) != c) { return 0; } i = i + 1; }
+    return 1;
+}
+
+// does this raw line start a new block? (used to end paragraph gathers)
+fn md_new_block(l: []u8) i32 {
+    if (md_blank(l) != 0) { return 1; }
+    if (md_starts(l, 0, "#") != 0) { return 1; }
+    if (md_starts(l, 0, ">") != 0) { return 1; }
+    if (md_starts(l, 0, "```") != 0) { return 1; }
+    if (md_is_hr(l) != 0) { return 1; }
+    if (l.len > 0 && (l[0] as i32) == 124) { return 1; }
+    if (l.len > 1 && ((l[0] as i32) == 45 || (l[0] as i32) == 42 || (l[0] as i32) == 43)
+        && (l[1] as i32) == 32) { return 1; }
+    let sp: i32 = 0;
+    while (sp < l.len && (l[sp] as i32) == 32) { sp = sp + 1; }
+    if (sp + 2 < l.len && (l[sp] as i32) >= 48 && (l[sp] as i32) <= 57) {
+        let d: i32 = sp;
+        while (d < l.len && (l[d] as i32) >= 48 && (l[d] as i32) <= 57) { d = d + 1; }
+        if (d < l.len - 1 && (l[d] as i32) == 46 && (l[d + 1] as i32) == 32) { return 1; }
+    }
+    return 0;
+}
+
+// paragraph lines (everything not starting a new block) joined with \n
+fn md_para_gather(md: *Md, src: []u8, i0: i32, s: []u8) i32 {
+    let c0: i32 = md.jlen;
+    md_join(md, s);
+    let i: i32 = i0;
+    let stop: i32 = 0;
+    while (i < src.len && stop == 0) {
+        let s3: i32 = 0; let e3: i32 = 0;
+        let n3: i32 = md_line(src, i, &s3, &e3);
+        let l3: []u8 = src[s3..e3];
+        if (md_new_block(l3) != 0) { stop = 1; }
+        else { md_push_ch(md, 10); md_join(md, l3); i = n3; }
+    }
+    md_push(md, MD_P, md.jbuf[c0..md.jlen], "", 0, 0);
+    return i;
+}
+
+// "| --- | :-: |" separator row?
+fn md_is_sep(s: []u8) i32 {
+    let i: i32 = 0; let any: i32 = 0;
+    while (i < s.len) {
+        let c: i32 = s[i] as i32;
+        if (c == 45) { any = 1; }
+        else if (c != 124 && c != 58 && c != 32 && c != 9) { return 0; }
+        i = i + 1;
+    }
+    return any;
+}
+
+fn md_block_parse(md: *Md, src: []u8) void {
+    md.n = 0; md.jlen = 0;
+    let i: i32 = 0;
+    while (i < src.len) {
+        let st: i32 = 0; let en: i32 = 0;
+        i = md_line(src, i, &st, &en);
+        let s: []u8 = src[st..en];
+        if (md_blank(s) != 0) { }
+        else if (md_starts(s, 0, "```") != 0) {
+            // fenced code: lang = rest of the fence line
+            let lang: []u8 = md_join(md, s[3..s.len]);
+            let c0: i32 = md.jlen;
+            let stop: i32 = 0;
+            while (i < src.len && stop == 0) {
+                let s2: i32 = 0; let e2: i32 = 0;
+                i = md_line(src, i, &s2, &e2);
+                let l2: []u8 = src[s2..e2];
+                if (md_starts(l2, 0, "```") != 0) { stop = 1; }
+                else { md_join(md, l2); md_push_ch(md, 10); }
+            }
+            md_push(md, MD_CODE, md.jbuf[c0..md.jlen], lang, 0, 0);
+        }
+        else if (md_is_hr(s) != 0) { md_push(md, MD_HR, s, "", 0, 0); }
+        else if (md_starts(s, 0, ">") != 0) {
+            let b: i32 = 1;
+            while (b < s.len && (s[b] as i32) == 32) { b = b + 1; }
+            md_push(md, MD_QUOTE, md_join(md, s[b..s.len]), "", 0, 0);
+        }
+        else if (md_starts(s, 0, "### ") != 0) { md_push(md, MD_H3, md_join(md, s[4..s.len]), "", 0, 0); }
+        else if (md_starts(s, 0, "## ") != 0) { md_push(md, MD_H2, md_join(md, s[3..s.len]), "", 0, 0); }
+        else if (md_starts(s, 0, "# ") != 0) { md_push(md, MD_H1, md_join(md, s[2..s.len]), "", 0, 0); }
+        else {
+            let ind: i32 = md_indent_of(s);
+            let t: []u8 = s[ind..s.len];
+            let is_item: i32 = 0;
+            let num: i32 = 0;
+            if (t.len > 2 && ((t[0] as i32) == 45 || (t[0] as i32) == 42 || (t[0] as i32) == 43)
+                && (t[1] as i32) == 32) { is_item = 1; }
+            if (t.len > 2 && (t[0] as i32) >= 48 && (t[0] as i32) <= 57) {
+                // numbered item "12. "
+                let d: i32 = 0; let v: i32 = 0;
+                while (d < t.len && (t[d] as i32) >= 48 && (t[d] as i32) <= 57) {
+                    v = v * 10 + (t[d] as i32) - 48; d = d + 1;
+                }
+                if (d < t.len - 1 && (t[d] as i32) == 46 && (t[d + 1] as i32) == 32) {
+                    is_item = 2; num = v; ind = ind + d + 2;
+                }
+            }
+            if (is_item == 1) {
+                md_push(md, MD_UL, md_join(md, t[2..t.len]), "", ind / 2, 0);
+            } else if (is_item == 2) {
+                md_push(md, MD_OL, md_join(md, s[ind..s.len]), "", ind / 4, num);
+            } else if (t.len > 1 && (t[0] as i32) == 124) {
+                // table candidate: needs a separator on the next line
+                let s2: i32 = 0; let e2: i32 = 0;
+                let nx: i32 = md_line(src, i, &s2, &e2);
+                let l2: []u8 = src[s2..e2];
+                if (i < src.len && md_is_sep(l2) != 0) {
+                    let c0: i32 = md.jlen;
+                    md_join(md, t); md_push_ch(md, 10); md_join(md, l2);
+                    i = nx;
+                    let stop: i32 = 0;
+                    while (i < src.len && stop == 0) {
+                        let s3: i32 = 0; let e3: i32 = 0;
+                        let n3: i32 = md_line(src, i, &s3, &e3);
+                        let l3: []u8 = src[s3..e3];
+                        if (l3.len < 2 || (l3[0] as i32) != 124) { stop = 1; }
+                        else { md_push_ch(md, 10); md_join(md, l3); i = n3; }
+                    }
+                    md_push(md, MD_TABLE, md.jbuf[c0..md.jlen], "", 0, 0);
+                } else {
+                    i = md_para_gather(md, src, i, s);
+                }
+            } else {
+                i = md_para_gather(md, src, i, s);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- inline ==
+fn md_find(s: []u8, from: i32, c: i32) i32 {
+    let i: i32 = from;
+    while (i < s.len) { if ((s[i] as i32) == c) { return i; } i = i + 1; }
+    return -1;
+}
+
+fn md_run(md: *Md, a: i32, b: i32, style: i32) void {
+    if (b <= a || md.nrun >= 512) { return; }
+    md.runs[md.nrun * 3] = a; md.runs[md.nrun * 3 + 1] = b; md.runs[md.nrun * 3 + 2] = style;
+    md.nrun = md.nrun + 1;
+}
+
+// split s into styled runs: `code`, **bold**, *italic*, [label](url)
+fn md_runs(md: *Md, s: []u8) void {
+    md.nrun = 0;
+    let p: i32 = 0; let i: i32 = 0;
+    while (i < s.len) {
+        let c: i32 = s[i] as i32;
+        let done: i32 = 0;
+        if (c == 96) {
+            let close: i32 = md_find(s, i + 1, 96);
+            if (close > i) {
+                md_run(md, p, i, MS_PLAIN);
+                md_run(md, i + 1, close, MS_CODE);
+                i = close + 1; p = i; done = 1;
+            }
+        } else if (c == 42) {
+            let dbl: i32 = 0;
+            if (i + 1 < s.len && (s[i + 1] as i32) == 42) { dbl = 1; }
+            let close: i32 = -1;
+            if (dbl != 0) {
+                // find "**" after i+2
+                let k: i32 = i + 2;
+                while (k < s.len - 1 && close < 0) {
+                    if ((s[k] as i32) == 42 && (s[k + 1] as i32) == 42) { close = k; }
+                    k = k + 1;
+                }
+            } else { close = md_find(s, i + 1, 42); }
+            if (close > i) {
+                md_run(md, p, i, MS_PLAIN);
+                let st: i32 = MS_ITAL;
+                if (dbl != 0) { st = MS_BOLD; }
+                md_run(md, i + 1 + dbl, close, st);
+                i = close + 1 + dbl; p = i; done = 1;
+            }
+        } else if (c == 91) {
+            let cb: i32 = md_find(s, i + 1, 93);
+            let ob: i32 = -1;
+            if (cb > 0 && cb + 1 < s.len && (s[cb + 1] as i32) == 40) { ob = md_find(s, cb + 2, 41); }
+            if (cb > i && ob > cb) {
+                md_run(md, p, i, MS_PLAIN);
+                md_run(md, i + 1, cb, MS_LINK);
+                if (md.nul < 128) {
+                    md.uls[md.nul * 3] = md.nrun - 1;
+                    md.uls[md.nul * 3 + 1] = cb + 2;
+                    md.uls[md.nul * 3 + 2] = ob;
+                    md.nul = md.nul + 1;
+                }
+                i = ob + 1; p = i; done = 1;
+            }
+        }
+        if (done == 0) { i = i + 1; }
+    }
+    md_run(md, p, s.len, MS_PLAIN);
+}
+
+const MS_BRK: i32 = 9;   // forced line break marker atom
+
+// face+color for a style
+fn md_face(ui: *Ui, style: i32) *Face {
+    if (style == MS_CODE) { return ui.fmono; }
+    if (style == MS_BOLD) { return ui.fb; }
+    return ui.fr;
+}
+fn md_rgb(ui: *Ui, style: i32) i32 {
+    if (style == MS_CODE) { return ui.th.accent; }
+    if (style == MS_LINK) { return ui.th.accent; }
+    if (style == MS_ITAL) { return ui.th.text2; }
+    return ui.th.text1;
+}
+
+// uls index of the link run that starts at atom offset ta, or -1
+fn md_link_url(md: *Md, s: []u8, ta: i32, tb: i32) i32 {
+    let i: i32 = 0;
+    while (i < md.nul) {
+        let r: i32 = md.uls[i * 3];
+        if (md.runs[r * 3] <= ta && ta < md.runs[r * 3 + 1]) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// runs -> atoms (word + trailing spaces; '\n' becomes a MS_BRK atom)
+fn md_atoms(md: *Md, s: []u8) void {
+    md.nat = 0;
+    let r: i32 = 0;
+    while (r < md.nrun) {
+        let a: i32 = md.runs[r * 3];
+        let b: i32 = md.runs[r * 3 + 1];
+        let st: i32 = md.runs[r * 3 + 2];
+        let p: i32 = a;
+        while (p < b && md.nat < 1024) {
+            let c: i32 = s[p] as i32;
+            if (c == 10) {
+                md.ats[md.nat * 3] = p; md.ats[md.nat * 3 + 1] = p; md.ats[md.nat * 3 + 2] = MS_BRK;
+                md.nat = md.nat + 1; p = p + 1;
+            } else {
+                let q: i32 = p;
+                while (q < b && (s[q] as i32) != 32 && (s[q] as i32) != 10) { q = q + 1; }
+                while (q < b && (s[q] as i32) == 32) { q = q + 1; }
+                // split very long tokens at cluster boundaries (overflow-wrap)
+                if (q - p > 48) {
+                    let k: i32 = p;
+                    while (k < q) {
+                        let e: i32 = k;
+                        while (e < q && e - k < 24) { e = te_cluster_end(s, e); }
+                        md.ats[md.nat * 3] = k; md.ats[md.nat * 3 + 1] = e; md.ats[md.nat * 3 + 2] = st;
+                        md.nat = md.nat + 1; k = e;
+                    }
+                } else {
+                    md.ats[md.nat * 3] = p; md.ats[md.nat * 3 + 1] = q; md.ats[md.nat * 3 + 2] = st;
+                    md.nat = md.nat + 1;
+                }
+                p = q;
+            }
+        }
+        r = r + 1;
+    }
+}
+
+// greedy wrap over atoms; fills md.lns with (atom lo, atom hi) pairs
+fn md_wrap(ui: *Ui, md: *Md, s: []u8, size: i32, maxw: f64) i32 {
+    md_runs(md, s);
+    md_atoms(md, s);
+    md.nln2 = 0;
+    let lo: i32 = 0;
+    let w: f64 = 0.0;
+    let i: i32 = 0;
+    while (i < md.nat) {
+        let st: i32 = md.ats[i * 3 + 2];
+        if (st == MS_BRK) {
+            md.lns[md.nln2 * 2] = lo; md.lns[md.nln2 * 2 + 1] = i; md.nln2 = md.nln2 + 1;
+            lo = i + 1; w = 0.0; i = i + 1;
+        } else {
+            let aw: f64 = tw(ui, md_face(ui, st), s[md.ats[i * 3]..md.ats[i * 3 + 1]], size);
+            if (i > lo && w + aw > maxw) {
+                md.lns[md.nln2 * 2] = lo; md.lns[md.nln2 * 2 + 1] = i; md.nln2 = md.nln2 + 1;
+                lo = i; w = 0.0;
+            } else { w = w + aw; i = i + 1; }
+        }
+    }
+    if (lo < md.nat || md.nln2 == 0) {
+        md.lns[md.nln2 * 2] = lo; md.lns[md.nln2 * 2 + 1] = md.nat; md.nln2 = md.nln2 + 1;
+    }
+    return md.nln2;
+}
+
+// draw (or just measure) styled text; returns height used
+fn md_text(ui: *Ui, md: *Md, s: []u8, x: f64, top: f64, maxw: f64, size: i32,
+           lh: i32, draw: i32, idbase: i32) i32 {
+    let n: i32 = md_wrap(ui, md, s, size, maxw);
+    if (draw == 0) { return n * lh; }
+    let li: i32 = 0;
+    while (li < n) {
+        let lo: i32 = md.lns[li * 2];
+        let hi: i32 = md.lns[li * 2 + 1];
+        let xx: f64 = x;
+        let base: f64 = mid_base(ui.fr, top + (li * lh) as f64, lh as f64, size);
+        let a: i32 = lo;
+        while (a < hi) {
+            let st: i32 = md.ats[a * 3 + 2];
+            let ta: i32 = md.ats[a * 3];
+            let tb: i32 = md.ats[a * 3 + 1];
+            let seg: []u8 = s[ta..tb];
+            let f: *Face = md_face(ui, st);
+            if (st == MS_CODE) {
+                let cw: f64 = tw(ui, f, seg, size - 1) + 8.0;
+                k_rrect(ui, (xx - 4.0) as i32, (top + (li * lh) as f64 + 2.0) as i32,
+                        (cw + 0.99) as i32 + 2, lh - 4, 4, ui.th.s4);
+                xx = xx + k_text(ui, f, seg, xx, base, size - 1, ui.th.accent) ;
+                xx = xx + 0.0;
+            } else {
+                let col: i32 = md_rgb(ui, st);
+                let dw: f64 = k_text(ui, f, seg, xx, base, size, col);
+                if (st == MS_LINK) {
+                    // accent underline + a link hit padded to the 44pt
+                    // touch minimum, centred on the word
+                    fill_rect(ui.s, (dxf(ui, xx)) as i32, ((base + 4.0) * (ui.sc as f64)) as i32,
+                              (dw * (ui.sc as f64)) as i32 + 1, imax(1, ui.sc / 2), ui.th.accent, 220);
+                    let hw: i32 = (dw + 4.0) as i32;
+                    if (hw < TOUCH_MIN) { hw = TOUCH_MIN; }
+                    k_hit(ui, (xx - 2.0 + dw / 2.0) as i32 - hw / 2,
+                          (top + (li * lh) as f64) as i32 + lh / 2 - TOUCH_MIN / 2,
+                          hw, TOUCH_MIN, idbase + a, ROLE_LINK, ST_DEFAULT, ACT_OPEN_URL, 0, seg);
+                    let uu: i32 = md_link_url(md, s, ta, tb);
+                    if (uu >= 0) { hit_set_url(ui, s[md.uls[uu * 3 + 1]..md.uls[uu * 3 + 2]]); }
+                }
+                xx = xx + dw;
+            }
+            a = a + 1;
+        }
+        li = li + 1;
+    }
+    return n * lh;
+}
+
+// --------------------------------------------------------- code tint ==
+fn md_tok(kind: i32, w: []u8) i32 {
+    // 0 plain, 1 keyword — per-language sets
+    if (kind == 0) {  // ts/js
+        if (@strEq(w, "const") || @strEq(w, "let") || @strEq(w, "var") || @strEq(w, "function")
+            || @strEq(w, "return") || @strEq(w, "if") || @strEq(w, "else") || @strEq(w, "for")
+            || @strEq(w, "while") || @strEq(w, "import") || @strEq(w, "export") || @strEq(w, "from")
+            || @strEq(w, "async") || @strEq(w, "await") || @strEq(w, "new") || @strEq(w, "class")
+            || @strEq(w, "extends") || @strEq(w, "type") || @strEq(w, "interface")) { return 1; }
+    } else if (kind == 1) {  // zag
+        if (@strEq(w, "fn") || @strEq(w, "let") || @strEq(w, "const") || @strEq(w, "struct")
+            || @strEq(w, "if") || @strEq(w, "else") || @strEq(w, "while") || @strEq(w, "return")
+            || @strEq(w, "as") || @strEq(w, "import")) { return 1; }
+    } else if (kind == 2) {  // sh
+        if (@strEq(w, "if") || @strEq(w, "then") || @strEq(w, "fi") || @strEq(w, "for")
+            || @strEq(w, "do") || @strEq(w, "done") || @strEq(w, "echo") || @strEq(w, "cd")
+            || @strEq(w, "export") || @strEq(w, "case") || @strEq(w, "esac") || @strEq(w, "function")) { return 1; }
+    }
+    return 0;
+}
+
+fn md_lang_kind(lang: []u8) i32 {
+    if (@strEq(lang, "ts") || @strEq(lang, "tsx") || @strEq(lang, "js") || @strEq(lang, "jsx")
+        || @strEq(lang, "typescript") || @strEq(lang, "javascript")) { return 0; }
+    if (@strEq(lang, "zag")) { return 1; }
+    if (@strEq(lang, "sh") || @strEq(lang, "bash") || @strEq(lang, "zsh") || @strEq(lang, "shell")) { return 2; }
+    return 3;   // generic: comments/strings/numbers only
+}
+
+// draw one code line with light syntax tinting; returns its x advance
+fn md_code_line(ui: *Ui, s: []u8, x: f64, base: f64, size: i32, lang: i32, draw: i32) f64 {
+    let cf: *Face = ui.fmono;
+    let xx: f64 = x;
+    let i: i32 = 0;
+    while (i < s.len) {
+        let c: i32 = s[i] as i32;
+        if (c == 32 || c == 9) {
+            let q: i32 = i;
+            while (q < s.len && ((s[q] as i32) == 32 || (s[q] as i32) == 9)) { q = q + 1; }
+            if (draw != 0) { xx = xx + k_text(ui, cf, s[i..q], xx, base, size, ui.th.text1); }
+            else { xx = xx + tw(ui, cf, s[i..q], size); }
+            i = q;
+        } else if ((c == 47 && i + 1 < s.len && (s[i + 1] as i32) == 47)
+                   || (c == 35 && (lang == 2 || lang == 3))) {
+            // comment to EOL
+            if (draw != 0) { xx = xx + k_text(ui, cf, s[i..s.len], xx, base, size, ui.th.text3); }
+            else { xx = xx + tw(ui, cf, s[i..s.len], size); }
+            i = s.len;
+        } else if (c == 34 || c == 39 || c == 96) {
+            let q: i32 = i + 1;
+            while (q < s.len && (s[q] as i32) != c) { q = q + 1; }
+            if (q < s.len) { q = q + 1; }
+            if (draw != 0) { xx = xx + k_text(ui, cf, s[i..q], xx, base, size, ui.th.success); }
+            else { xx = xx + tw(ui, cf, s[i..q], size); }
+            i = q;
+        } else if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 64) {
+            let q: i32 = i;
+            let stop: i32 = 0;
+            while (q < s.len && stop == 0) {
+                let d: i32 = s[q] as i32;
+                if ((d >= 97 && d <= 122) || (d >= 65 && d <= 90) || (d >= 48 && d <= 57) || d == 95 || d == 64) { q = q + 1; }
+                else { stop = 1; }
+            }
+            let w: []u8 = s[i..q];
+            let col: i32 = ui.th.text1;
+            if (md_tok(lang, w) != 0) { col = ui.th.accent; }
+            if (draw != 0) { xx = xx + k_text(ui, cf, w, xx, base, size, col); }
+            else { xx = xx + tw(ui, cf, w, size); }
+            i = q;
+        } else if (c >= 48 && c <= 57) {
+            let q: i32 = i;
+            let stop: i32 = 0;
+            while (q < s.len && stop == 0) {
+                let d: i32 = s[q] as i32;
+                if ((d >= 48 && d <= 57) || d == 46 || (d >= 97 && d <= 102) || (d >= 65 && d <= 70) || d == 120) { q = q + 1; }
+                else { stop = 1; }
+            }
+            if (draw != 0) { xx = xx + k_text(ui, cf, s[i..q], xx, base, size, ui.th.info); }
+            else { xx = xx + tw(ui, cf, s[i..q], size); }
+            i = q;
+        } else {
+            if (draw != 0) { xx = xx + k_text(ui, cf, s[i..i + 1], xx, base, size, ui.th.text2); }
+            else { xx = xx + tw(ui, cf, s[i..i + 1], size); }
+            i = i + 1;
+        }
+    }
+    return xx - x;
+}
+
+// ----------------------------------------------------- block measure ==
+const MD_CODE_LH: i32 = 20;   // 13pt @ 1.5 (desktop chat-markdown.css:11-12)
+const MD_CODE_SIZE: i32 = 13;
+const MD_TBL_HEAD: i32 = 36;
+const MD_TBL_ROW: i32 = 34;
+
+// code line count and widest line width for block `a`
+fn md_code_extent(ui: *Ui, a: []u8, lang: i32, nl: *i32) f64 {
+    let i: i32 = 0; let n: i32 = 0; let wmax: f64 = 0.0;
+    while (i < a.len) {
+        let st: i32 = 0; let en: i32 = 0;
+        i = md_line(a, i, &st, &en);
+        if (en > st || i < a.len) {
+            let w: f64 = md_code_line(ui, a[st..en], 0.0, 0.0, MD_CODE_SIZE, lang, 0);
+            if (w > wmax) { wmax = w; }
+            n = n + 1;
+        }
+    }
+    nl.* = n;
+    return wmax;
+}
+
+fn md_code_h(ui: *Ui, bl: *MdBlock) i32 {
+    let nl: i32 = 0;
+    md_code_extent(ui, bl.a, md_lang_kind(bl.b), &nl);
+    let hh: i32 = 10;
+    if (bl.b.len > 0) { hh = 34; }
+    return hh + nl * MD_CODE_LH + 10;
+}
+
+// table helpers: rows in bl.a (header, separator, data…); cells split on '|'
+fn md_tbl_rows(a: []u8) i32 {
+    let n: i32 = 0; let i: i32 = 0;
+    while (i < a.len) { let st: i32 = 0; let en: i32 = 0; i = md_line(a, i, &st, &en); n = n + 1; }
+    return n;
+}
+
+// cell k of a "|a|b|" row -> slice [st,en) trimmed; ok=false when missing
+fn md_tbl_cell(row: []u8, k: i32, st: *i32, en: *i32) i32 {
+    let i: i32 = 0;
+    if (row.len > 0 && (row[0] as i32) == 124) { i = 1; }
+    let c: i32 = 0;
+    let s0: i32 = i;
+    while (i <= row.len) {
+        if (i == row.len || (row[i] as i32) == 124) {
+            if (c == k) {
+                let a: i32 = s0; let b: i32 = i;
+                while (a < b && (row[a] as i32) == 32) { a = a + 1; }
+                while (b > a && (row[b - 1] as i32) == 32) { b = b - 1; }
+                st.* = a; en.* = b; return 1;
+            }
+            c = c + 1; s0 = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn md_tbl_cols(a: []u8) i32 {
+    // columns from the header row
+    let st: i32 = 0; let en: i32 = 0;
+    md_line(a, 0, &st, &en);
+    let row: []u8 = a[st..en];
+    let n: i32 = 0; let i: i32 = 0;
+    if (row.len > 0 && (row[0] as i32) == 124) { i = 1; }
+    while (i < row.len) { if ((row[i] as i32) == 124) { n = n + 1; } i = i + 1; }
+    if (i > 0 && (row[row.len - 1] as i32) != 124) { n = n + 1; }
+    return n;
+}
+
+// row j (0 = header, 1 = separator, 2.. data) -> slice
+fn md_tbl_row(a: []u8, j: i32, st: *i32, en: *i32) void {
+    let i: i32 = 0; let r: i32 = 0;
+    while (i <= a.len && r <= j) {
+        let s: i32 = 0; let e: i32 = 0;
+        i = md_line(a, i, &s, &e);
+        if (r == j) { st.* = s; en.* = e; return; }
+        r = r + 1;
+    }
+    st.* = 0; en.* = 0;
+}
+
+fn md_tbl_w(ui: *Ui, a: []u8, colw: *f64) f64 {
+    let cols: i32 = md_tbl_cols(a);
+    let rows: i32 = md_tbl_rows(a);
+    let c: i32 = 0;
+    while (c < cols && c < 12) {
+        let wmax: f64 = 40.0;
+        let r: i32 = 0;
+        while (r < rows) {
+            let st: i32 = 0; let en: i32 = 0;
+            md_tbl_row(a, r, &st, &en);
+            let cs: i32 = 0; let ce: i32 = 0;
+            if (md_tbl_cell(a[st..en], c, &cs, &ce) != 0) {
+                let cell: []u8 = a[st + cs..st + ce];
+                let f: *Face = ui.fr;
+                if (r == 0) { f = ui.fb; cell = upper(cell); }
+                let w: f64 = tw(ui, f, cell, TY_SM) ;
+                if (w > wmax) { wmax = w; }
+            }
+            r = r + 1;
+        }
+        colw[c] = wmax + 26.0;   // padding 13pt each side (chat-markdown.css:132)
+        c = c + 1;
+    }
+    let total: f64 = 0.0;
+    c = 0;
+    while (c < cols && c < 12) { total = total + colw[c]; c = c + 1; }
+    return total + 2.0;
+}
+
+// block heights (mirrors md_draw's vertical math)
+fn md_block_h(ui: *Ui, md: *Md, bl: *MdBlock, w: i32) i32 {
+    let k: i32 = bl.kind;
+    if (k == MD_HR) { return 20; }
+    if (k == MD_H1) { return 16 + md_text(ui, md, bl.a, 0.0, 0.0, (w - 4) as f64, 20, 26, 0, 0) + 10; }
+    if (k == MD_H2) { return 16 + md_text(ui, md, bl.a, 0.0, 0.0, (w - 4) as f64, 18, 24, 0, 0) + 10; }
+    if (k == MD_H3) { return 16 + md_text(ui, md, bl.a, 0.0, 0.0, (w - 4) as f64, 16, 22, 0, 0) + 10; }
+    if (k == MD_UL || k == MD_OL) {
+        let iw: i32 = w - bl.indent * 18 - 20;
+        return md_text(ui, md, bl.a, 0.0, 0.0, iw as f64, TY_BASE, 22, 0, 0) + 6;
+    }
+    if (k == MD_QUOTE) {
+        return 7 + md_text(ui, md, bl.a, 0.0, 0.0, (w - 18) as f64, TY_BASE, 22, 0, 0) + 7;
+    }
+    if (k == MD_CODE) { return md_code_h(ui, bl) + 10; }
+    if (k == MD_TABLE) {
+        let rows: i32 = md_tbl_rows(bl.a) - 2;  // minus header + separator
+        if (rows < 0) { rows = 0; }
+        return MD_TBL_HEAD + rows * MD_TBL_ROW + 14;
+    }
+    return md_text(ui, md, bl.a, 0.0, 0.0, (w - 4) as f64, TY_BASE, 22, 0, 0) + 8;
+}
+
+fn md_height(ui: *Ui, md: *Md, src: []u8, w: i32) i32 {
+    md_block_parse(md, src);
+    let h: i32 = 0;
+    let i: i32 = 0;
+    while (i < md.n) {
+        md.blocks[i].h = md_block_h(ui, md, &md.blocks[i], w);
+        h = h + md.blocks[i].h;
+        i = i + 1;
+    }
+    return h;
+}
+
+// ------------------------------------------------------- block draws ==
+fn md_draw_code(ui: *Ui, n: *Scrolls, md: *Md, bl: *MdBlock, x: i32, y: i32, w: i32,
+                hkey: i32, idbase: i32) i32 {
+    let lang: i32 = md_lang_kind(bl.b);
+    let nl: i32 = 0;
+    let wmax: f64 = md_code_extent(ui, bl.a, lang, &nl);
+    let hh: i32 = 10;
+    if (bl.b.len > 0) { hh = 34; }
+    let card_h: i32 = hh + nl * MD_CODE_LH + 10;
+    // card: surface-1 -> s2, 1px accent-mixed border, radius 14 (css:4-13)
+    k_rrect(ui, x, y, w, card_h, 14, ui.th.s2);
+    k_rstroke(ui, x, y, w, card_h, 14, mix(ui.th.accent, ui.th.border, 280));
+    if (bl.b.len > 0) {
+        k_text(ui, ui.fm, bl.b, (x + 16) as f64, mid_base(ui.fm, (y + 8) as f64, 22.0, TY_XS),
+               TY_XS, ui.th.text3);
+        // Copy chip (response-action: 28px min, 4/8 padding, text-sm)
+        let cw: i32 = (tw(ui, ui.fm, "Copy", TY_SM) as i32) + 18;
+        let cx0: i32 = x + w - 10 - cw;
+        k_rrect(ui, cx0, y + 8, cw, 26, 13, ui.th.s3);
+        k_text(ui, ui.fm, "Copy", (cx0 + 9) as f64, mid_base(ui.fm, (y + 8) as f64, 26.0, TY_SM),
+               TY_SM, ui.th.text2);
+        let hw: i32 = cw;
+        if (hw < TOUCH_MIN) { hw = TOUCH_MIN; }
+        k_hit(ui, cx0 + cw / 2 - hw / 2, y + 21 - TOUCH_MIN / 2, hw, TOUCH_MIN,
+              idbase, ROLE_BUTTON, ST_DEFAULT, ACT_NONE, 0,
+              cat3("Copy ", bl.b, " code block"));
+        k_hair(ui, x, y + 34, w, ui.th.border);
+    }
+    // code body: horizontal pan when a line is wider than the card
+    let inner_x: i32 = x + 16;
+    let inner_w: i32 = w - 32;
+    let body_y: i32 = y + hh;
+    let content_w: i32 = (wmax + 0.999) as i32;
+    let hmax: i32 = content_w - inner_w;
+    if (hmax < 0) { hmax = 0; }
+    let saved: Clip = ui_clip_get(ui);
+    let x0: i32 = inner_x;
+    if (hmax > 0 && n != 0) {
+        let sc: *Scroll = scrolls_get(n, hkey, 0);
+        sc.max_off = hmax;
+        if (sc.mode == SV_IDLE) {
+            if (sc.off > (hmax as f64)) { sc.off = hmax as f64; }
+            if (sc.off < 0.0) { sc.off = 0.0; }
+        }
+        x0 = sv_begin_h(ui, sc, inner_x, body_y, inner_w, nl * MD_CODE_LH);
+    } else {
+        ui_clip(ui, inner_x, body_y, inner_w, nl * MD_CODE_LH);
+    }
+    // panned content legitimately exceeds the screen width — the clip is
+    // the contract, so the overflow audit does not run inside the pan body
+    let au: i32 = ui.audit;
+    ui.audit = 0;
+    let i: i32 = 0; let li: i32 = 0;
+    while (i < bl.a.len) {
+        let st: i32 = 0; let en: i32 = 0;
+        i = md_line(bl.a, i, &st, &en);
+        if (en > st || i < bl.a.len) {
+            md_code_line(ui, bl.a[st..en], x0 as f64,
+                         mid_base(ui.fr, (body_y + li * MD_CODE_LH) as f64, MD_CODE_LH as f64, MD_CODE_SIZE),
+                         MD_CODE_SIZE, lang, 1);
+            li = li + 1;
+        }
+    }
+    ui.audit = au;
+    ui_clip_set(ui, saved);
+    if (hmax > 0) {
+        // right-edge fade + slim bottom indicator while pannable
+        let fk: i32 = 0;
+        while (fk < 10) {
+            k_rect_a(ui, x + w - 10 - fk, body_y, 1, nl * MD_CODE_LH, ui.th.s2, 200 - fk * 20);
+            fk = fk + 1;
+        }
+    }
+    return card_h + 10;
+}
+
+fn md_draw_table(ui: *Ui, n: *Scrolls, md: *Md, bl: *MdBlock, x: i32, y: i32, w: i32,
+                 hkey: i32, idbase: i32) i32 {
+    let cols: i32 = md_tbl_cols(bl.a);
+    if (cols > 12) { cols = 12; }
+    let rows: i32 = md_tbl_rows(bl.a);
+    let drows: i32 = rows - 2;
+    if (drows < 0) { drows = 0; }
+    let card_h: i32 = MD_TBL_HEAD + drows * MD_TBL_ROW;
+    // column widths (header cells render uppercase like the desktop th)
+    let colw: *f64 = (_zag_malloc(8 * 16 + 64) as *f64);
+    let total: f64 = md_tbl_w(ui, bl.a, colw);
+    k_rrect(ui, x, y, w, card_h, 12, ui.th.s2);
+    k_rstroke(ui, x, y, w, card_h, 12, ui.th.border);
+    let saved: Clip = ui_clip_get(ui);
+    let x0: i32 = x + 1;
+    let inner_w: i32 = w - 2;
+    let hmax: i32 = (total + 0.999) as i32 - inner_w;
+    if (hmax < 0) { hmax = 0; }
+    if (hmax > 0 && n != 0) {
+        let sc: *Scroll = scrolls_get(n, hkey, 0);
+        sc.max_off = hmax;
+        if (sc.mode == SV_IDLE) {
+            if (sc.off > (hmax as f64)) { sc.off = hmax as f64; }
+            if (sc.off < 0.0) { sc.off = 0.0; }
+        }
+        x0 = sv_begin_h(ui, sc, x + 1, y + 1, inner_w, card_h - 2);
+    } else {
+        ui_clip(ui, x + 1, y + 1, inner_w, card_h - 2);
+    }
+    let au: i32 = ui.audit;
+    ui.audit = 0;
+    let content_w: i32 = imax(inner_w, (total + 0.999) as i32);
+    // header band (surface-3 -> s4) + uppercase 11pt bold labels
+    k_rrect4(ui, x0, y + 1, content_w, MD_TBL_HEAD - 1, 11, 11, 0, 0, ui.th.s4);
+    let cx: f64 = x0 as f64;
+    let c: i32 = 0;
+    while (c < cols) {
+        let st: i32 = 0; let en: i32 = 0;
+        md_tbl_row(bl.a, 0, &st, &en);
+        let cs: i32 = 0; let ce: i32 = 0;
+        if (md_tbl_cell(bl.a[st..en], c, &cs, &ce) != 0) {
+            let cell: []u8 = upper(bl.a[st + cs..st + ce]);
+            k_text(ui, ui.fb, cell, cx + 13.0,
+                   mid_base(ui.fb, (y + 1) as f64, (MD_TBL_HEAD - 1) as f64, TY_XS), TY_XS, ui.th.text1);
+        }
+        cx = cx + colw[c];
+        if (c < cols - 1) { k_vhair(ui, (cx as i32), y + 1, card_h - 2, ui.th.border); }
+        c = c + 1;
+    }
+    k_hair(ui, x0, y + MD_TBL_HEAD, content_w, ui.th.border);
+    // data rows with zebra bands
+    let r: i32 = 0;
+    while (r < drows) {
+        let ry: i32 = y + MD_TBL_HEAD + r * MD_TBL_ROW;
+        if ((r % 2) == 1) { k_rect(ui, x0, ry, content_w, MD_TBL_ROW, ui.th.s3); }
+        let st: i32 = 0; let en: i32 = 0;
+        md_tbl_row(bl.a, r + 2, &st, &en);
+        let cxx: f64 = x0 as f64;
+        let cc: i32 = 0;
+        while (cc < cols) {
+            let cs: i32 = 0; let ce: i32 = 0;
+            if (md_tbl_cell(bl.a[st..en], cc, &cs, &ce) != 0) {
+                let cell: []u8 = bl.a[st + cs..st + ce];
+                if (cell.len > 0) {
+                    k_text(ui, ui.fr, cell, cxx + 13.0,
+                           mid_base(ui.fr, ry as f64, MD_TBL_ROW as f64, TY_SM), TY_SM, ui.th.text1);
+                }
+            }
+            cxx = cxx + colw[cc];
+            cc = cc + 1;
+        }
+        if (r < drows - 1) { k_hair(ui, x0, ry + MD_TBL_ROW, content_w, ui.th.border); }
+        r = r + 1;
+    }
+    ui.audit = au;
+    ui_clip_set(ui, saved);
+    if (hmax > 0) {
+        let fk: i32 = 0;
+        while (fk < 10) {
+            k_rect_a(ui, x + w - 10 - fk, y + 1, 1, card_h - 2, ui.th.s2, 200 - fk * 20);
+            fk = fk + 1;
+        }
+    }
+    return card_h + 14;
+}
+
+// full document: blocks laid out top to bottom; returns total height.
+// hkey0/n give code+table blocks their horizontal-pan scroll slots.
+fn md_draw(ui: *Ui, n: *Scrolls, md: *Md, src: []u8, x: i32, y: i32, w: i32,
+           idbase: i32, hkey0: i32) i32 {
+    md_block_parse(md, src);
+    let yy: i32 = y;
+    let i: i32 = 0;
+    while (i < md.n) {
+        let bl: *MdBlock = &md.blocks[i];
+        bl.h = md_block_h(ui, md, bl, w);
+        if (sv_vis(ui, yy, bl.h) == 0) { yy = yy + bl.h; i = i + 1; }
+        else {
+            let k: i32 = bl.kind;
+            if (k == MD_HR) {
+                k_hair(ui, x + 8, yy + 10, w - 16, ui.th.border);
+            } else if (k == MD_H1) {
+                md_text(ui, md, bl.a, x as f64, (yy + 16) as f64, (w - 4) as f64, 20, 26, 1, idbase);
+            } else if (k == MD_H2) {
+                md_text(ui, md, bl.a, x as f64, (yy + 16) as f64, (w - 4) as f64, 18, 24, 1, idbase);
+            } else if (k == MD_H3) {
+                md_text(ui, md, bl.a, x as f64, (yy + 16) as f64, (w - 4) as f64, 16, 22, 1, idbase);
+            } else if (k == MD_UL || k == MD_OL) {
+                let ix: i32 = x + bl.indent * 18;
+                let mark: []u8 = "•";
+                if (k == MD_OL) { mark = cat(itos(bl.aux), "."); }
+                k_text(ui, ui.fb, mark, ix as f64, mid_base(ui.fb, yy as f64, 22.0, TY_BASE),
+                       TY_BASE, ui.th.accent);
+                md_text(ui, md, bl.a, (ix + 20) as f64, yy as f64, (w - bl.indent * 18 - 20) as f64,
+                        TY_BASE, 22, 1, idbase);
+            } else if (k == MD_QUOTE) {
+                k_rrect(ui, x, yy + 4, 4, bl.h - 12, 2, ui.th.border_bright);
+                md_text(ui, md, bl.a, (x + 18) as f64, (yy + 7) as f64, (w - 18) as f64,
+                        TY_BASE, 22, 1, idbase);
+            } else if (k == MD_CODE) {
+                md_draw_code(ui, n, md, bl, x, yy, w, hkey0 + i, idbase);
+            } else if (k == MD_TABLE) {
+                md_draw_table(ui, n, md, bl, x, yy, w, hkey0 + 64 + i, idbase + 64);
+            } else {
+                md_text(ui, md, bl.a, x as f64, yy as f64, (w - 4) as f64, TY_BASE, 22, 1, idbase);
+            }
+            yy = yy + bl.h;
+            i = i + 1;
+        }
+    }
+    return yy - y;
+}

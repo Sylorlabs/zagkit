@@ -1,0 +1,177 @@
+// ============================================================================
+//  arena.zag — frame bump allocator for the native Zag rasteriser.
+//
+//  The geometry path used to call _zag_malloc once per primitive per frame:
+//  path_make (4 f64 planes), path_fill (cov/xs/dirs), ribbon_fill (nx/ny) and
+//  stroke_polyline's path buffer. None of those buffers outlives the call that
+//  made them — they are built, rasterised and forgotten inside one primitive —
+//  so a heap round-trip per call is pure overhead.
+//
+//  This is a bump allocator over a chain of large blocks:
+//
+//    · arena_alloc(n)        16-byte aligned bump pointer. If the current block
+//                            is exhausted a NEW block is chained and the old
+//                            one is simply abandoned (never freed), so the
+//                            caller never has to think about lifetimes.
+//    · arena_reset(a)        rewinds to the start of the FIRST block. Called
+//                            once per frame (raster.zag does it at the top of
+//                            every outer primitive) so the whole chain is handed
+//                            back and no allocation happens in steady state.
+//    · arena_live_bytes(a)   bytes handed out since the last reset (reporting)
+//    · arena_peak_bytes(a)   high-water mark of the same
+//    · arena_blocks(a)       blocks currently in the chain
+//
+//  Layout / aliasing notes (this backend's conventions, unchanged on purpose):
+//    · `p + n` adds BYTES, so `mem + plane` is a byte offset into one block.
+//    · every integer slot occupies @sizeOf[i32]() == 8 bytes, so an i64 slot
+//      addressed as q[1] lives at byte offset 8. The arena therefore never
+//      re-lays-out any buffer that raster.zag used to build by hand: the byte
+//      offsets and the element strides stay exactly the same.
+//
+//  Edition 2026 has no user global storage (a top-level `var` or `let` is
+//  rejected: "strict Zag modules have no user-global storage lowering"), so the
+//  arena state lives in this struct and the caller owns it. raster.zag embeds an
+//  Arena in Surface, which means every raster entry point already has one.
+// ============================================================================
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+
+// Standard block size: every per-primitive buffer in the renderer is well under
+// 1 MiB (a 200-point waveguide stroke asks for ~260 KiB), so a 4 MiB block
+// covers a whole primitive and the chain stays one block deep.
+const ARENA_BLOCK: i32 = 4194304;
+// Bytes per registry slot: one base pointer + one capacity.
+const ARENA_SLOT: i32 = 16;
+// Registry growth: 8 slots -> 32 -> ... (the old registry is abandoned, not
+// freed — chaining "leaks" by design, the arena is monotone between resets).
+const ARENA_REGFIRST: i32 = 8;
+
+struct Arena {
+    reg: *u8,      // registry of block base pointers + capacities
+    regn: i32,     // slots in use
+    regcap: i32,   // slots allocated
+    cur: *u8,      // block being filled
+    blk: i32,      // its index in the registry (-1 = none yet)
+    off: i64,      // byte offset inside cur
+    used: i64,     // bytes handed out since the last reset
+    high: i64,     // peak `used` since the last reset
+    allocs: i64,   // arena_alloc calls since the last reset
+    nblocks: i64   // blocks ever chained (allocator work counter)
+}
+
+fn arena_init(a: *Arena) void {
+    a.reg = 0 as *u8;
+    a.regn = 0;
+    a.regcap = 0;
+    a.cur = 0 as *u8;
+    a.blk = -1;
+    a.off = 0;
+    a.used = 0;
+    a.high = 0;
+    a.allocs = 0;
+    a.nblocks = 0;
+}
+
+// ---- registry access: slot i is [base: *u8][cap: i64] at reg + i*ARENA_SLOT --
+fn slot_at(a: *Arena, i: i32) *u8 { return a.reg + i * ARENA_SLOT; }
+
+fn blk_base(a: *Arena, i: i32) *u8 {
+    if (i < 0 || i >= a.regn) { return 0 as *u8; }
+    let q: *i64 = (slot_at(a, i) as *i64);
+    return (q[0] as *u8);
+}
+
+fn blk_cap(a: *Arena, i: i32) i64 {
+    if (i < 0 || i >= a.regn) { return 0; }
+    let q: *i64 = (slot_at(a, i) as *i64);
+    return q[1];
+}
+
+fn blk_put(a: *Arena, i: i32, base: *u8, cap: i64) void {
+    let q: *i64 = (slot_at(a, i) as *i64);
+    q[0] = (base as i64);
+    q[1] = cap;
+}
+
+fn reg_grow(a: *Arena) void {
+    // A bigger registry. The old one is copied first (an "abandon" without the
+    // copy would lose every chained block's base pointer, and arena_reset walks
+    // the chain), then abandoned.
+    let want: i32 = ARENA_REGFIRST;
+    if (a.regcap > 0) { want = a.regcap * 2; }
+    let nreg: *u8 = (_zag_malloc(want * ARENA_SLOT + 32) as *u8);
+    let i: i32 = 0;
+    while (i < a.regn) {
+        let src: *i64 = (slot_at(a, i) as *i64);
+        let dst: *i64 = ((nreg + i * ARENA_SLOT) as *i64);
+        dst[0] = src[0];
+        dst[1] = src[1];
+        i = i + 1;
+    }
+    a.reg = nreg;
+    a.regcap = want;
+}
+
+// Chain a fresh block of at least `need` bytes and make it current.
+fn blk_chain(a: *Arena, need: i64) void {
+    if (a.regn >= a.regcap) { reg_grow(a); }
+    let cap: i64 = (ARENA_BLOCK as i64);
+    if (need > cap) { cap = need; }
+    let base: *u8 = (_zag_malloc(cap as i32) as *u8);
+    blk_put(a, a.regn, base, cap);
+    a.regn = a.regn + 1;
+    a.nblocks = a.nblocks + 1;
+    a.blk = a.regn - 1;
+    a.cur = base;
+    a.off = 0;
+}
+
+fn arena_reset(a: *Arena) void {
+    // rewind to the first block; every other block stays chained so the next
+    // frame walks the same chain and never touches the allocator again.
+    if (a.regn <= 0) { return; }
+    a.blk = 0;
+    a.cur = blk_base(a, 0);
+    a.off = 0;
+    a.used = 0;
+    a.high = 0;
+    a.allocs = 0;
+}
+
+// Bump allocation. `n` bytes, 16-byte aligned, never zeroed (callers fill).
+fn arena_alloc(a: *Arena, n: i32) *u8 {
+    let need: i64 = (n as i64) + 16;
+    if (need < 16) { need = 16; }
+    let fits: i32 = 0;
+    if (a.blk >= 0 && a.blk < a.regn) {
+        if ((a.off as i64) + need <= blk_cap(a, a.blk)) { fits = 1; }
+    }
+    if (fits == 0) {
+        // current block exhausted (or none yet): reuse the next chained block
+        // when it is big enough, otherwise chain a new one and abandon the old.
+        if (a.blk + 1 < a.regn && blk_cap(a, a.blk + 1) >= need) {
+            a.blk = a.blk + 1;
+            a.cur = blk_base(a, a.blk);
+            a.off = 0;
+        } else {
+            blk_chain(a, need);
+        }
+    }
+    // align the offset up to 16 inside the block (round to a multiple of 16:
+    // the backend has no bitwise NOT on i64, and off/16*16 is exact enough)
+    let aligned: i64 = ((a.off + 15) / 16) * 16;
+    let p: *u8 = (a.cur + aligned as i32);
+    a.off = aligned + (n as i64);
+    a.used = a.used + (n as i64);
+    a.allocs = a.allocs + 1;
+    if (a.used > a.high) { a.high = a.used; }
+    return p;
+}
+
+fn arena_live_bytes(a: *Arena) i64 { return a.used; }
+
+fn arena_peak_bytes(a: *Arena) i64 { return a.high; }
+
+fn arena_blocks(a: *Arena) i32 { return a.regn; }
+
+fn arena_alloc_calls(a: *Arena) i64 { return a.allocs; }

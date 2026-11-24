@@ -1,0 +1,88 @@
+// fs_posix.zag — audited POSIX file IO shared by macOS and iOS builds.
+//
+// The _zag_file_* compiler builtins lower to _zag_raw_syscall, which the iOS
+// closed path refuses outright. These libSystem calls are audit-admitted
+// (open/close/read/write/mkdir — all dylib-ordinal libSystem) and are the only
+// file IO the app does: pair/pending/choice records, font payloads, PNG
+// artifacts. Semantics match the builtins: exists->1/0, read->bytes-or-"",
+// write->1/0, mkdir->1/0 (EEXIST counts as success).
+
+@import("../std/list.zag")
+
+extern fn _zag_slice_ptr(value: []u8) *i8;
+extern fn _zag_malloc(size: i32) *i8;
+extern fn _zag_free(value: *i8) void;
+extern fn open(path: *i8, flags: i32, mode: i32) i32;
+extern fn close(fd: i32) i32;
+extern fn read(fd: i32, buf: *u8, n: i64) i64;
+extern fn write(fd: i32, buf: *u8, n: i64) i64;
+extern fn mkdir(path: *i8, mode: i32) i32;
+
+const FS_O_RDONLY: i32 = 0;
+const FS_O_WRONLY: i32 = 1;
+const FS_O_CREAT: i32 = 512;    // 0x200 macOS/iOS
+const FS_O_TRUNC: i32 = 1024;   // 0x400 macOS/iOS
+
+fn fs_cstr(path: []u8) *i8 {
+    let z: *i8 = _zag_malloc(path.len + 1) as *i8;
+    let i: i32 = 0;
+    while (i < path.len) { z[i] = path[i] as i8; i = i + 1; }
+    z[path.len] = 0;
+    return z;
+}
+
+fn fs_exists(path: []u8) i32 {
+    let z: *i8 = fs_cstr(path);
+    let fd: i32 = open(z, FS_O_RDONLY, 0);
+    _zag_free(z);
+    if (fd < 0) { return 0; }
+    let _c: i32 = close(fd);
+    return 1;
+}
+
+// read the whole file; "" on failure. Grows an 8 KiB-slop list.
+fn fs_read(path: []u8) []u8 {
+    let z: *i8 = fs_cstr(path);
+    let fd: i32 = open(z, FS_O_RDONLY, 0);
+    _zag_free(z);
+    if (fd < 0) { return ""; }
+    let out: ArrayList[u8] = make[u8](4096);
+    let chunk: *u8 = _zag_malloc(8192) as *u8;
+    let total: i32 = 0;
+    while (true) {
+        let n: i64 = read(fd, chunk, 8192);
+        if (n <= 0) { break; }
+        let i: i64 = 0;
+        while (i < n) { push[u8](&out, chunk[i]); i = i + 1; }
+        total = total + n as i32;
+        if (n < 8192) { break; }
+    }
+    _zag_free(chunk as *i8);
+    let _c: i32 = close(fd);
+    return out.data[0..total];
+}
+
+fn fs_write(path: []u8, data: []u8) i32 {
+    let z: *i8 = fs_cstr(path);
+    let fd: i32 = open(z, FS_O_WRONLY | FS_O_CREAT | FS_O_TRUNC, 420); // 0644
+    _zag_free(z);
+    if (fd < 0) { return 0; }
+    let off: i32 = 0;
+    let ok: i32 = 1;
+    while (off < data.len) {
+        let n: i64 = write(fd, _zag_slice_ptr(data[off..data.len]) as *u8,
+                           (data.len - off) as i64);
+        if (n <= 0) { ok = 0; break; }
+        off = off + n as i32;
+    }
+    let _c: i32 = close(fd);
+    return ok;
+}
+
+fn fs_mkdir(path: []u8) i32 {
+    let z: *i8 = fs_cstr(path);
+    let rc: i32 = mkdir(z, 493);  // 0755; EEXIST (-1) also means "dir present"
+    _zag_free(z);
+    if (rc == 0) { return 1; }
+    return fs_exists(path);
+}

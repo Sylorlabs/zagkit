@@ -1,0 +1,412 @@
+// net/tls_nw.zag — synchronous TLS-capable stream over Network.framework's
+// nw_connection. Private toolchain (znc-net) admits these externs through the
+// audited closed-import table; upstream znc rejects them by design.
+//
+// Callback blocks are raw Objective-C block literals laid out by hand in a
+// per-connection slab: [isa|flags+reserved|invoke|descriptor*] then the
+// descriptor {reserved,size} then our *NwsConn back-pointer. The
+// __NSGlobalBlock__ class means the runtime never copies or frees the
+// literal, so the slab address stays valid for the connection's life. Each
+// handler recovers its connection from slab+48.
+//
+// Sync model: handlers append into a 64KiB ring and semaphore-signal; the
+// reader side drains under a second semaphore used as a mutex. All waits are
+// bounded by the caller's timeout so a wedged connection surfaces as
+// NET_ERR_TIMEOUT rather than hanging.
+
+extern fn objc_getClass(name: *i8) *u8;
+extern fn _zag_code_anchor() i64;
+extern fn _zag_slice_ptr(value: []u8) *i8;
+extern fn _zag_malloc(size: i32) *i8;
+extern fn _zag_free(value: *i8) void;
+
+extern fn dispatch_queue_create(label: *i8, attributes: *u8) *u8;
+extern fn dispatch_semaphore_create(value: i64) *u8;
+extern fn dispatch_semaphore_wait(semaphore: *u8, timeout: u64) i64;
+extern fn dispatch_semaphore_signal(semaphore: *u8) i64;
+extern fn dispatch_time(when: u64, delta: i64) u64;
+extern fn dispatch_data_create(buffer: *u8, size: i64, queue: *u8,
+                               destructor: *u8) *u8;
+extern fn dispatch_data_create_map(data: *u8, buffer: **u8,
+                                   size: *i64) *u8;
+extern fn dispatch_release(value: *u8) void;
+
+extern fn nw_parameters_create() *u8;
+extern fn nw_parameters_copy_default_protocol_stack(parameters: *u8) *u8;
+extern fn nw_tcp_create_options() *u8;
+extern fn nw_tls_create_options() *u8;
+extern fn nw_tls_copy_sec_protocol_options(options: *u8) *u8;
+extern fn nw_protocol_stack_set_transport_protocol(stack: *u8,
+                                                    options: *u8) void;
+extern fn nw_protocol_stack_prepend_application_protocol(stack: *u8,
+                                                          options: *u8) void;
+extern fn nw_endpoint_create_host(hostname: *i8, port: *i8) *u8;
+extern fn nw_connection_create(endpoint: *u8, parameters: *u8) *u8;
+extern fn nw_connection_set_state_changed_handler(connection: *u8,
+                                                   handler: *u8) void;
+extern fn nw_connection_set_queue(connection: *u8, queue: *u8) void;
+extern fn nw_connection_start(connection: *u8) void;
+extern fn nw_connection_cancel(connection: *u8) void;
+extern fn nw_connection_receive(connection: *u8, minimum: u32, maximum: u32,
+                                 completion: *u8) void;
+extern fn nw_connection_send(connection: *u8, content: *u8, context: *u8,
+                              is_complete: bool, completion: *u8) void;
+extern fn nw_content_context_create(identifier: *i8) *u8;
+extern fn nw_release(value: *u8) void;
+
+extern fn sec_protocol_options_set_min_tls_protocol_version(options: *u8,
+                                                             version: u16) void;
+extern fn sec_protocol_options_set_max_tls_protocol_version(options: *u8,
+                                                             version: u16) void;
+extern fn sec_protocol_options_set_tls_server_name(options: *u8,
+                                                    server_name: *i8) void;
+
+@import("link.zag")
+
+const NWS_RXCAP: i32 = 65536;
+
+// slab layout per connection (256 bytes):
+//   +0   state block literal (32B)   +32  state descriptor (16B)  +48 ctx
+//   +64  recv  block literal (32B)   +96  recv  descriptor (16B) +112 ctx
+//   +128 send  block literal (32B)  +160  send  descriptor (16B) +176 ctx
+struct NwsConn {
+    conn: *u8, queue: *u8, params: *u8, endpoint: *u8, context: *u8,
+    sem: *u8, lk: *u8,
+    slab: *u8,
+    rx: *u8, rx_head: i32, rx_tail: i32,   // ring; used = tail-head
+    state: i32, err: i32, open: i32,
+    send_err: i32,
+    tls: i32,
+}
+
+// ---- block plumbing -----------------------------------------------------
+
+fn nws_sem_wait(sem: *u8, timeout_ms: i32) i32 {
+    // returns 1 when signaled, 0 on timeout
+    let dl: u64 = dispatch_time(0 as u64, (timeout_ms as i64) * 1000000);
+    return (dispatch_semaphore_wait(sem, dl) == 0) as i32;
+}
+
+fn nws_forever() u64 {
+    return 18446744073709551615 as u64;
+}
+
+fn nws_lock(c: *NwsConn) void {
+    let _w: i64 = dispatch_semaphore_wait(c.lk, nws_forever());
+}
+
+fn nws_unlock(c: *NwsConn) void {
+    let _s: i64 = dispatch_semaphore_signal(c.lk);
+}
+
+fn nws_ctx(blk: *u8) *NwsConn {
+    return (((blk as i64) + 48) as **u8)[0] as *NwsConn;
+}
+
+// ---- handlers (invoked from the connection's dispatch queue) --------------
+
+fn nws_state_h(blk: *u8, state: i32, error: *u8) i64 {
+    if (blk == null as *u8 && state == 99) { return _zag_code_anchor(); }
+    let c: *NwsConn = nws_ctx(blk);
+    c.state = state;
+    if (error != null as *u8) { c.err = 1; }
+    if (state == 3) {
+        // ready: arm the streaming receive pump
+        nw_connection_receive(c.conn, 1 as u32, NWS_RXCAP as u32,
+                              (((c.slab as i64) + 64) as *u8));
+    }
+    if (state == 3 || state >= 4 || error != null as *u8) {
+        let _s: i64 = dispatch_semaphore_signal(c.sem);
+    }
+    return 0;
+}
+
+fn nws_recv_h(blk: *u8, content: *u8, context: *u8,
+              is_complete: bool, error: *u8) i64 {
+    if (blk == null as *u8 && content == null as *u8 &&
+        context == null as *u8 && is_complete == false &&
+        error == null as *u8) { return _zag_code_anchor(); }
+    let c: *NwsConn = nws_ctx(blk);
+    if (content != null as *u8) {
+        let mapped_ptr: *u8 = null as *u8;
+        let mapped_size: i64 = 0;
+        let mapped: *u8 = dispatch_data_create_map(
+            content, (&mapped_ptr) as **u8, (&mapped_size) as *i64);
+        if (mapped == null as *u8 || mapped_ptr == null as *u8) {
+            c.err = 1;
+        } else {
+            nws_lock(c);
+            let i: i64 = 0;
+            while (i < mapped_size) {
+                // ring full -> record error and drop; reader-side backpressure
+                // keeps this unreachable at 64KiB with our drain discipline.
+                let used: i32 = c.rx_tail - c.rx_head;
+                if (used < NWS_RXCAP) {
+                    c.rx[c.rx_tail % NWS_RXCAP] = mapped_ptr[i] as u8;
+                    c.rx_tail = c.rx_tail + 1;
+                } else {
+                    c.err = 1;
+                }
+                i = i + 1;
+            }
+            nws_unlock(c);
+        }
+        if (mapped != null as *u8) { dispatch_release(mapped); }
+    }
+    if (error != null as *u8) { c.err = 1; }
+    if (is_complete || error != null as *u8) {
+        c.open = 0;
+    } else if (c.open != 0) {
+        // keep the pump armed for the next chunk
+        nw_connection_receive(c.conn, 1 as u32, NWS_RXCAP as u32,
+                              (((c.slab as i64) + 64) as *u8));
+    }
+    let _s: i64 = dispatch_semaphore_signal(c.sem);
+    return 0;
+}
+
+fn nws_send_h(blk: *u8, error: *u8) i64 {
+    if (blk == null as *u8 && error == null as *u8) {
+        return _zag_code_anchor();
+    }
+    let c: *NwsConn = nws_ctx(blk);
+    if (error != null as *u8) { c.send_err = 1; c.err = 1; }
+    let _s: i64 = dispatch_semaphore_signal(c.sem);
+    return 0;
+}
+
+fn nws_fill_block(slab: *u8, off: i64, gblk: *u8,
+                  invoke: *u8, c: *NwsConn) void {
+    let w: *i64 = (slab as i64 + off) as *i64;
+    w[0] = gblk as i64;
+    w[1] = 268435456;                 // BLOCK_IS_GLOBAL flags + reserved
+    w[2] = invoke as i64;
+    w[3] = (slab as i64) + off + 32;  // descriptor pointer
+    w[4] = 0;                         // descriptor.reserved
+    w[5] = 32;                        // descriptor.size (literal bytes)
+    w[6] = c as i64;                  // back-pointer recovered by nws_ctx
+}
+
+// ---- public surface ------------------------------------------------------
+
+// port as a decimal C string (nw_endpoint_create_host wants text)
+fn nws_port_str(port: i32, out: *i8) void {
+    let tmp: *u8 = _zag_malloc(16) as *u8;
+    let n: i32 = 0;
+    let p: i32 = port;
+    if (p <= 0) { p = 1; }
+    while (p > 0) { tmp[n] = (48 + p % 10) as u8; p = p / 10; n = n + 1; }
+    let i: i32 = 0;
+    while (i < n) { out[i] = tmp[n - 1 - i] as i8; i = i + 1; }
+    out[n] = 0;
+    _zag_free(tmp as *i8);
+}
+
+fn nws_host_cstr(host: []u8) *i8 {
+    let b: *i8 = _zag_malloc(host.len + 1);
+    let i: i32 = 0;
+    while (i < host.len) { b[i] = host[i] as i8; i = i + 1; }
+    b[host.len] = 0;
+    return b;
+}
+
+// connect -> *NwsConn or null. secure != 0 installs a TLS protocol with the
+// peer SNI name; the endpoint resolves hostnames itself.
+fn nws_connect(host: []u8, port: i32, secure: i32, timeout_ms: i32) *NwsConn {
+    let cbox: ArrayList[NwsConn] = make[NwsConn](1);
+    let c: *NwsConn = &cbox.data[0];
+    c.* = NwsConn{ .conn = null as *u8, .queue = null as *u8,
+        .params = null as *u8, .endpoint = null as *u8, .context = null as *u8,
+        .sem = null as *u8, .lk = null as *u8, .slab = null as *u8,
+        .rx = null as *u8, .rx_head = 0, .rx_tail = 0,
+        .state = 0, .err = 0, .open = 0, .send_err = 0, .tls = secure };
+
+    let gblk: *u8 = objc_getClass(
+        _zag_slice_ptr("__NSGlobalBlock__\x00") as *i8);
+    c.slab = _zag_malloc(256) as *u8;
+    c.rx = _zag_malloc(NWS_RXCAP) as *u8;
+    c.queue = dispatch_queue_create(
+        _zag_slice_ptr("dev.zagkit.nws\x00") as *i8, null as *u8);
+    c.sem = dispatch_semaphore_create(0);
+    c.lk = dispatch_semaphore_create(1);
+    if (gblk == null as *u8 || c.slab == null as *u8 || c.rx == null as *u8 ||
+        c.queue == null as *u8 || c.sem == null as *u8 || c.lk == null as *u8) {
+        nws_close(c); return null as *NwsConn;
+    }
+
+    let params: *u8 = nw_parameters_create();
+    let stack: *u8 = nw_parameters_copy_default_protocol_stack(params);
+    let tcp: *u8 = nw_tcp_create_options();
+    nw_protocol_stack_set_transport_protocol(stack, tcp);
+    let sec_opts: *u8 = null as *u8;
+    let tls_opts: *u8 = null as *u8;
+    let hostz: *i8 = nws_host_cstr(host);
+    if (secure != 0) {
+        tls_opts = nw_tls_create_options();
+        sec_opts = nw_tls_copy_sec_protocol_options(tls_opts);
+        sec_protocol_options_set_min_tls_protocol_version(sec_opts, 771 as u16);
+        sec_protocol_options_set_max_tls_protocol_version(sec_opts, 772 as u16);
+        sec_protocol_options_set_tls_server_name(sec_opts, hostz);
+        nw_protocol_stack_prepend_application_protocol(stack, tls_opts);
+    }
+    let portz: *i8 = _zag_malloc(16);
+    nws_port_str(port, portz);
+    c.endpoint = nw_endpoint_create_host(hostz, portz);
+    _zag_free(hostz);
+    _zag_free(portz);
+    c.params = params;
+    c.context = nw_content_context_create(
+        _zag_slice_ptr("data\x00") as *i8);
+    c.conn = nw_connection_create(c.endpoint, params);
+    if (c.conn == null as *u8 || c.context == null as *u8 ||
+        c.endpoint == null as *u8) {
+        if (tls_opts != null as *u8) { nw_release(tls_opts); }
+        nw_release(tcp); nw_release(stack);
+        nws_close(c); return null as *NwsConn;
+    }
+
+    nws_fill_block(c.slab, 0, gblk,
+                   nws_state_h(null as *u8, 99, null as *u8) as *u8, c);
+    nws_fill_block(c.slab, 64, gblk,
+                   nws_recv_h(null as *u8, null as *u8, null as *u8,
+                              false, null as *u8) as *u8, c);
+    nws_fill_block(c.slab, 128, gblk,
+                   nws_send_h(null as *u8, null as *u8) as *u8, c);
+    // set_queue BEFORE the handler: the handler binds to the queue current at
+    // set-time. (nw may still deliver teardown-time completions on its own
+    // workloop — see the lifetime note in nws_close.)
+    nw_connection_set_queue(c.conn, c.queue);
+    nw_connection_set_state_changed_handler(c.conn, c.slab);
+    nw_connection_start(c.conn);
+
+    // sec_opts is a sec-family object (sec_release, not nw_release); the
+    // audit table does not carry it, so the tiny options object is retained
+    // for the connection's life instead of risking a wrong-family release.
+    if (tls_opts != null as *u8) { nw_release(tls_opts); }
+    nw_release(tcp);
+    nw_release(stack);
+
+    if (nws_sem_wait(c.sem, timeout_ms) == 0 || c.state != 3) {
+        nws_close(c);
+        return null as *NwsConn;
+    }
+    c.open = 1;
+    return c;
+}
+
+fn nws_send(c: *NwsConn, buf: []u8, timeout_ms: i32) i32 {
+    if (c.open == 0) { return NET_ERR_CLOSED; }
+    let data: *u8 = dispatch_data_create(
+        _zag_slice_ptr(buf) as *u8, buf.len as i64, null as *u8, null as *u8);
+    if (data == null as *u8) { return NET_ERR_MALFORMED; }
+    c.send_err = 0;
+    nw_connection_send(c.conn, data, c.context, true,
+                       (((c.slab as i64) + 128) as *u8));
+    let got: i32 = nws_sem_wait(c.sem, timeout_ms);
+    dispatch_release(data);
+    if (got == 0) { return NET_ERR_TIMEOUT; }
+    if (c.send_err != 0) { return NET_ERR_CLOSED; }
+    return NET_OK;
+}
+
+// drain buffered bytes into out[] until n consumed; waits for more up to
+// timeout_ms. Returns 0 ok / 3 timeout / 4 closed / 5 io.
+fn nws_recv(c: *NwsConn, out: []u8, n: i32, timeout_ms: i32) i32 {
+    let done: i32 = 0;
+    while (done < n) {
+        nws_lock(c);
+        let avail: i32 = c.rx_tail - c.rx_head;
+        let take: i32 = n - done;
+        if (take > avail) { take = avail; }
+        let i: i32 = 0;
+        while (i < take) {
+            out[done + i] = c.rx[(c.rx_head + i) % NWS_RXCAP];
+            i = i + 1;
+        }
+        c.rx_head = c.rx_head + take;
+        if (c.rx_head == c.rx_tail) { c.rx_head = 0; c.rx_tail = 0; }
+        let open_now: i32 = c.open;
+        let err_now: i32 = c.err;
+        nws_unlock(c);
+        done = done + take;
+        if (done >= n) { return NET_OK; }
+        if (open_now == 0 && take == 0) { return NET_ERR_CLOSED; }
+        // wait for the next pump signal
+        if (nws_sem_wait(c.sem, timeout_ms) == 0) {
+            if (err_now != 0) { return NET_ERR_CLOSED; }
+            if (open_now == 0) { return NET_ERR_CLOSED; }
+            return NET_ERR_TIMEOUT;
+        }
+    }
+    return NET_OK;
+}
+
+// 1 = bytes buffered or socket live, 0 = idle (no data in timeout), <0 closed
+fn nws_readable(c: *NwsConn, timeout_ms: i32) i32 {
+    nws_lock(c);
+    let avail: i32 = c.rx_tail - c.rx_head;
+    let open_now: i32 = c.open;
+    nws_unlock(c);
+    if (avail > 0) { return 1; }
+    if (open_now == 0) { return -1; }
+    if (timeout_ms <= 0) { return 0; }
+    if (nws_sem_wait(c.sem, timeout_ms) == 0) { return 0; }
+    nws_lock(c);
+    let avail2: i32 = c.rx_tail - c.rx_head;
+    nws_unlock(c);
+    if (avail2 > 0) { return 1; }
+    if (c.open == 0) { return -1; }
+    return 0;
+}
+
+fn nws_close(c: *NwsConn) void {
+    // open=0 first: the recv pump stops re-arming immediately, before the
+    // connection's cancel teardown can complete any pending receive.
+    c.open = 0;
+    if (c.conn != null as *u8) {
+        // Clear our handler before cancel: cancel_update releases the stored
+        // handler block, and our hand-laid literals are global blocks the
+        // iOS runtime still walks during teardown (seen: objc_release on a
+        // slab-relative pointer inside cancel_update_handler, SIGSEGV).
+        nw_connection_set_state_changed_handler(c.conn, null as *u8);
+        nw_connection_cancel(c.conn);
+        nw_release(c.conn);
+        c.conn = null as *u8;
+    }
+    if (c.context != null as *u8) { dispatch_release(c.context); c.context = null as *u8; }
+    if (c.endpoint != null as *u8) { nw_release(c.endpoint); c.endpoint = null as *u8; }
+    if (c.params != null as *u8) { nw_release(c.params); c.params = null as *u8; }
+    // Deliberate lifetime choice: slab/rx/sem/lk/queue are NEVER freed.
+    // nw delivers already-armed recv/send completions on its internal
+    // workloop during cancel — after our queue is drained — so freeing
+    // handler-reachable memory here is unfixably racy (seen: signal on a
+    // released semaphore after a fully-drained close). The leak is ~66KB
+    // per connection, dominated by the 64KB rx ring; a reconnect-storm
+    // accumulates slowly enough to be irrelevant at process scale.
+}
+
+// ---- LinkTls provider (imported only by always-dynamic app mains) ---------
+
+fn nws_op_connect(host: []u8, port: i32, secure: i32, timeout_ms: i32) *u8 {
+    return nws_connect(host, port, secure, timeout_ms) as *u8;
+}
+fn nws_op_send(c: *u8, buf: []u8, timeout_ms: i32) i32 {
+    return nws_send(c as *NwsConn, buf, timeout_ms);
+}
+fn nws_op_recv(c: *u8, out: []u8, n: i32, timeout_ms: i32) i32 {
+    return nws_recv(c as *NwsConn, out, n, timeout_ms);
+}
+fn nws_op_readable(c: *u8, timeout_ms: i32) i32 {
+    return nws_readable(c as *NwsConn, timeout_ms);
+}
+fn nws_op_close(c: *u8) i32 {
+    nws_close(c as *NwsConn);
+    return 0;
+}
+
+fn tls_nw_ops() LinkTls {
+    return LinkTls{
+        .connect = nws_op_connect, .send = nws_op_send,
+        .recv = nws_op_recv, .readable = nws_op_readable,
+        .close = nws_op_close, .live = 1, .can_tls = 1 };
+}
