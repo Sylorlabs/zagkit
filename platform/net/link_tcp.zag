@@ -15,12 +15,20 @@
 @import("../../std/net_ipv4.zag") as net
 @import("../../std/list.zag")
 
+// std/net_ipv4 rejects timeouts outside 1..60000 ms (connect then fails as
+// "could not connect"); callers may ask for longer waits, so clamp here.
+fn ltcp_to(ms: i32) i32 {
+    if (ms < 1) { return 1; }
+    if (ms > 60000) { return 60000; }
+    return ms;
+}
+
 fn ltcp_connect(host: []u8, port: i32, secure: i32, timeout_ms: i32) *u8 {
     if (secure != 0) { return null as *u8; }   // can_tls guard catches first
     let addr: i64 = url_host_ipv4(host);
     if (addr < 0) { return null as *u8; }
     let conn: net.NetTcpStreamResult = net.net_tcp_connect_ipv4(
-        net.net_ipv4_endpoint(addr, port), timeout_ms);
+        net.net_ipv4_endpoint(addr, port), ltcp_to(timeout_ms));
     if (conn.ok == 0) { return null as *u8; }
     let cell: *net.NetTcpStream = (_zag_malloc(@sizeOf[net.NetTcpStream]()) as *net.NetTcpStream);
     cell.* = net.net_tcp_stream_take(&conn);
@@ -30,7 +38,7 @@ fn ltcp_connect(host: []u8, port: i32, secure: i32, timeout_ms: i32) *u8 {
 fn ltcp_send(c: *u8, buf: []u8, timeout_ms: i32) i32 {
     let s: *net.NetTcpStream = c as *net.NetTcpStream;
     if (s.*.open == 0) { return NET_ERR_CLOSED; }
-    let _t: i64 = net.net_set_timeouts(s.*.fd, timeout_ms);
+    let _t: i64 = net.net_set_timeouts(s.*.fd, ltcp_to(timeout_ms));
     let wr: net.NetIoResult = net.net_tcp_send_all(s, buf);
     if (wr.ok == 0) { return link_io_err(wr.code); }
     return NET_OK;
@@ -39,7 +47,7 @@ fn ltcp_send(c: *u8, buf: []u8, timeout_ms: i32) i32 {
 fn ltcp_recv(c: *u8, out: []u8, n: i32, timeout_ms: i32) i32 {
     let s: *net.NetTcpStream = c as *net.NetTcpStream;
     if (s.*.open == 0) { return NET_ERR_CLOSED; }
-    let _t: i64 = net.net_set_timeouts(s.*.fd, timeout_ms);
+    let _t: i64 = net.net_set_timeouts(s.*.fd, ltcp_to(timeout_ms));
     let r: net.NetIoResult = net.net_tcp_recv_exact(s, out, n);
     if (r.ok == 0) { return link_io_err(r.code); }
     return NET_OK;
