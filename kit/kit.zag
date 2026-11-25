@@ -69,6 +69,9 @@ struct Ui {
     // brand = asset id (-1 none) with brand_mono as the drawn fallback tile
     assets: *Assets,
     brand: i32, brand_mono: []u8,
+    // 1 when the host OS draws the status bar / home indicator (real iOS):
+    // k_status_bar and k_home_indicator then draw nothing
+    sys_chrome: i32,
     // tab spec for k_tabbar / k_rail (ui_tab): label slice + icon per tab
     tab_n: i32, tab_lp: *i64, tab_ll: *i32, tab_ic: *i32, tab_png: *i32,
     sc: i32,
@@ -126,7 +129,7 @@ fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
     ui.fr = &fc.r; ui.fm = &fc.m; ui.fb = &fc.b; ui.fmono = &fc.r;
     if (fc.has_mono != 0) { ui.fmono = &fc.mono; }
     ui.assets = assets_new("");
-    ui.brand = -1; ui.brand_mono = "Z";
+    ui.brand = -1; ui.brand_mono = "Z"; ui.sys_chrome = 0;
     ui.tab_n = 0;
     ui.tab_lp = (_zag_malloc(8 * 8 + 64) as *i64);
     ui.tab_ll = (_zag_malloc(4 * 8 + 64) as *i32);
@@ -720,6 +723,7 @@ fn k_ring_progress(ui: *Ui, cx: f64, cy: f64, r: f64, t: f64, per: i32, track: i
 // Status bar: time, cellular, Wi-Fi, battery. Notched phones put the time in
 // the left ear; the 4" phone centres it; iPad shows time and date.
 fn k_status_bar(ui: *Ui, time: []u8) void {
+    if (ui.sys_chrome != 0) { return; }
     let fg: i32 = ui.th.text1;
     let b: *Face = ui.fb;
     let cy: f64 = 0.0;
@@ -785,6 +789,7 @@ fn k_status_bar(ui: *Ui, time: []u8) void {
 }
 
 fn k_home_indicator(ui: *Ui) void {
+    if (ui.sys_chrome != 0) { return; }
     if (ui.safe_b <= 0) { return; }
     if (ui.kb > 0) { return; }
     let w: i32 = 134;
