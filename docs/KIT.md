@@ -39,7 +39,7 @@ if (k_image(...) != PNG_OK) { /* draw a fallback */ }   // missing files draw no
 - Decoding happens on first draw. The scaled, premultiplied copy is cached per asset, so steady frames only blend.
 - `ui.assets.root` prefixes relative paths, for example an iOS bundle's resource dir.
 - PNG support covers 8-bit gray, RGB, palette, gray+alpha and RGBA, non-interlaced. 16-bit and interlaced files return typed errors.
-- Line icons: `k_icon(ui, IC_*, cx, cy, size, rgb)` uses the 33 bundled Lucide glyphs (`kit/icons_gen.zag`).
+- Line icons: `k_icon(ui, IC_*, cx, cy, size, rgb)` uses 49 bundled Lucide glyphs (`kit/icons_gen.zag`). To add more, put names in `tools/gen_icons.ts`, run `bun tools/gen_icons.ts`, then add the `IC_*` constants in `kit/kit.zag`.
 
 ## Styles: shading without hand-stacked draw calls
 
@@ -88,3 +88,9 @@ The kit owns action codes 0..63. Apps define their own as `ACT_APP + n`. The leg
 ## Tests
 
 `kit/tests/run.sh` runs `t_png` (decoder fixtures), `t_assets` (registry, fit math, tint and cache pixels, styles, tabs) and `t_widgets` (markdown + text edit in a kit-only program), then renders the gallery to `out/gallery/`.
+
+## Compiler gotchas
+
+- A function with an empty body `{ }` is silently dropped, and callers then fail with "unknown function". Write `{ return; }` for no-op hooks.
+- `@import` is only honoured at the top of a file, before the declarations.
+- `as` is the cast keyword, so it cannot be a variable name.
