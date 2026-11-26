@@ -23,6 +23,7 @@ const ICONS: Record<string, string> = {
   IC_SPARKLES: "sparkles", IC_TRASH: "trash", IC_COPY: "copy", IC_PENCIL: "pencil",
   IC_SHIELD: "shield-check", IC_QUESTION: "circle-question-mark", IC_UNDO: "rotate-ccw",
   IC_LOGOUT: "log-out", IC_LAYERS: "layers", IC_TERMINAL: "square-terminal",
+  IC_ARROW_UP: "arrow-up", IC_MINUS: "minus", IC_PANEL_OPEN: "menu",
 };
 const SRC = "/Users/Shared/micah/Documents/koryphaios-mobile/node_modules/lucide-react-native/dist/esm/icons";
 const OUT = new URL("../kit/icons_gen.zag", import.meta.url).pathname;
@@ -116,8 +117,12 @@ function parsePath(d: string): { pts: Pt[]; closed: boolean }[] {
         x = pe[0]; y = pe[1]; px = x; py = y; }
       else if (C === 'A') { const [r0, r1, rot, l, s, e, f] = take(7);
         const pe = rel ? [x + e, y + f] : [e, f];
-        for (const cb of arcToCubics(x, y, r0, r1, rot, l, s, pe[0], pe[1]))
-          flattenCubic(x, y, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cur);
+        // each cubic segment starts where the previous one ended
+        let ax = x, ay = y;
+        for (const cb of arcToCubics(x, y, r0, r1, rot, l, s, pe[0], pe[1])) {
+          flattenCubic(ax, ay, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cur);
+          ax = cb[4]; ay = cb[5];
+        }
         x = pe[0]; y = pe[1]; px = x; py = y; }
       else break;
     } while (i < toks.length && !/[A-Za-z]/.test(toks[i]));
