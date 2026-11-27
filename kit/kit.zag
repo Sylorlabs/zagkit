@@ -1163,6 +1163,7 @@ const LEAD_AVATAR: i32 = 2;   // agent glyph
 const LEAD_DOT: i32 = 3;      // status dot
 const LEAD_ICON: i32 = 4;     // plain tinted icon
 const LEAD_SPIN: i32 = 5;     // running spinner
+const LEAD_IMAGE: i32 = 6;    // registered asset (r.icon = asset id); r.tint >= 0 tints a mono asset
 
 struct Row {
     title: []u8, sub: []u8, trail: []u8, initials: []u8, tag: []u8,
@@ -1198,7 +1199,7 @@ fn lead_w(r: *Row) i32 {
     if (r.lead == LEAD_TILE) { return 20; }
     if (r.lead == LEAD_AVATAR) { return 30; }
     if (r.lead == LEAD_DOT) { return 8; }
-    if (r.lead == LEAD_ICON || r.lead == LEAD_SPIN) { return 20; }
+    if (r.lead == LEAD_ICON || r.lead == LEAD_SPIN || r.lead == LEAD_IMAGE) { return 20; }
     return 0;
 }
 
@@ -1247,6 +1248,13 @@ fn k_row(ui: *Ui, x: i32, y: i32, w: i32, r: *Row) i32 {
         k_disc(ui, lx + 4.0, cy, 3.5, tn);
     } else if (r.lead == LEAD_SPIN) {
         k_spinner(ui, lx + 10.0, cy, 8.0, tn, 0);
+    } else if (r.lead == LEAD_IMAGE) {
+        let ix: i32 = (lx as i32);
+        let iy: i32 = ((cy - 10.0) as i32);
+        let ok: i32 = PNG_OK;
+        if (r.tint >= 0) { ok = k_image_tint(ui, r.icon, ix, iy, 20, 20, r.tint); }
+        else { ok = k_image(ui, r.icon, ix, iy, 20, 20, FIT_CONTAIN); }
+        if (ok != PNG_OK) { k_disc(ui, lx + 10.0, cy, 9.0, ui.th.s4); }
     }
     let right: f64 = (x + w - 16) as f64;
     if (r.chevron != 0) {
@@ -1631,3 +1639,16 @@ fn try_mono(fc: *Faces, path: []u8) i32 {
 fn ui_for(fc: *Faces, dev: i32) *Ui { return ui_new(dev, theme_graphite(), fc); }
 
 @import("style.zag")
+
+// segmented control whose segments send `act` with arg = segment index
+// (k_segmented sends ACT_SEGMENT and leaves routing to the id range)
+fn k_segmented_act(ui: *Ui, x: i32, y: i32, w: i32, a: []u8, b: []u8, c: []u8, n: i32, sel: i32,
+                   id_base: i32, act: i32) void {
+    let first: i32 = ui.nhit;
+    k_segmented(ui, x, y, w, a, b, c, n, sel, id_base);
+    let i: i32 = first;
+    while (i < ui.nhit) {
+        if (ui.hits[i].act == ACT_SEGMENT) { ui.hits[i].act = act; }
+        i = i + 1;
+    }
+}

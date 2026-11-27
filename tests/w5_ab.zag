@@ -15,8 +15,31 @@
 @import("../render/draw.zag") as draw
 @import("../render/glass.zag") as glass
 @import("../render/gpu.zag") as gp
+@import("../render/gpu_glass.zag") as gg
+@import("../host/metal.zag") as mtl
 
 fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+
+// Read one little-endian 32-bit word out of a byte buffer at a byte offset.
+// Declared with borrow contracts so the ownership checker can see that the
+// buffer neither escapes nor is consumed.
+fn le32(mem: @borrows *u8, off: i32) i32 {
+    let b0: i32 = mem[off] as i32;
+    let b1: i32 = mem[off + 1] as i32;
+    let b2: i32 = mem[off + 2] as i32;
+    let b3: i32 = mem[off + 3] as i32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn le32b(mem: @borrows *u8, i: i32) i32 { return mem[i] as i32; }
+
+// The f32 at byte offset `off`, as f64. It takes the bit pattern rather than the
+// buffer: the ownership checker will not let an owned buffer reach
+// `gg.from_f32_bits`, which carries no borrow contract.
+fn f32_at(mem: @borrows *u8, off: i32) f64 {
+    let bits: i32 = le32(mem, off);
+    return gg.from_f32_bits(bits);
+}
 
 fn scene(fb: @borrows_mut *hdr.Fb) void {
     let i: i32 = 0;
@@ -44,7 +67,7 @@ fn main() i32 {
 
     let gpu_fb: hdr.Fb = hdr.fb_new(w, h);
     scene(&gpu_fb);
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h, w * h);
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h, w * h, w * h, w * h * 2);
     if (!gp.is_gpu(&gpu)) {
         _zag_println("W5-AB: SKIP (no GPU)");
         gp.close(&gpu);
@@ -54,6 +77,155 @@ fn main() i32 {
     }
     let used: i32 = gp.panel_force_gpu(&gpu, &gpu_fb, g);
     _zag_print("used_gpu="); _zag_println(_zag_i64_to_str(used as i64));
+    _zag_print("blur_on_gpu="); _zag_println(_zag_i64_to_str(gp.blur_passes(&gpu) as i64));
+
+    // ── the blur itself, GPU against the CPU reference ──
+    //
+    // A panel alone cannot check this: the CPU blur is a silent fallback, so a
+    // GPU dispatch that never lands still produces a correct-looking panel. Here
+    // the two are compared lane for lane on the same uploaded input.
+    let fails: i32 = 0;
+    if (gp.blur_passes(&gpu) < 1) {
+        _zag_println("  FAIL: the panel's blur fell back to the CPU");
+        fails = fails + 1;
+    }
+    let rx0: i32 = 50;
+    let ry0: i32 = 30;
+    let rx1: i32 = 350;
+    let ry1: i32 = 270;
+    // One framebuffer, blurred twice: once by the GPU probe and once by
+    // `hdr.fb_blur`, from the same snapshot and the same sigma. The CPU blur
+    // writes its result into the snapshot's blur buffer, which `snap_value`
+    // reads, so the comparison is like for like.
+    let bsrc: hdr.Fb = hdr.fb_new(w, h);
+    scene(&bsrc);
+    let bd: *u8 = _zag_malloc(8) as *u8;
+    let brc: i32 = gp.blur_probe(&gpu, &bsrc, rx0, ry0, rx1, ry1, 6.0, bd);
+    let bw: i32 = le32(bd, 0);
+    let bh: i32 = le32(bd, 4);
+    _zag_print("blur_probe="); print_i32(brc);
+    _zag_print(" region="); print_i32(bw);
+    _zag_print("x"); print_i32(bh);
+    _zag_println("");
+
+    // Read the GPU region back before the CPU reference touches anything.
+    let bwmax: i32 = w * h * 3;
+    let gpu_blur: *u8 = _zag_malloc(bwmax * 4) as *u8;
+    if (bw > 0 && bh > 0 && bw * bh <= w * h) {
+        gp.blur_read(&gpu, gpu_blur, bw * bh);
+    }
+    // The CPU reference over the identical snapshot: `blur_probe` left the
+    // snapshot in place, so `fb_blur` partitions exactly the same region.
+    hdr.fb_blur(&bsrc, 6.0);
+
+    let bworst: f64 = 0.0;
+    if (bw > 0 && bh > 0 && bw * bh <= w * h) {
+        let bsum: f64 = 0.0;
+        let bcnt: i32 = 0;
+        let byi: i32 = 0;
+        while (byi < bh) {
+            let bxi: i32 = 0;
+            while (bxi < bw) {
+                let o: i32 = ((byi * bw + bxi) * 3) * 4;
+                let gr: f64 = f32_at(gpu_blur, o);
+                let gm: f64 = f32_at(gpu_blur, o + 4);
+                let gb: f64 = f32_at(gpu_blur, o + 8);
+                let cr: m.V3 = hdr.snap_value(&bsrc, rx0 - 2 + bxi, ry0 - 2 + byi);
+                let dr: f64 = m.abs_d(gr - cr.x);
+                let dg: f64 = m.abs_d(gm - cr.y);
+                let db: f64 = m.abs_d(gb - cr.z);
+                let d: f64 = m.max_d(dr, m.max_d(dg, db));
+                if (d > bworst) { bworst = d; }
+                bsum = bsum + d;
+                bcnt = bcnt + 1;
+                bxi = bxi + 1;
+            }
+            byi = byi + 1;
+        }
+        _zag_print("blur_worst="); _zag_println(_zag_i64_to_str((bworst * 10000.0) as i64));
+        _zag_print("blur_mean="); _zag_println(_zag_i64_to_str((bsum / (bcnt as f64) * 1000000.0) as i64));
+    }
+    _zag_free(gpu_blur as *i8);
+    _zag_free(bd as *i8);
+    hdr.fb_free(&bsrc);
+    if (brc == 0) {
+        _zag_println("  FAIL: the GPU blur did not run");
+        fails = fails + 1;
+    }
+    if (bworst > 0.01) {
+        _zag_println("  FAIL: the GPU blur differs from the CPU blur");
+        fails = fails + 1;
+    }
+
+    // ── the shadow, GPU against the CPU reference ──
+    // `panel_force_gpu` passes zero ambient alpha, so the panel comparison above
+    // never draws a shadow. This does, into two blank framebuffers.
+    let sh_gpu: hdr.Fb = hdr.fb_new(w, h);
+    let sh_cpu: hdr.Fb = hdr.fb_new(w, h);
+    hdr.fb_clear(&sh_gpu, 0.0, 0.0, 0.0);
+    hdr.fb_clear(&sh_cpu, 0.0, 0.0, 0.0);
+    let shrc: i32 = gp.shadow_probe(&gpu, &sh_gpu, g, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+    glass.shadow(g, &sh_cpu, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+    let shworst: f64 = 0.0;
+    if (shrc != 0) {
+        let sy: i32 = 60;
+        while (sy < 300) {
+            let sx: i32 = 20;
+            while (sx < 380) {
+                let a: m.V3 = hdr.fb_get(&sh_cpu, sx, sy);
+                let b: m.V3 = hdr.fb_get(&sh_gpu, sx, sy);
+                let d: f64 = m.abs_d(a.x - b.x);
+                if (d > shworst) { shworst = d; }
+                sx = sx + 1;
+            }
+            sy = sy + 1;
+        }
+    }
+    _zag_print("shadow_gpu="); print_i32(shrc);
+    _zag_print(" shadow_worst="); _zag_println(_zag_i64_to_str((shworst * 10000.0) as i64));
+    if (shrc == 0) {
+        _zag_println("  FAIL: the GPU shadow did not run");
+        fails = fails + 1;
+    }
+    if (shworst > 0.01) {
+        _zag_println("  FAIL: the GPU shadow differs from the CPU shadow");
+        fails = fails + 1;
+    }
+    hdr.fb_free(&sh_gpu);
+    hdr.fb_free(&sh_cpu);
+
+    // ── the frame encode, GPU against the CPU table ──
+    // The encode is the last per-pixel pass of a frame; it must be byte-for-byte
+    // the same picture as `hdr.fb_to_rgb8_lut`, including where the tone map
+    // compresses a highlight.
+    let enc_gpu: *u8 = _zag_malloc(w * h * 3) as *u8;
+    let enc_cpu: *u8 = _zag_malloc(w * h * 3) as *u8;
+    let lut: *f64 = hdr.srgb_lut_new();
+    let enc_ok: i32 = gp.encode_frame(&gpu, &gpu_fb, enc_gpu);
+    hdr.fb_to_rgb8_lut(&gpu_fb, enc_cpu, lut);
+    let eworst: i32 = 0;
+    let ei: i32 = 0;
+    while (ei < w * h * 3) {
+        let d: i32 = le32b(enc_gpu, ei) - le32b(enc_cpu, ei);
+        let ad: i32 = d;
+        if (ad < 0) { ad = 0 - ad; }
+        if (ad > eworst) { eworst = ad; }
+        ei = ei + 1;
+    }
+    _zag_print("encode_gpu="); print_i32(enc_ok);
+    _zag_print(" encode_byte_worst="); print_i32(eworst);
+    _zag_println("");
+    if (enc_ok == 0) {
+        _zag_println("  FAIL: the GPU encode did not run");
+        fails = fails + 1;
+    }
+    if (eworst > 1) {
+        _zag_println("  FAIL: the GPU encode differs from the CPU encode");
+        fails = fails + 1;
+    }
+    _zag_free(enc_gpu as *i8);
+    _zag_free(enc_cpu as *i8);
+    _zag_free(lut as *i8);
 
     // Compare inside the shape only, where the material is doing real work.
     let worst: f64 = 0.0;
@@ -81,12 +253,12 @@ fn main() i32 {
     _zag_print("worst="); _zag_println(_zag_i64_to_str((worst * 10000.0) as i64));
     _zag_print("meanGPUoverCPU="); _zag_println(_zag_i64_to_str((sum_ratio / (counted as f64) * 1000.0) as i64));
 
-    let fails: i32 = 0;
-    if (worst > 0.01) { fails = fails + 1; }
+    let fails2: i32 = 0;
+    if (worst > 0.01) { fails2 = fails2 + 1; }
     gp.close(&gpu);
     hdr.fb_free(&gpu_fb);
     hdr.fb_free(&cpu);
-    if (fails != 0) {
+    if (fails != 0 || fails2 != 0) {
         _zag_println("W5-AB: FAIL (materials differ)");
         return 1;
     }

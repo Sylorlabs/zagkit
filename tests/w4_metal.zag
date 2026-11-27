@@ -24,12 +24,12 @@ fn check(cond: bool, code: i32, fails: *i32) void {
     }
 }
 
-// A kernel with the exact shape the material needs: a grid of pixels, a params
-// struct, and per-pixel 32-bit I/O.
+// A kernel with the exact shape the material needs: a 2D grid of pixels, a
+// params struct, and per-pixel 32-bit I/O.
 // One literal: Zag has no string concatenation operator, and a Zig-style `+` on
 // slices is not an expression it accepts.
 fn msl_reference() []u8 {
-    return "#include <metal_stdlib>\nusing namespace metal;\nstruct P { int w; int h; float a; float b; };\nkernel void rz(device const int* in [[buffer(0)]], device int* out [[buffer(1)]], constant P& p [[buffer(2)]], uint gid [[threadgroup_position_in_grid]]) {\n  int x = int(gid) % p.w;\n  int y = int(gid) / p.w;\n  if (x >= p.w || y >= p.h) return;\n  int i = y * p.w + x;\n  float v = float(in[i]) / 255.0f;\n  v = v * p.a + p.b;\n  out[i] = int(clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);\n}\n";
+    return "#include <metal_stdlib>\nusing namespace metal;\nstruct P { int w; int h; float a; float b; };\nkernel void rz(device const int* in [[buffer(0)]], device int* out [[buffer(1)]], constant P& p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {\n  int x = int(gid.x);\n  int y = int(gid.y);\n  if (x >= p.w || y >= p.h) return;\n  int i = y * p.w + x;\n  float v = float(in[i]) / 255.0f;\n  v = v * p.a + p.b;\n  out[i] = int(clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);\n}\n";
 }
 
 // CPU reference for the same transform.
@@ -145,6 +145,11 @@ fn main() i32 {
     let paramb: mtl.Buffer = mtl.buffer_new(&d, 16);
     mtl.buffer_write_i32(&paramb, words, 4);
 
+    // One thread per group over the pixel grid, indexed by
+    // `thread_position_in_grid`. The previous version indexed a 2D grid with a
+    // scalar `threadgroup_position_in_grid`, which drops the row: every row read
+    // row 0 and the fixture failed with a mismatch that had nothing to do with
+    // the driver.
     let rc: i32 = mtl.dispatch(&d, &p, mtl.buffer_object(&inb), mtl.buffer_object(&outb),
                                mtl.buffer_object(&paramb), 0, 3, wi, hi);
     _zag_print("  dispatch rc="); print_i32(rc); _zag_println("");

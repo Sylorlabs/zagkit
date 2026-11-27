@@ -301,6 +301,16 @@ pub fn buffer_read_i32_at(b: @borrows *Buffer, byte_off: i32, dst: @borrows_mut 
     mem_copy(dst, s0, count * 4);
 }
 
+// Raw byte upload, for data that is already in its GPU layout (an atlas bitmap,
+// a packed list). `buffer_write_i32` counts in 32-bit lanes and would be wrong
+// for anything whose unit is a byte.
+pub fn buffer_write_bytes(b: @borrows_mut *Buffer, src: @borrows *u8, n: i32) void {
+    if (!buffer_ok(b)) { return; }
+    let c: i32 = n;
+    if (c > b.*.len) { c = b.*.len; }
+    mem_copy(b.*.data, src, c);
+}
+
 pub fn buffer_read_i32(b: @borrows *Buffer, dst: @borrows_mut *u8, count: i32) void {
     if (!buffer_ok(b)) { return; }
     let n: i32 = count;
@@ -378,6 +388,142 @@ pub fn pipeline_new_h(dev: @borrows *u8, msl: @borrows []u8, kernel: @borrows []
                             release(f);
                         }
                         release(lib);
+                    }
+                }
+            }
+            pool_close(pool);
+        }
+    }
+    return Pipeline{ .obj = pipe, .ok = okv, .err = err_addr, .stage = stage };
+}
+
+// ── one library, several kernels ───────────────────────────────────────────
+//
+// Compiling MSL costs 50-200 ms, so a shader file that provides several kernels
+// should be compiled once and asked for each function. The per-file helpers
+// below are kept for the single-kernel shaders; this is for the compose library,
+// which is seven kernels out of one source.
+
+pub struct Lib {
+    obj: *u8,
+    ok: i32,
+    err: i64,
+    stage: i32,
+}
+
+pub fn nil_lib() Lib {
+    return Lib{ .obj = nil(), .ok = 0, .err = 0, .stage = 0 };
+}
+
+pub fn lib_new_h(dev: @borrows *u8, msl: @borrows []u8) Lib {
+    let lib: *u8 = nil();
+    let okv: i32 = 0;
+    let err_addr: i64 = 0;
+    let stage: i32 = 1;
+    if (dev != nil() && msl.len > 2) {
+        if (msl[msl.len - 1] == 0) {
+            stage = 2;
+            let pool: *u8 = pool_open();
+            let nscls: *u8 = cls("NSString");
+            if (nscls != nil()) {
+                let src: *u8 = msg1(nscls, sel("stringWithUTF8String:"), _zag_slice_ptr(msl));
+                if (src != nil()) {
+                    let err: *u8 = nil();
+                    let errp: *u8 = (&err) as *u8;
+                    lib = send(dev, sel("newLibraryWithSource:options:error:"),
+                               src, nil(), errp, nil(), nil(), nil());
+                    if (lib == nil() && err != nil()) {
+                        let desc: *u8 = msg0(err, sel("localizedDescription"));
+                        if (desc != nil()) {
+                            err_addr = msg0(desc, sel("UTF8String")) as i64;
+                        }
+                    }
+                    if (lib != nil()) { okv = 1; }
+                }
+            }
+            pool_close(pool);
+        }
+    }
+    return Lib{ .obj = lib, .ok = okv, .err = err_addr, .stage = stage };
+}
+
+pub fn lib_ok(l: @borrows *Lib) bool { return l.*.ok != 0; }
+
+pub fn lib_free(l: @borrows_mut *Lib) void {
+    release(l.*.obj);
+    l.*.obj = nil();
+    l.*.ok = 0;
+}
+
+// Build one compute pipeline from an already-compiled library. This form takes
+// the raw library object: the ownership checker objects to a borrowed local
+// `Lib` whose derived pipelines end up in a returned struct, and a handle has no
+// such provenance.
+pub fn pipe_from_obj(dev: @borrows *u8, libobj: @borrows *u8,
+                     kernel: @borrows []u8) Pipeline {
+    let pipe: *u8 = nil();
+    let okv: i32 = 0;
+    let err_addr: i64 = 0;
+    let stage: i32 = 3;
+    if (dev != nil() && libobj != nil() && kernel.len > 0) {
+        if (kernel[kernel.len - 1] == 0) {
+            let pool: *u8 = pool_open();
+            let nscls: *u8 = cls("NSString");
+            if (nscls != nil()) {
+                let name: *u8 = msg1(nscls, sel("stringWithUTF8String:"), _zag_slice_ptr(kernel));
+                if (name != nil()) {
+                    let f: *u8 = msg1(libobj, sel("newFunctionWithName:"), name);
+                    if (f != nil()) {
+                        stage = 4;
+                        let perr: *u8 = nil();
+                        let perrp: *u8 = (&perr) as *u8;
+                        pipe = send(dev, sel("newComputePipelineStateWithFunction:error:"),
+                                    f, perrp, nil(), nil(), nil(), nil());
+                        if (pipe != nil()) { okv = 1; stage = 0; }
+                        if (pipe == nil() && perr != nil()) {
+                            let d2: *u8 = msg0(perr, sel("localizedDescription"));
+                            if (d2 != nil()) {
+                                err_addr = msg0(d2, sel("UTF8String")) as i64;
+                            }
+                        }
+                        release(f);
+                    }
+                }
+            }
+            pool_close(pool);
+        }
+    }
+    return Pipeline{ .obj = pipe, .ok = okv, .err = err_addr, .stage = stage };
+}
+
+pub fn pipe_from_lib(dev: @borrows *u8, lib: @borrows *Lib,
+                     kernel: @borrows []u8) Pipeline {
+    let pipe: *u8 = nil();
+    let okv: i32 = 0;
+    let err_addr: i64 = 0;
+    let stage: i32 = 3;
+    if (dev != nil() && lib.*.ok != 0 && kernel.len > 0) {
+        if (kernel[kernel.len - 1] == 0) {
+            let pool: *u8 = pool_open();
+            let nscls: *u8 = cls("NSString");
+            if (nscls != nil()) {
+                let name: *u8 = msg1(nscls, sel("stringWithUTF8String:"), _zag_slice_ptr(kernel));
+                if (name != nil()) {
+                    let f: *u8 = msg1(lib.*.obj, sel("newFunctionWithName:"), name);
+                    if (f != nil()) {
+                        stage = 4;
+                        let perr: *u8 = nil();
+                        let perrp: *u8 = (&perr) as *u8;
+                        pipe = send(dev, sel("newComputePipelineStateWithFunction:error:"),
+                                    f, perrp, nil(), nil(), nil(), nil());
+                        if (pipe != nil()) { okv = 1; stage = 0; }
+                        if (pipe == nil() && perr != nil()) {
+                            let d2: *u8 = msg0(perr, sel("localizedDescription"));
+                            if (d2 != nil()) {
+                                err_addr = msg0(d2, sel("UTF8String")) as i64;
+                            }
+                        }
+                        release(f);
                     }
                 }
             }

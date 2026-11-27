@@ -18,6 +18,7 @@
 @import("../render/text.zag") as text
 @import("../ui/kit.zag") as ui
 @import("../render/gpu.zag") as gp
+@import("../render/cmds.zag") as cmds
 @import("centre.zag") as appui
 
 fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
@@ -67,6 +68,9 @@ fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
 // so a frame never allocates.
 fn BG_PX() i32 { return 700 * 520; }
 fn OUT_PX() i32 { return 560 * 400; }
+// The shadow's box: the panel plus its falloff reach on every side, so it is
+// larger than the panel itself and cannot share OUT_PX.
+fn SH_PX() i32 { return 760 * 660; }
 
 fn main() i32 {
     let mode: []u8 = "still";
@@ -92,7 +96,8 @@ fn main() i32 {
 
     let fb: hdr.Fb = hdr.fb_new(appui.W(), appui.H());
     let app: appui.App = appui.app_new();
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX());
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX(),
+                              appui.W() * appui.H(), SH_PX());
     let capbuf: *u8 = _zag_malloc(256) as *u8;
     let caplen: i32 = gp.report(&gpu, capbuf, 256);
     _zag_println(capbuf[0..caplen]);
@@ -103,6 +108,24 @@ fn main() i32 {
     let lut: *f64 = hdr.srgb_lut_new();
     let pathbuf: *u8 = _zag_malloc(96) as *u8;
 
+    // ── the GPU frame path ──
+    // The framebuffer and the draw list live on the GPU: the widget layer
+    // records commands into `cm`, the GPU resolves them, and only the encoded
+    // RGB8 comes back. The CPU path below is the fallback and the reference.
+    let gpu_frame: i32 = gp.fbg_begin(&gpu, appui.W(), appui.H());
+    let atlases_ok: i32 = 0;
+    if (gpu_frame != 0) {
+        text.set_slot(&a_title, 0);
+        text.set_slot(&a_body, 1);
+        text.set_slot(&a_small, 2);
+        let a0: i32 = gp.atlas_upload(&gpu, 0, text.atlas_data(&a_title) as *u8);
+        let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
+        let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
+        if (a0 == 1 && a1 == 1 && a2 == 1) { atlases_ok = 1; }
+        // The baked background goes up once; every frame starts from a GPU copy.
+        if (gp.fbg_upload(&gpu, &bg) == 0) { atlases_ok = 0; }
+    }
+
     let is_frames: i32 = 0;
     if (_zag_strcmp(mode, "frames")) { is_frames = 1; }
 
@@ -110,7 +133,6 @@ fn main() i32 {
     let f: i32 = f0;
     let n: i32 = f1;
     while (f < n) {
-        hdr.fb_copy(&fb, &bg);
         let prev_down: i32 = appui.script_down(f - 1);
         let now_down: i32 = appui.script_down(f);
         let press: i32 = 0;
@@ -122,13 +144,36 @@ fn main() i32 {
         let dt: f64 = 0.0333 * (step as f64);
         ui.ctx_begin(&ctx, mx, my, now_down, press, release, (f as f64) * dt, dt);
 
-        appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
-        draw_pointer(&fb, &p, mx, my, now_down);
-
-        // Encode on the GPU; the CPU path is the fallback when no device.
-        let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
-        if (enc_ok == 0) {
-            hdr.fb_to_rgb8_lut(&fb, buf, lut);
+        let on_gpu: i32 = 0;
+        if (gpu_frame == 1 && atlases_ok == 1) {
+            cmds.reset(&fb);
+            cmds.glyph_reset(&fb);
+            cmds.copy_bg(&fb);
+            hdr.fb_set_record(&fb, 1);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+            draw_pointer(&fb, &p, mx, my, now_down);
+            hdr.fb_set_record(&fb, 0);
+            let ncmd: i32 = gp.fbg_resolve(&gpu, &fb);
+            if (f == f0) {
+                _zag_print("  cmds="); print_i32(cmds.count(&fb));
+                _zag_print(" fills="); print_i32(gp.fills(&gpu));
+                _zag_print(" glyphs="); print_i32(gp.glyph_runs(&gpu));
+                _zag_print(" panels="); print_i32(gp.panels(&gpu));
+                _zag_println("");
+            }
+            if (ncmd > 0) {
+                if (gp.fbg_encode(&gpu, buf) == 1) { on_gpu = 1; }
+            }
+        }
+        if (on_gpu == 0) {
+            // CPU fallback: the same draws, rasterized as before.
+            hdr.fb_copy(&fb, &bg);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+            draw_pointer(&fb, &p, mx, my, now_down);
+            let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
+            if (enc_ok == 0) {
+                hdr.fb_to_rgb8_lut(&fb, buf, lut);
+            }
         }
         if (is_frames != 0) {
             let plen: i32 = frame_path(out, f, pathbuf);

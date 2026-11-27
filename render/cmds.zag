@@ -1,0 +1,295 @@
+// render/cmds.zag — the recorded draw list.
+//
+// Why this exists: `render/draw.zag`, `render/text.zag` and the widget layer all
+// paint through a small set of primitives. When the framebuffer lives on the GPU
+// there is nothing for them to paint *into*, so the primitive has to become a
+// record instead of a loop. This module is that record.
+//
+// The same code records either way: a framebuffer with a sink attached records,
+// a framebuffer without one rasterizes exactly as before. One recorder, two
+// destinations, so the CPU path stays the reference the GPU path is checked
+// against and nothing has to be reimplemented twice.
+//
+// LAYOUT. A buffer of `cmd_bytes()` bytes: a 64-byte header holding the command
+// count as an i64, then fixed records of `LANES` f64 lanes. f64 rather than f32
+// so recording never needs a float conversion (the GPU side converts when it
+// packs a parameter block, which it already does for every other buffer), and
+// so every lane is 8 bytes — the one typed access this backend gets right.
+//
+// Field positions are mirrored by `fill_params`, `glyph_params` and the glass
+// packer in render/gpu_glass.zag, and by the structs in
+// render/metal/compose.metal. They carry the same warning.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/glass.zag") as glass
+
+// The sizes live in render/hdr.zag because the framebuffer allocates the list;
+// these are the names the recording side uses.
+pub fn max_cmds() i32 { return hdr.rec_max(); }
+pub fn lanes() i32 { return hdr.rec_lanes(); }
+pub fn header_bytes() i32 { return hdr.rec_header_bytes(); }
+pub fn cmd_bytes() i32 { return hdr.rec_bytes(); }
+
+// ── kinds ──────────────────────────────────────────────────────────────────
+//
+// Must match the `kind` switch in render/metal/compose.metal.
+
+pub fn k_copy_bg() i32 { return 1; }
+pub fn k_glass() i32 { return 2; }
+pub fn k_box() i32 { return 3; }
+pub fn k_circle() i32 { return 4; }
+pub fn k_vgrad() i32 { return 5; }
+pub fn k_hgrad() i32 { return 6; }
+pub fn k_capsule() i32 { return 7; }
+pub fn k_glow() i32 { return 8; }
+pub fn k_glow_box() i32 { return 9; }
+pub fn k_rings() i32 { return 10; }
+pub fn k_bands() i32 { return 11; }
+pub fn k_grain() i32 { return 12; }
+pub fn k_glyph() i32 { return 13; }
+pub fn k_shadow() i32 { return 14; }
+
+// ── buffer access ─────────────────────────────────────────────────────────
+
+// The buffer's address, as a handle. Passing an owned allocation straight into a
+// framebuffer's sink setter trips the ownership checker; an address obtained
+// through a borrow contract does not, and it is how the rest of the toolkit
+// hands buffers around.
+pub fn reset(fb: @borrows_mut *hdr.Fb) void {
+    let b: *u8 = hdr.fb_cmds(fb) as *u8;
+    let h: *i64 = b as *i64;
+    h[0] = 0;
+}
+
+pub fn count(fb: @borrows_mut *hdr.Fb) i32 {
+    let b: *u8 = hdr.fb_cmds(fb) as *u8;
+    let h: *i64 = b as *i64;
+    return h[0] as i32;
+}
+
+fn record(fb: @borrows_mut *hdr.Fb, kind: i32) i32 {
+    let b: *u8 = hdr.fb_cmds(fb) as *u8;
+    let h: *i64 = b as *i64;
+    let i: i32 = h[0] as i32;
+    if (i >= max_cmds()) { return 0 - 1; }
+    h[0] = (i + 1) as i64;
+    let base: *f64 = (b + header_bytes()) as *f64;
+    let o: i32 = i * lanes();
+    let k: i32 = 0;
+    while (k < lanes()) {
+        base[o + k] = 0.0;
+        k = k + 1;
+    }
+    base[o] = kind as f64;
+    return i;
+}
+
+fn put(fb: @borrows_mut *hdr.Fb, i: i32, k: i32, v: f64) void {
+    if (i < 0) { return; }
+    let b: *u8 = hdr.fb_cmds(fb) as *u8;
+    let base: *f64 = (b + header_bytes()) as *f64;
+    base[i * lanes() + k] = v;
+}
+
+pub fn kind_at(fb: @borrows_mut *hdr.Fb, i: i32) i32 {
+    let b: *u8 = hdr.fb_cmds(fb) as *u8;
+    let base: *f64 = (b + header_bytes()) as *f64;
+    return base[i * lanes()] as i32;
+}
+
+pub fn lane_at(fb: @borrows_mut *hdr.Fb, i: i32, k: i32) f64 {
+    let b: *u8 = hdr.fb_cmds(fb) as *u8;
+    let base: *f64 = (b + header_bytes()) as *f64;
+    return base[i * lanes() + k];
+}
+
+// ── recorders ──────────────────────────────────────────────────────────────
+
+pub fn copy_bg(fb: @borrows_mut *hdr.Fb) void {
+    let _i: i32 = record(fb, k_copy_bg());
+}
+
+pub fn box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+           c: m.V3, a: f64) void {
+    let i: i32 = record(fb, k_box());
+    put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
+    put(fb, i, 5, r);
+    put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
+    put(fb, i, 9, a);
+}
+
+pub fn circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
+              c: m.V3, a: f64) void {
+    let i: i32 = record(fb, k_circle());
+    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 3, r);
+    put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
+    put(fb, i, 9, a);
+}
+
+pub fn vgrad(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+             top: m.V3, bottom: m.V3, a: f64, gamma: f64) void {
+    let i: i32 = record(fb, k_vgrad());
+    put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
+    put(fb, i, 5, r);
+    put(fb, i, 6, top.x); put(fb, i, 7, top.y); put(fb, i, 8, top.z);
+    put(fb, i, 9, bottom.x); put(fb, i, 10, bottom.y); put(fb, i, 11, bottom.z);
+    put(fb, i, 12, a); put(fb, i, 13, gamma);
+}
+
+pub fn hgrad(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+             left: m.V3, right: m.V3, a: f64) void {
+    let i: i32 = record(fb, k_hgrad());
+    put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
+    put(fb, i, 5, r);
+    put(fb, i, 6, left.x); put(fb, i, 7, left.y); put(fb, i, 8, left.z);
+    put(fb, i, 9, right.x); put(fb, i, 10, right.y); put(fb, i, 11, right.z);
+    put(fb, i, 12, a);
+}
+
+pub fn capsule(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, bx: f64, by: f64,
+               r: f64, c: m.V3, a: f64) void {
+    let i: i32 = record(fb, k_capsule());
+    put(fb, i, 1, ax); put(fb, i, 2, ay); put(fb, i, 3, bx); put(fb, i, 4, by);
+    put(fb, i, 5, r);
+    put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
+    put(fb, i, 9, a);
+}
+
+pub fn glow(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64, c: m.V3,
+            gain: f64, falloff: f64) void {
+    let i: i32 = record(fb, k_glow());
+    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 3, r);
+    put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
+    put(fb, i, 9, gain); put(fb, i, 10, falloff);
+}
+
+pub fn glow_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+                c: m.V3, strength: f64, reach: f64) void {
+    let i: i32 = record(fb, k_glow_box());
+    put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
+    put(fb, i, 5, r);
+    put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
+    put(fb, i, 9, strength); put(fb, i, 10, reach);
+}
+
+pub fn rings(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, rmax: f64) void {
+    let i: i32 = record(fb, k_rings());
+    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 3, rmax);
+}
+
+pub fn bands(fb: @borrows_mut *hdr.Fb) void {
+    let _i: i32 = record(fb, k_bands());
+}
+
+pub fn grain(fb: @borrows_mut *hdr.Fb) void {
+    let _i: i32 = record(fb, k_grain());
+}
+
+// A run of glyphs: `offset`/`count` index the glyph list buffer, and (ox, oy) is
+// the run's bounding-box origin, which is the dispatch grid.
+pub fn glyph_run(fb: @borrows_mut *hdr.Fb, offset: i32, n: i32,
+                 ox: f64, oy: f64, c: m.V3, a: f64) void {
+    let i: i32 = record(fb, k_glyph());
+    put(fb, i, 1, offset as f64); put(fb, i, 2, n as f64);
+    put(fb, i, 3, ox); put(fb, i, 4, oy);
+    put(fb, i, 5, c.x); put(fb, i, 6, c.y); put(fb, i, 7, c.z);
+    put(fb, i, 8, a);
+}
+
+pub fn glass_cmd(fb: @borrows_mut *hdr.Fb, gl: glass.Glass, shadow_on: i32,
+                 dx: f64, dy: f64, amb_r: f64, amb_a: f64,
+                 con_r: f64, con_a: f64) void {
+    let i: i32 = record(fb, k_glass());
+    put(fb, i, 1, gl.x); put(fb, i, 2, gl.y); put(fb, i, 3, gl.w); put(fb, i, 4, gl.h);
+    put(fb, i, 5, gl.expn); put(fb, i, 6, gl.bevel); put(fb, i, 7, gl.thickness);
+    put(fb, i, 8, gl.ior); put(fb, i, 9, gl.refr); put(fb, i, 10, gl.dispersion);
+    put(fb, i, 11, gl.blur); put(fb, i, 12, gl.absorb); put(fb, i, 13, gl.gain);
+    put(fb, i, 14, gl.tint.x); put(fb, i, 15, gl.tint.y); put(fb, i, 16, gl.tint.z);
+    put(fb, i, 17, gl.frost);
+    put(fb, i, 18, gl.lx); put(fb, i, 19, gl.ly); put(fb, i, 20, gl.lz);
+    put(fb, i, 21, gl.spec); put(fb, i, 22, gl.rough); put(fb, i, 23, gl.refl);
+    put(fb, i, 24, gl.fx); put(fb, i, 25, gl.fy); put(fb, i, 26, gl.fz);
+    put(fb, i, 27, gl.fill); put(fb, i, 28, gl.rim); put(fb, i, 29, gl.rim_w);
+    put(fb, i, 30, gl.sheen); put(fb, i, 31, gl.inner_ao); put(fb, i, 32, gl.edge_dark);
+    put(fb, i, 33, shadow_on as f64);
+    put(fb, i, 34, dx); put(fb, i, 35, dy);
+    put(fb, i, 36, amb_r); put(fb, i, 37, amb_a);
+    put(fb, i, 38, con_r); put(fb, i, 39, con_a);
+}
+
+// A shadow with no panel: `glass.shadow` on its own.
+pub fn shadow_cmd(fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
+                  dx: f64, dy: f64, amb_r: f64, amb_a: f64,
+                  con_r: f64, con_a: f64) void {
+    let i: i32 = record(fb, k_shadow());
+    put(fb, i, 1, gl.x); put(fb, i, 2, gl.y); put(fb, i, 3, gl.w); put(fb, i, 4, gl.h);
+    put(fb, i, 5, gl.expn);
+    put(fb, i, 6, dx); put(fb, i, 7, dy);
+    put(fb, i, 8, amb_r); put(fb, i, 9, amb_a);
+    put(fb, i, 10, con_r); put(fb, i, 11, con_a);
+}
+
+// Rebuild the Glass a `glass_cmd` described.
+pub fn glass_from(fb: @borrows_mut *hdr.Fb, i: i32) glass.Glass {
+    let gl: glass.Glass = glass.glass_default(lane_at(fb, i, 1), lane_at(fb, i, 2),
+                                              lane_at(fb, i, 3), lane_at(fb, i, 4));
+    gl.expn = lane_at(fb, i, 5); gl.bevel = lane_at(fb, i, 6);
+    gl.thickness = lane_at(fb, i, 7); gl.ior = lane_at(fb, i, 8);
+    gl.refr = lane_at(fb, i, 9); gl.dispersion = lane_at(fb, i, 10);
+    gl.blur = lane_at(fb, i, 11); gl.absorb = lane_at(fb, i, 12);
+    gl.gain = lane_at(fb, i, 13);
+    gl.tint = m.v3(lane_at(fb, i, 14), lane_at(fb, i, 15), lane_at(fb, i, 16));
+    gl.frost = lane_at(fb, i, 17);
+    gl.lx = lane_at(fb, i, 18); gl.ly = lane_at(fb, i, 19); gl.lz = lane_at(fb, i, 20);
+    gl.spec = lane_at(fb, i, 21); gl.rough = lane_at(fb, i, 22);
+    gl.refl = lane_at(fb, i, 23);
+    gl.fx = lane_at(fb, i, 24); gl.fy = lane_at(fb, i, 25); gl.fz = lane_at(fb, i, 26);
+    gl.fill = lane_at(fb, i, 27); gl.rim = lane_at(fb, i, 28);
+    gl.rim_w = lane_at(fb, i, 29); gl.sheen = lane_at(fb, i, 30);
+    gl.inner_ao = lane_at(fb, i, 31); gl.edge_dark = lane_at(fb, i, 32);
+    return gl;
+}
+
+// ── glyph list ─────────────────────────────────────────────────────────────
+//
+// Eight f64 per glyph under the same 64-byte header:
+//   dx, dy, w, h, sx, sy, atlas byte offset, unused
+
+pub fn max_glyphs() i32 { return hdr.glyph_max(); }
+pub fn glyph_bytes() i32 { return hdr.glyph_bytes(); }
+
+pub fn glyph_reset(fb: @borrows_mut *hdr.Fb) void {
+    let g: *u8 = hdr.fb_glyphs(fb) as *u8;
+    let h: *i64 = g as *i64;
+    h[0] = 0;
+}
+
+pub fn glyph_count(fb: @borrows_mut *hdr.Fb) i32 {
+    let g: *u8 = hdr.fb_glyphs(fb) as *u8;
+    let h: *i64 = g as *i64;
+    return h[0] as i32;
+}
+
+// Append one glyph; returns its index.
+pub fn glyph_add(fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64, gw: f64, gh: f64,
+                 sx: f64, sy: f64, atlas_off: i32) i32 {
+    let g: *u8 = hdr.fb_glyphs(fb) as *u8;
+    let h: *i64 = g as *i64;
+    let i: i32 = h[0] as i32;
+    if (i >= max_glyphs()) { return 0 - 1; }
+    h[0] = (i + 1) as i64;
+    let base: *f64 = (g + header_bytes()) as *f64;
+    let o: i32 = i * 8;
+    base[o] = dx; base[o + 1] = dy; base[o + 2] = gw; base[o + 3] = gh;
+    base[o + 4] = sx; base[o + 5] = sy; base[o + 6] = atlas_off as f64;
+    base[o + 7] = 0.0;
+    return i;
+}
+
+pub fn glyph_lane(fb: @borrows_mut *hdr.Fb, i: i32, k: i32) f64 {
+    let g: *u8 = hdr.fb_glyphs(fb) as *u8;
+    let base: *f64 = (g + header_bytes()) as *f64;
+    return base[i * 8 + k];
+}

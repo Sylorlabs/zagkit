@@ -32,6 +32,7 @@
 @import("std:rt")
 @import("../core/math.zag") as m
 @import("../render/hdr.zag") as hdr
+@import("../render/cmds.zag") as cmds
 
 // ── Core Graphics / Core Text surface (the whole OS dependency) ────────────
 
@@ -83,6 +84,9 @@ pub struct Atlas {
     first: i32,
     count: i32,
     size: f64,
+    // Which slot this atlas takes in the GPU's contiguous atlas blob. Assigned
+    // by the app (0, 1, 2); the CPU path never reads it.
+    slot: i32,
     ascent: f64,
     descent: f64,
     leading: f64,
@@ -100,6 +104,15 @@ pub fn descent(a: @borrows *Atlas) f64 { return a.*.descent; }
 pub fn line_height(a: @borrows *Atlas) f64 { return a.*.ascent + a.*.descent + a.*.leading; }
 pub fn pixel_size(a: @borrows *Atlas) f64 { return a.*.size; }
 pub fn is_ok(a: @borrows *Atlas) bool { return a.*.ok != 0; }
+
+// The atlas bitmap, so the GPU executor can upload it once and blit from it.
+pub fn atlas_data(a: @borrows *Atlas) i64 { return a.*.data as i64; }
+pub fn atlas_width() i32 { return atlas_w(); }
+pub fn atlas_height() i32 { return atlas_h(); }
+pub fn metrics(a: @borrows *Atlas) i64 { return a.*.met as i64; }
+pub fn set_slot(a: @borrows_mut *Atlas, slot: i32) void { a.*.slot = slot; }
+pub fn atlas_bytes_per_atlas() i32 { return atlas_w() * atlas_h(); }
+pub fn metric_lanes() i32 { return metric_stride(); }
 
 pub fn atlas_free(a: @consumes *Atlas) void {
     _zag_free(a.*.met as *i8);
@@ -252,6 +265,7 @@ pub fn atlas_new(family: @borrows []u8, px_size: f64) Atlas {
         .first = first,
         .count = count,
         .size = px_size,
+        .slot = 0,
         .ascent = ascent_v,
         .descent = descent_v,
         .leading = leading_v,
@@ -282,6 +296,52 @@ pub fn width(a: @borrows *Atlas, s: @borrows []u8) f64 {
 pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
             s: @borrows []u8, color: m.V3, alpha: f64) f64 {
     if (alpha <= 0.0 || a.*.ok == 0) { return x; }
+    if (hdr.fb_recording(fb)) {
+                // Place every glyph and hand the run to the GPU as one command: the
+        // bounding box becomes the dispatch grid and the glyph list carries the
+        // per-glyph destination and atlas rects.
+        let first: i32 = cmds.glyph_count(fb);
+        let pen0: f64 = x;
+        let bx0: i32 = 2000000000;
+        let bx1: i32 = 0 - 2000000000;
+        let by0: i32 = 2000000000;
+        let by1: i32 = 0 - 2000000000;
+        let abase: i32 = a.*.slot * atlas_bytes_per_atlas();
+        let i: i32 = 0;
+        while (i < s.len) {
+            let gi: i32 = glyph_index(a, s[i] as i32);
+            if (gi >= 0) {
+                let mb: i32 = gi * metric_stride();
+                let sx: i32 = a.*.met[mb + 0] as i32;
+                let sy: i32 = a.*.met[mb + 1] as i32;
+                let gw: i32 = a.*.met[mb + 2] as i32;
+                let gh: i32 = a.*.met[mb + 3] as i32;
+                if (gw > 0 && gh > 0) {
+                    let dx0: i32 = m.floor_d(pen0) as i32;
+                    let dy0: i32 = m.floor_d(y - a.*.met[mb + 5]) as i32;
+                    // The glyph's atlas offset: every atlas is the same size and
+                    // they are uploaded contiguously, so the index * bytes lands
+                    // on this atlas's first byte in the blob.
+                    let _g: i32 = cmds.glyph_add(fb, dx0 as f64, dy0 as f64,
+                                                 gw as f64, gh as f64,
+                                                 sx as f64, sy as f64, abase);
+                    if (dx0 < bx0) { bx0 = dx0; }
+                    if (dy0 < by0) { by0 = dy0; }
+                    if (dx0 + gw > bx1) { bx1 = dx0 + gw; }
+                    if (dy0 + gh > by1) { by1 = dy0 + gh; }
+                }
+                pen0 = pen0 + a.*.met[mb + 4];
+            } else {
+                pen0 = pen0 + a.*.size * 0.33;
+            }
+            i = i + 1;
+        }
+        let n: i32 = cmds.glyph_count(fb) - first;
+        if (n > 0) {
+            cmds.glyph_run(fb, first, n, bx0 as f64, by0 as f64, color, alpha);
+        }
+        return pen0;
+    }
     let pen: f64 = x;
     let i: i32 = 0;
     while (i < s.len) {

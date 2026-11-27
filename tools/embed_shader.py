@@ -36,5 +36,6 @@ if __name__ == "__main__":
     embed_many([("render/metal/glass.metal", "glass_msl"),
                 ("render/metal/blur.metal", "blur_msl"),
                 ("render/metal/shadow.metal", "shadow_msl"),
-                ("render/metal/encode.metal", "encode_msl")],
+                ("render/metal/encode.metal", "encode_msl"),
+                ("render/metal/compose.metal", "compose_msl")],
                "render/metal/shader_src.zag")

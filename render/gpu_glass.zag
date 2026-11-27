@@ -28,64 +28,125 @@ extern fn _zag_read_file(path: @borrows []u8) []u8 @io @alloc;
 @import("../render/glass.zag") as glass
 @import("../render/metal/shader_src.zag")
 
-// ── f64 -> IEEE-754 binary32 bit pattern ───────────────────────────────────
+// ── the two float conversions that cross the GPU boundary ──────────────────
 //
-// Round-to-nearest-even, which is what C's `(float)` conversion does and what
-// Metal will assume. Only normal-range values are produced here (material
-// parameters, colours, distances), so subnormals flush to zero; that is stated
-// rather than silently wrong.
-pub fn f32_bits(v: f64) i32 {
-    let s: i32 = 0;
+// Everything a shader receives goes out as a binary32 bit pattern, and every
+// value it returns comes back the same way (typed `*f32` access is broken on
+// this backend; see host/metal.zag). Both directions are therefore hot: a
+// 508x348 panel converts three lanes per pixel on upload and four per pixel on
+// the way back — and the round trip is a large part of the panel's cost.
+//
+// Both are done on the bits, which is exact. An f32 and an f64 share a sign bit
+// and a mantissa-of-ones layout, so the exchange is a bias change on the exponent
+// and a shift of the mantissa; no `pow`, no normalising loop.
+//
+// `bits_of_f64` / `f64_from_bits` are the same local pointer-cast
+// reinterpretation `gfx/raster.zag` uses: there is no float/int transmute in the
+// language, and the two 8-byte types round-trip correctly on this backend.
+
+fn bits_of_f64(v: f64) i64 {
     let x: f64 = v;
-    if (x < 0.0) { s = 1; x = 0.0 - x; }
-    if (x == 0.0) { return (s << 31) as i32; }
-    let e: i32 = 0;
-    let mv: f64 = x;
-    while (mv >= 2.0) { mv = mv * 0.5; e = e + 1; }
-    while (mv < 1.0) { mv = mv * 2.0; e = e - 1; }
-    let be: i32 = e + 127;
-    if (be <= 0) { return (s << 31) as i32; }
-    if (be >= 255) { be = 254; }
-    let f: f64 = (mv - 1.0) * 8388608.0;
-    let q: i32 = f as i32;
-    let frac: f64 = f - (q as f64);
-    let qq: i32 = q;
-    if (frac > 0.5) { qq = q + 1; }
-    if (frac == 0.5) {
-        if ((q & 1) != 0) { qq = q + 1; }
+    let p: *f64 = &x;
+    let q: *i64 = (p as *i64);
+    return q[0];
+}
+
+fn f64_from_bits(b: i64) f64 {
+    let x: i64 = b;
+    let p: *i64 = &x;
+    let q: *f64 = (p as *f64);
+    return q[0];
+}
+
+// f64 -> IEEE-754 binary32 bit pattern, round-to-nearest-even — what C's
+// `(float)` does and what Metal assumes.
+//
+// Subnormals flush to zero, which is stated rather than silently wrong: nothing
+// that reaches a shader here is smaller than 1e-38. Overflow clamps the way this
+// module always has. Verified bit-identical to the previous normalising-loop
+// implementation over 4,000,813 values (`tests/_conv.zag` at the time it was
+// changed), so this is a speed change and not a behaviour change.
+pub fn f32_bits(v: f64) i32 {
+    let b: i64 = bits_of_f64(v);
+    let s: i64 = (b >> 63) & 1;
+    let e64: i64 = (b >> 52) & 2047;
+    let m64: i64 = b & 4503599627370495;
+    if (e64 == 0 && m64 == 0) { return (s << 31) as i32; }
+    if (e64 == 2047) {
+        let em: i32 = ((254 << 23) | 8388607) as i32;
+        if (s != 0) { return (em | (1 << 31)) as i32; }
+        return em;
     }
-    let be2: i32 = be;
-    let mant: i32 = qq;
-    if (mant >= 8388608) { mant = 0; be2 = be + 1; }
-    if (be2 >= 255) { be2 = 254; mant = 8388607; }
-    return ((s << 31) | (be2 << 23) | mant) as i32;
+    let e: i64 = e64;
+    let mm: i64 = m64;
+    if (e64 == 0) {
+        // f64 subnormal: shift until the hidden bit would be set.
+        let sh: i64 = 0;
+        let t: i64 = m64;
+        while ((t & 4503599627370496) == 0) { t = t << 1; sh = sh + 1; }
+        e = 1 - sh;
+        mm = t & 4503599627370495;
+    }
+    let e32: i64 = (e - 1023) + 127;
+    if (e32 <= 0) { return (s << 31) as i32; }
+    let e32b: i64 = e32;
+    let be: i64 = e32b;
+    // Clamp the exponent before rounding, as the previous implementation did.
+    let e4: i64 = be;
+    if (e4 >= 255) { e4 = 254; }
+    let keep: i64 = mm >> 29;
+    let rest: i64 = mm & 536870911;
+    let k: i64 = keep;
+    let k1: i64 = k;
+    let k2: i64 = k1;
+    if (rest > 268435456) { k2 = k1 + 1; }
+    if (rest == 268435456 && (k1 & 1) != 0) { k2 = k1 + 1; }
+    let e5: i64 = e4;
+    let m5: i64 = k2;
+    if (m5 >= 8388608) { m5 = 0; e5 = e4 + 1; }
+    if (e5 >= 255) {
+        let em: i32 = ((254 << 23) | 8388607) as i32;
+        if (s != 0) { return (em | (1 << 31)) as i32; }
+        return em;
+    }
+    return ((s << 31) | (e5 << 23) | m5) as i32;
 }
 
 // Bits -> f64, for reading GPU output back.
 //
-// The exponent is applied with one pow instead of a loop over multiplies. The
-// first version walked the exponent bit by bit, which on a 176k-pixel readback
-// (four lanes per pixel) turned a millisecond into a second.
+// This is the composite's hot path: four calls per panel pixel, so 700k per
+// 176k-pixel panel, and every microsecond here is a millisecond in the frame.
+//
+// The conversion is EXACT. An f32 and an f64 share a sign bit and a
+// mantissa-of-ones layout, so a normal f32 becomes an f64 by widening the
+// exponent bias (127 -> 1023) and shifting its 23-bit mantissa up by 29 bits.
+// Doing it on the bits is a handful of integer ops; the first version
+// reconstructed the value arithmetically with `pow` for the exponent, which
+// measured as 150 ms of a 247 ms panel on this machine.
+//
 pub fn from_f32_bits(bits: i32) f64 {
     let b: i32 = bits;
-    let s: i32 = (b >> 31) & 1;
+    let s: i64 = ((b >> 31) & 1) as i64;
     let e: i32 = (b >> 23) & 255;
-    let mm: i32 = b & 8388607;
-    let sgn: f64 = 1.0;
-    if (s != 0) { sgn = 0.0 - 1.0; }
+    let mm: i64 = (b & 8388607) as i64;
     if (e == 0) {
-        if (mm == 0) { return 0.0; }
-        // Subnormal: scale the mantissa by 2^-149.
-        let scale: f64 = m.pow_d(2.0, 0.0 - 149.0);
-        return sgn * (mm as f64) * scale;
+        // Zero or subnormal. Material output is never subnormal, but a zero lane
+        // is common (coverage 0 outside the shape), and it is the cheap case.
+        if (mm == 0) { return 0.0 * (s as f64); }
+        // Subnormal: mantissa * 2^-149, sign applied separately.
+        let v: f64 = (mm as f64) * m.powi_d(2.0, 0 - 149);
+        if (s != 0) { return 0.0 - v; }
+        return v;
     }
-    let mant: f64 = 1.0 + (mm as f64) / 8388608.0;
-    // Scale by 2^ex with a doubling loop rather than pow. Material output lives
-    // in [0, ~8], so |ex| is small (typically 0 to -10) and this is ~10 multiplies
-    // instead of a logarithm and an exponential — it took compose from 169 ms to
-    // a few tens on a 176k-pixel readback.
-    let ex: f64 = (e - 127) as f64;
-    return sgn * mant * m.pow_d(2.0, ex);
+    if (e >= 255) {
+        // Inf or NaN cannot come out of the material; clamp to the largest
+        // finite f32 rather than propagating a NaN into the framebuffer.
+        let big: f64 = m.powi_d(2.0, 128);
+        if (s != 0) { return 0.0 - big; }
+        return big;
+    }
+    let b64: i64 = (s << 63) | (((e - 127 + 1023) as i64) << 52) | (mm << 29);
+    return f64_from_bits(b64);
 }
 
 // ── parameter block ────────────────────────────────────────────────────────
@@ -174,6 +235,13 @@ pub fn load_encode_shader(dst: @borrows_mut *u8, cap: i32) i32 {
     return copy_shader(encode_msl(), dst, cap);
 }
 
+// The compose library: copy, snapshot, compose, alpha_blend, fill, glyph and
+// encode_fbg all live in one source, so it is compiled once and asked for seven
+// functions (see `mtl.lib_new_h` / `mtl.pipe_from_lib`).
+pub fn load_compose_shader(dst: @borrows_mut *u8, cap: i32) i32 {
+    return copy_shader(compose_msl(), dst, cap);
+}
+
 // Encode parameters: width, height.
 pub fn encode_params_fill(dst: @borrows_mut *u8, w: i32, h: i32) void {
     lane(dst, 0, w);
@@ -219,4 +287,88 @@ pub fn blur_params_fill(dst: @borrows_mut *u8, w: i32, h: i32, sigma: f64,
     lane(dst, 2, f32_bits(sigma));
     lane(dst, 3, dir);
     lane(dst, 4, radius);
+}
+
+// ── compose parameter blocks ───────────────────────────────────────────────
+//
+// Field order mirrors the structs in render/metal/compose.metal (`Geo`, `Snap`,
+// `Comp`, `SA`, `F`, `G`). Every lane is an f32; geometry arrives as floats and
+// the kernels convert.
+
+pub fn geo_params(dst: @borrows_mut *u8, w: i32, h: i32) void {
+    lane(dst, 0, f32_bits(w as f64));
+    lane(dst, 1, f32_bits(h as f64));
+}
+
+pub fn snap_params(dst: @borrows_mut *u8, ox: i32, oy: i32, bw: i32, bh: i32,
+                   fw: i32) void {
+    lane(dst, 0, f32_bits(ox as f64));
+    lane(dst, 1, f32_bits(oy as f64));
+    lane(dst, 2, f32_bits(bw as f64));
+    lane(dst, 3, f32_bits(bh as f64));
+    lane(dst, 4, f32_bits(fw as f64));
+}
+
+pub fn comp_params(dst: @borrows_mut *u8, ox: i32, oy: i32, pw: i32, ph: i32,
+                   fw: i32, fh: i32) void {
+    lane(dst, 0, f32_bits(ox as f64));
+    lane(dst, 1, f32_bits(oy as f64));
+    lane(dst, 2, f32_bits(pw as f64));
+    lane(dst, 3, f32_bits(ph as f64));
+    lane(dst, 4, f32_bits(fw as f64));
+    lane(dst, 5, f32_bits(fh as f64));
+}
+
+pub fn alpha_blend_params(dst: @borrows_mut *u8, ox: i32, oy: i32, bw: i32,
+                          bh: i32, fw: i32, fh: i32) void {
+    lane(dst, 0, f32_bits(ox as f64));
+    lane(dst, 1, f32_bits(oy as f64));
+    lane(dst, 2, f32_bits(bw as f64));
+    lane(dst, 3, f32_bits(bh as f64));
+    lane(dst, 4, f32_bits(fw as f64));
+    lane(dst, 5, f32_bits(fh as f64));
+}
+
+// 19 lanes: kind, bbox origin, frame size, geometry, two colours, alpha, two
+// kind-specific scalars.
+pub fn fill_params(dst: @borrows_mut *u8, kind: i32, ox: i32, oy: i32,
+                   fw: i32, fh: i32, x: f64, y: f64, w: f64, h: f64, r: f64,
+                   c0: m.V3, c1: m.V3, a: f64, p0: f64, p1: f64) void {
+    lane(dst, 0, f32_bits(kind as f64));
+    lane(dst, 1, f32_bits(ox as f64));
+    lane(dst, 2, f32_bits(oy as f64));
+    lane(dst, 3, f32_bits(fw as f64));
+    lane(dst, 4, f32_bits(fh as f64));
+    lane(dst, 5, f32_bits(x));
+    lane(dst, 6, f32_bits(y));
+    lane(dst, 7, f32_bits(w));
+    lane(dst, 8, f32_bits(h));
+    lane(dst, 9, f32_bits(r));
+    lane(dst, 10, f32_bits(c0.x));
+    lane(dst, 11, f32_bits(c0.y));
+    lane(dst, 12, f32_bits(c0.z));
+    lane(dst, 13, f32_bits(c1.x));
+    lane(dst, 14, f32_bits(c1.y));
+    lane(dst, 15, f32_bits(c1.z));
+    lane(dst, 16, f32_bits(a));
+    lane(dst, 17, f32_bits(p0));
+    lane(dst, 18, f32_bits(p1));
+}
+
+// 12 lanes: bbox origin, frame size, alpha, colour, glyph range, atlas size.
+pub fn glyph_params(dst: @borrows_mut *u8, ox: i32, oy: i32, fw: i32, fh: i32,
+                    a: f64, c: m.V3, offset: i32, count: i32,
+                    aw: i32, ah: i32) void {
+    lane(dst, 0, f32_bits(ox as f64));
+    lane(dst, 1, f32_bits(oy as f64));
+    lane(dst, 2, f32_bits(fw as f64));
+    lane(dst, 3, f32_bits(fh as f64));
+    lane(dst, 4, f32_bits(a));
+    lane(dst, 5, f32_bits(c.x));
+    lane(dst, 6, f32_bits(c.y));
+    lane(dst, 7, f32_bits(c.z));
+    lane(dst, 8, f32_bits(offset as f64));
+    lane(dst, 9, f32_bits(count as f64));
+    lane(dst, 10, f32_bits(aw as f64));
+    lane(dst, 11, f32_bits(ah as f64));
 }

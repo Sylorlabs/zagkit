@@ -1,7 +1,7 @@
 // render/metal/encode.metal — tone map + sRGB encode, on the GPU.
 //
 // The last per-pixel CPU pass in the frame: read the linear HDR framebuffer,
-// apply the PBR-Neutral tone map, encode to sRGB, pack RGBA8. 167 ms on the CPU
+// apply the PBR-Neutral tone map, encode to sRGB, pack RGB8. 167 ms on the CPU
 // for 1100x720; here it is one dispatch plus a 2.4 MB download.
 //
 // The framebuffer is f64 on the host. MSL has no double on Apple GPUs, so each
@@ -53,7 +53,7 @@ static inline float srgb(float x) {
 }
 
 kernel void encode(device const uint *src [[buffer(0)]],
-                   device uint *dst [[buffer(1)]],
+                   device uchar *dst [[buffer(1)]],
                    constant E &e [[buffer(2)]],
                    uint2 gid [[thread_position_in_grid]]) {
     int x = int(gid.x);
@@ -69,5 +69,11 @@ kernel void encode(device const uint *src [[buffer(0)]],
     uint r = uint(clamp(srgb(m.x) * 255.0f + 0.5f, 0.0f, 255.0f));
     uint g = uint(clamp(srgb(m.y) * 255.0f + 0.5f, 0.0f, 255.0f));
     uint bl = uint(clamp(srgb(m.z) * 255.0f + 0.5f, 0.0f, 255.0f));
-    dst[i] = (r << 24) | (g << 16) | (bl << 8) | 255u;
+    // RGB8 out, not RGBA8: the caller wants three bytes per pixel, and writing
+    // them here means the host downloads the result with one copy instead of
+    // unpacking 792000 pixels one at a time.
+    int o = i * 3;
+    dst[o] = uchar(r);
+    dst[o + 1] = uchar(g);
+    dst[o + 2] = uchar(bl);
 }

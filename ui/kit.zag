@@ -35,6 +35,7 @@
 @import("../core/math.zag") as m
 @import("../render/hdr.zag") as hdr
 @import("../render/draw.zag") as draw
+@import("../render/cmds.zag") as cmds
 @import("../render/sdf.zag") as sdf
 @import("../render/glass.zag") as glass
 @import("../render/text.zag") as text
@@ -285,6 +286,10 @@ pub fn label_right(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *
 fn glow_box(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64,
             col: m.V3, strength: f64) void {
     let reach: f64 = 24.0;
+    if (hdr.fb_recording(fb)) {
+        cmds.glow_box(fb, x, y, w, h, radius, col, strength, reach);
+        return;
+    }
     let x0: i32 = m.floor_d(x - reach) as i32;
     let x1: i32 = m.ceil_d(x + w + reach) as i32;
     let y0: i32 = m.floor_d(y - reach) as i32;
@@ -320,6 +325,11 @@ pub fn glass_panel(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f6
     g.thickness = thickness;
     g.blur = blur;
     g.tint = m.v3(0.86 + warm * 0.10, 0.94, 1.0 - warm * 0.06);
+    if (hdr.fb_recording(fb)) {
+        cmds.shadow_cmd(fb, g, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+        cmds.glass_cmd(fb, g, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     glass.shadow(g, fb, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
     glass.paint(g, fb);
 }
@@ -331,7 +341,11 @@ pub fn card_direct(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                    radius: f64) void {
     let g: glass.Glass = glass.glass_default(x, y, w, h);
     g.expn = 3.4;
-    glass.shadow(g, fb, 0.0, 30.0, 66.0, 0.55, 16.0, 0.36);
+    if (hdr.fb_recording(fb)) {
+        cmds.shadow_cmd(fb, g, 0.0, 30.0, 66.0, 0.55, 16.0, 0.36);
+    } else {
+        glass.shadow(g, fb, 0.0, 30.0, 66.0, 0.55, 16.0, 0.36);
+    }
     draw.vgrad_box(fb, x, y, w, h, radius,
                    m.v3(lin(0.20), lin(0.22), lin(0.30)),
                    m.v3(lin(0.11), lin(0.12), lin(0.17)), 1.0, 1.25);

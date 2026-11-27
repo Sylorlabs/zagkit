@@ -23,6 +23,7 @@
 @import("../render/text.zag") as text
 @import("../ui/kit.zag") as ui
 @import("../render/gpu.zag") as gp
+@import("../render/cmds.zag") as cmds
 @import("../render/draw.zag") as draw
 @import("../host/macos.zag") as host
 @import("centre.zag") as appui
@@ -38,6 +39,9 @@ fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
 // so a frame never allocates.
 fn BG_PX() i32 { return 700 * 520; }
 fn OUT_PX() i32 { return 560 * 400; }
+// The shadow's box: the panel plus its falloff reach on every side, so it is
+// larger than the panel itself and cannot share OUT_PX.
+fn SH_PX() i32 { return 760 * 660; }
 
 fn main() i32 {
     let frames: i32 = -1;
@@ -57,7 +61,7 @@ fn main() i32 {
 
     let fb: hdr.Fb = hdr.fb_new(w, h);
     let app: appui.App = appui.app_new();
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX());
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX(), w * h, SH_PX());
     let capbuf: *u8 = _zag_malloc(256) as *u8;
     let caplen: i32 = gp.report(&gpu, capbuf, 256);
     _zag_println(capbuf[0..caplen]);
@@ -66,6 +70,21 @@ fn main() i32 {
     let pctbuf: *u8 = _zag_malloc(8) as *u8;
     let buf: *u8 = _zag_malloc(w * h * 3) as *u8;
     let lut: *f64 = hdr.srgb_lut_new();
+
+    // The GPU frame path: the framebuffer, its draw list and the text atlases
+    // live on the GPU, so a frame records commands and only RGB8 comes back.
+    let gpu_frame: i32 = gp.fbg_begin(&gpu, w, h);
+    let atlases_ok: i32 = 0;
+    if (gpu_frame != 0) {
+        text.set_slot(&a_title, 0);
+        text.set_slot(&a_body, 1);
+        text.set_slot(&a_small, 2);
+        let a0: i32 = gp.atlas_upload(&gpu, 0, text.atlas_data(&a_title) as *u8);
+        let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
+        let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
+        if (a0 == 1 && a1 == 1 && a2 == 1) { atlases_ok = 1; }
+        if (gp.fbg_upload(&gpu, &bg) == 0) { atlases_ok = 0; }
+    }
 
     let win: host.Window = host.open("Zagkit - Control Centre", w, h, 60.0, 60.0);
     _zag_print("window status="); print_i32(host.status(&win)); _zag_println("");
@@ -79,24 +98,39 @@ fn main() i32 {
     while (keep != 0) {
         keep = host.poll(&win);
 
-        hdr.fb_copy(&fb, &bg);
         ui.ctx_begin(&ctx, host.mouse_x(&win), host.mouse_y(&win),
                      host.mouse_down(&win), host.mouse_press(&win),
                      host.mouse_release(&win),
                      (f as f64) * 0.0166667, 0.0166667);
-        appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
-        // The pointer is drawn where the host reports it, which is the same
-        // place the widget layer just hit-tested against.
         let mx: f64 = host.mouse_x(&win);
         let my: f64 = host.mouse_y(&win);
-        if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
-            draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
+        let on_gpu: i32 = 0;
+        if (gpu_frame == 1 && atlases_ok == 1) {
+            cmds.reset(&fb);
+            cmds.glyph_reset(&fb);
+            cmds.copy_bg(&fb);
+            hdr.fb_set_record(&fb, 1);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+            // The pointer is drawn where the host reports it, which is the same
+            // place the widget layer just hit-tested against.
+            if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+                draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
+            }
+            hdr.fb_set_record(&fb, 0);
+            if (gp.fbg_resolve(&gpu, &fb) > 0) {
+                if (gp.fbg_encode(&gpu, buf) == 1) { on_gpu = 1; }
+            }
         }
-
-        // Encode on the GPU; the CPU path is the fallback when no device.
-        let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
-        if (enc_ok == 0) {
-            hdr.fb_to_rgb8_lut(&fb, buf, lut);
+        if (on_gpu == 0) {
+            hdr.fb_copy(&fb, &bg);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+            if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+                draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
+            }
+            let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
+            if (enc_ok == 0) {
+                hdr.fb_to_rgb8_lut(&fb, buf, lut);
+            }
         }
         host.present(&win, buf);
 

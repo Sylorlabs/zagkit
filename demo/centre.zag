@@ -31,6 +31,7 @@
 @import("../render/hdr.zag") as hdr
 @import("../render/sdf.zag") as sdf
 @import("../render/draw.zag") as draw
+@import("../render/cmds.zag") as cmds
 @import("../render/glass.zag") as glass
 @import("../render/text.zag") as text
 @import("../ui/anim.zag") as anim
@@ -97,6 +98,10 @@ pub fn app_new() App {
 // ── the wallpaper, baked once ──────────────────────────────────────────────
 
 fn rings(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, rmax: f64) void {
+    if (hdr.fb_recording(fb)) {
+        cmds.rings(fb, cx, cy, rmax);
+        return;
+    }
     let x0: i32 = m.floor_d(cx - rmax) as i32;
     let x1: i32 = m.ceil_d(cx + rmax) as i32;
     let y0: i32 = m.floor_d(cy - rmax) as i32;
@@ -145,6 +150,11 @@ pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void {
     draw.fill_circle(fb, 1112.0, 680.0, 34.0, blue, 0.95);
 
     // soft diagonal bands over everything
+    if (hdr.fb_recording(fb)) {
+        cmds.bands(fb);
+        cmds.grain(fb);
+        return;
+    }
     let py: i32 = 0;
     while (py < H()) {
         let px: i32 = 0;

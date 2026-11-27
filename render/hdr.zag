@@ -49,7 +49,23 @@ pub struct Fb {
     snap_y: i32,
     snap_w: i32,
     snap_h: i32,
+    // The draw list (render/cmds.zag). It belongs to the framebuffer so that
+    // recording never has to pass an allocation around: `rec_on` switches the
+    // primitives between rasterizing (the CPU path, unchanged, and the reference
+    // the GPU output is checked against) and appending a command that the GPU
+    // executor draws.
+    rec: @owned(_zag_free) *u8,
+    rec_on: i32,
 }
+
+// Command-list geometry. render/cmds.zag is the only writer and reader; the
+// numbers live here because the framebuffer allocates the buffer.
+pub fn rec_header_bytes() i32 { return 64; }
+pub fn rec_lanes() i32 { return 44; }
+pub fn rec_max() i32 { return 8192; }
+pub fn rec_bytes() i32 { return rec_header_bytes() + rec_max() * rec_lanes() * 8; }
+pub fn glyph_max() i32 { return 16384; }
+pub fn glyph_bytes() i32 { return rec_header_bytes() + glyph_max() * 8 * 8; }
 
 // Arena size in floats: four full-surface buffers (surface, snapshot, blurred
 // snapshot, and the blur pass scratch, which is indexed like a full image).
@@ -76,11 +92,41 @@ pub fn fb_new(w: i32, h: i32) Fb {
         .snap_y = 0,
         .snap_w = wi,
         .snap_h = hi,
+        .rec = _zag_malloc(rec_bytes() + glyph_bytes()) as *u8,
+        .rec_on = 0,
     };
 }
 
 pub fn fb_free(fb: @consumes *Fb) void {
+    _zag_free(fb.*.rec as *i8);
     _zag_free(fb.*.mem as *i8);
+}
+
+// ── recording target ──────────────────────────────────────────────────────
+//
+// Turning recording on makes every primitive append a command (see
+// render/cmds.zag) instead of rasterizing. Nothing else about the framebuffer
+// changes: it still owns its CPU pixels, so switching recording off gives back
+// the rasterizing path with the state it had before. That is what lets the same
+// scene function drive both, which is how the GPU output is verified.
+
+pub fn fb_set_record(fb: @borrows_mut *Fb, on: i32) void {
+    fb.*.rec_on = on;
+}
+
+pub fn fb_recording(fb: @borrows *Fb) bool {
+    return fb.*.rec_on != 0;
+}
+
+// The command list sits at the start of `rec`; the glyph list follows it. They
+// are handed out as addresses because a borrowed struct's field cannot be
+// returned through a borrow contract (see host/metal.zag's buffer_address).
+pub fn fb_cmds(fb: @borrows_mut *Fb) i64 {
+    return fb.*.rec as i64;
+}
+
+pub fn fb_glyphs(fb: @borrows_mut *Fb) i64 {
+    return (fb.*.rec + rec_bytes()) as i64;
 }
 
 // ── pixels ─────────────────────────────────────────────────────────────────

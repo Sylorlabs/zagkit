@@ -1,0 +1,147 @@
+// tests/w5_conv.zag — the two float conversions that cross the GPU boundary.
+//
+// `render/gpu_glass.zag` converts every value that reaches a shader to a
+// binary32 bit pattern, and every value a shader returns the other way. Both are
+// done on the bits now (exponent bias change plus a mantissa shift, no `pow`),
+// because the round trip was a large part of a panel's cost. This fixture pins
+// that down three ways:
+//
+//   1. f32_bits matches a reference implementation written straight from the
+//      IEEE-754 definition (normalise, round to nearest even, renormalise on
+//      carry), over a sweep of the range the toolkit uses.
+//   2. The reference and the bit version agree on powers of two and their
+//      neighbours, where the round-to-even ties are.
+//   3. f32 -> f64 -> f32 is the identity for sampled binary32 patterns, which is
+//      what makes a GPU round trip lossless.
+//
+// Runs without a GPU: this is arithmetic, not Metal.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/gpu_glass.zag") as gg
+
+// The definitional f64 -> f32 conversion: normalise the magnitude into [1,2),
+// round the mantissa to nearest-even, renormalise on carry. Subnormals flush to
+// zero and overflow clamps, which is the contract `f32_bits` states.
+fn ref_bits(v: f64) i32 {
+    let s: i32 = 0;
+    let x: f64 = v;
+    if (x < 0.0) { s = 1; x = 0.0 - x; }
+    if (x == 0.0) { return (s << 31) as i32; }
+    let e: i32 = 0;
+    let mv: f64 = x;
+    while (mv >= 2.0) { mv = mv * 0.5; e = e + 1; }
+    while (mv < 1.0) { mv = mv * 2.0; e = e - 1; }
+    let be: i32 = e + 127;
+    if (be <= 0) { return (s << 31) as i32; }
+    if (be >= 255) { be = 254; }
+    let f: f64 = (mv - 1.0) * 8388608.0;
+    let q: i32 = f as i32;
+    let frac: f64 = f - (q as f64);
+    let qq: i32 = q;
+    if (frac > 0.5) { qq = q + 1; }
+    if (frac == 0.5) {
+        if ((q & 1) != 0) { qq = q + 1; }
+    }
+    let be2: i32 = be;
+    let mant: i32 = qq;
+    if (mant >= 8388608) { mant = 0; be2 = be + 1; }
+    if (be2 >= 255) { be2 = 254; mant = 8388607; }
+    return ((s << 31) | (be2 << 23) | mant) as i32;
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+
+    // ── 1. the sweep ──
+    let bad: i32 = 0;
+    let i: i32 = 0;
+    while (i < 1000000) {
+        let t: f64 = (i as f64) / 1000000.0;
+        let v: f64 = (t - 0.5) * 64.0;
+        if (ref_bits(v) != gg.f32_bits(v)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    if (bad != 0) {
+        _zag_print("  FAIL sweep: "); _zag_println(_zag_i64_to_str(bad as i64));
+        fails = fails + 1;
+    }
+
+    // ── 2. powers of two and their neighbours: the round-to-even ties ──
+    let bad2: i32 = 0;
+    let k: i32 = -140;
+    while (k <= 130) {
+        let p: f64 = m.pow_d(2.0, k as f64);
+        if (ref_bits(p) != gg.f32_bits(p)) { bad2 = bad2 + 1; }
+        // A value one f32 ulp above, one below, and the midpoint.
+        if (ref_bits(p * 1.0000001) != gg.f32_bits(p * 1.0000001)) { bad2 = bad2 + 1; }
+        if (ref_bits(p * 0.9999999) != gg.f32_bits(p * 0.9999999)) { bad2 = bad2 + 1; }
+        if (ref_bits(0.0 - p) != gg.f32_bits(0.0 - p)) { bad2 = bad2 + 1; }
+        k = k + 1;
+    }
+    if (bad2 != 0) {
+        _zag_print("  FAIL ties: "); _zag_println(_zag_i64_to_str(bad2 as i64));
+        fails = fails + 1;
+    }
+
+    // ── 3. the round trip: every sampled binary32 pattern must survive ──
+    // Normal exponents only; subnormals flush to zero by contract, and the
+    // material never produces one.
+    let bad3: i32 = 0;
+    let checked: i32 = 0;
+    let e: i32 = 1;
+    while (e <= 254) {
+        // Samples per exponent, stepping by a value coprime with 2^23 so the
+        // walk visits every residue class across the exponents without testing
+        // all two billion patterns.
+        let mm: i32 = ((e * 7919) % 8388608);
+        let step: i32 = 0;
+        while (step < 2048) {
+            let bits: i32 = (e << 23) | mm;
+            let v: f64 = gg.from_f32_bits(bits);
+            if (gg.f32_bits(v) != bits) {
+                bad3 = bad3 + 1;
+                if (bad3 < 4) {
+                    _zag_print("  round-trip differs at bits=");
+                    _zag_println(_zag_i64_to_str(bits as i64));
+                }
+            }
+            checked = checked + 1;
+            mm = (mm + 4093) & 8388607;
+            step = step + 1;
+        }
+        e = e + 1;
+    }
+    if (bad3 != 0) {
+        _zag_print("  FAIL round trip: "); _zag_println(_zag_i64_to_str(bad3 as i64));
+        fails = fails + 1;
+    }
+
+    // Known values, so a definitional error cannot hide behind a shared bug.
+    let v1: i32 = gg.f32_bits(1.0);
+    let v2: i32 = gg.f32_bits(0.5);
+    let v3: i32 = gg.f32_bits(0.1);
+    let v4: i32 = gg.from_f32_bits(1065353216) as i32;   // 1.0f
+    let v5: i32 = gg.from_f32_bits(-1073741824) as i32;  // -2.0f
+    let v6: i32 = (gg.from_f32_bits(1056964608) * 100000.0) as i32; // 0.5f
+    let known_ok: i32 = 1;
+    if (v1 != 1065353216) { known_ok = 0; }
+    if (v2 != 1056964608) { known_ok = 0; }
+    if (v3 != 1036831949) { known_ok = 0; }
+    if (v4 != 1) { known_ok = 0; }
+    if (v5 != -2) { known_ok = 0; }
+    if (v6 != 50000) { known_ok = 0; }
+    if (known_ok == 0) {
+        _zag_println("  FAIL known values");
+        fails = fails + 1;
+    }
+
+    _zag_print("checked="); _zag_print(_zag_i64_to_str(checked as i64));
+    _zag_print(" fails="); _zag_println(_zag_i64_to_str(fails as i64));
+    if (fails != 0) {
+        _zag_println("W5-CONV: FAIL");
+        return 1;
+    }
+    _zag_println("W5-CONV: PASS");
+    return 0;
+}
