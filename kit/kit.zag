@@ -1092,16 +1092,17 @@ fn k_rail(ui: *Ui, sel: i32, badge_tab: i32, machine_ok: i32) void {
 // ========================================================= small parts ==
 // status pill (non-interactive): dot + label, tinted
 // small status tag: square-ish, low contrast, optional status dot
+// small status tag: neutral surface, muted text; colour only in the dot
 fn k_pill(ui: *Ui, x: f64, y: f64, text: []u8, fg: i32, bg: i32, dot: i32) f64 {
     let pad: f64 = 7.0;
     let dw: f64 = 0.0;
     if (dot != 0) { dw = 10.0; }
     let w: f64 = tw(ui, ui.fm, text, TY_XS) + pad * 2.0 + dw;
     let wi: i32 = (w + 0.999) as i32;
-    k_rrect(ui, x as i32, (y as i32) + 1, wi, 20, 6, mix(bg, ui.th.s1, 700));
+    k_rrect(ui, x as i32, (y as i32) + 1, wi, 20, 6, ui.th.s2);
     if (dot != 0) { k_disc(ui, x + pad + 3.0, y + 11.0, 3.0, fg); }
-    let tc: i32 = fg;
-    if (dot != 0) { tc = ui.th.text2; }
+    let tc: i32 = ui.th.text2;
+    if (dot == 0 && (fg == ui.th.error || fg == ui.th.warning)) { tc = fg; }
     k_text(ui, ui.fm, text, x + pad + dw, mid_base(ui.fm, y + 1.0, 20.0, TY_XS), TY_XS, tc);
     return wi as f64;
 }
@@ -1289,7 +1290,7 @@ fn k_row(ui: *Ui, x: i32, y: i32, w: i32, r: *Row) i32 {
         k_text_fit(ui, ui.fm, r.title, tx, mid_base(ui.fm, cy - 10.0, 20.0, TY_BASE + 1), TY_BASE + 1, t1, maxw);
     }
     if (r.progress >= 0) {
-        let pc: i32 = ui.th.accent;
+        let pc: i32 = ui.th.text2;
         if (r.status >= 0 && r.status != ui.th.success) { pc = ui.th.text3; }
         k_progress(ui, tx as i32, y + h - 13, x + w - 16 - (tx as i32), r.progress, pc);
     }

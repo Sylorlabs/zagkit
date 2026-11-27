@@ -76,8 +76,20 @@ k_tabbar(ui, sel, badge_tab);  k_rail(ui, sel, badge_tab, ok);
 | Paint | `k_rect`, `k_rrect`, `k_rrect4`, `k_rstroke`, `k_ring`, `k_hair`, `k_disc`, `k_shadow`, `k_box`, `k_grad_rrect` |
 | Clip | `ui_clip_get` / `ui_clip(x,y,w,h)` / `ui_clip_set` |
 
+## Look (v0.3: quiet neutral)
+
+- The default theme is `theme_graphite()` (dark) or `theme_paper()` (light): neutral greys plus one periwinkle accent (`ACCENT_PERIWINKLE`).
+- Components are deliberately quiet:
+  - `k_section` draws flat rows with hairlines, not cards.
+  - Row icons are plain; there are no coloured tiles.
+  - Badges and status tags are neutral, and colour lives only in status dots.
+  - The tab bar has no highlight pill; the selected tab is full-strength text.
+- Use the accent for the single primary action and for selection.
+- `ui_tab_arg(ui, slot, value)` maps tab slots to app screen ids, so you can show a subset of screens as tabs.
+
 ## Themes and tokens
 
+- `theme_make(preset, accent)` covers 11 presets (Graphite and Paper plus 9 legacy ones).
 - `theme_for(preset)` covers 9 presets (kintsugi, light, midnight, nord, dracula, catppuccin, gruvbox, tokyo, solarized). `accent_main(i)` returns accent colours.
 - Spacing: `SP_*`. Radius: `R_SM..R_FULL`. Type sizes: `TY_*`. `TOUCH_MIN = 44`. Breakpoints: `bp_class`, `uses_rail`.
 
