@@ -1,7 +1,7 @@
 // ============================================================================
 //  kit/assets.zag — image + icon assets as a first-class kit feature.
 //
-//  An app registers PNG files once (asset_add) and draws them by id:
+//  An app registers PNG (or .svg) files once (asset_add) and draws them by id:
 //
 //      let LOGO: i32 = asset_add(ui.assets, "assets/logo.png");
 //      k_image(ui, LOGO, x, y, 34, 34, FIT_CONTAIN);
@@ -20,6 +20,10 @@
 const FIT_FILL: i32 = 0;      // stretch to the rect
 const FIT_CONTAIN: i32 = 1;   // keep aspect, letterbox inside the rect
 const FIT_COVER: i32 = 2;     // keep aspect, fill the rect (cropped by clip)
+
+// intrinsic raster size of a registered .svg (longer side, px). Draws scale
+// this copy like any PNG, so it is sized for ~48pt at 3x without upscaling.
+const SVG_ASSET_PX: i32 = 160;
 
 const AS_UNLOADED: i32 = 0;
 const AS_OK: i32 = 1;
@@ -96,7 +100,11 @@ fn asset_img(am: *Assets, id: i32) *PngImg {
     if (id < 0 || id >= am.n) { return &am.bad; }
     let ap: *Asset = &am.a[id];
     if (ap.state == AS_UNLOADED) {
-        ap.img = png_decode_file(asset_full_path(am, ap.path));
+        if (svg_is_path(ap.path) != 0) {
+            ap.img = svg_decode_file(asset_full_path(am, ap.path), SVG_ASSET_PX);
+        } else {
+            ap.img = png_decode_file(asset_full_path(am, ap.path));
+        }
         if (ap.img.err == PNG_OK) { ap.state = AS_OK; }
         else {
             ap.state = AS_FAILED;

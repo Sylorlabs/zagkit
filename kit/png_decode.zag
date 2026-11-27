@@ -10,7 +10,8 @@ struct PngImg {
     w: i32, h: i32,
     px: *u8,          // RGBA8, w*h*4 (valid only when err == PNG_OK)
     err: i32,
-    msg: []u8
+    msg: []u8,
+    mono: i32         // svg only: 1 when every painted fill was currentColor
 }
 
 const PNG_OK: i32 = 0;
@@ -25,7 +26,7 @@ const PNG_E_INFLATE: i32 = 8;
 const PNG_E_SIZE: i32 = 9;
 
 fn png_fail(code: i32, msg: []u8) PngImg {
-    return PngImg{ .w = 0, .h = 0, .px = 0 as *u8, .err = code, .msg = msg };
+    return PngImg{ .w = 0, .h = 0, .px = 0 as *u8, .err = code, .msg = msg, .mono = 0 };
 }
 
 fn rd32(b: []u8, o: i32) i32 {
@@ -203,7 +204,7 @@ fn png_decode(bytes: []u8) PngImg {
         }
         y = y + 1;
     }
-    return PngImg{ .w = w, .h = h, .px = px, .err = PNG_OK, .msg = "" };
+    return PngImg{ .w = w, .h = h, .px = px, .err = PNG_OK, .msg = "", .mono = 0 };
 }
 
 fn png_decode_file(path: []u8) PngImg {

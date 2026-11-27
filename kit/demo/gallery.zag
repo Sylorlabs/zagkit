@@ -213,6 +213,42 @@ fn gal_tabs(ui: *Ui) void {
     ui_tab(ui, 4, "Settings", IC_SETTINGS);
 }
 
+// SVG logos: registered by absolute path like any PNG asset (kit/svg.zag
+// rasterizes them once at SVG_ASSET_PX, then the asset cache scales).
+fn gal_svg_name(i: i32) []u8 {
+    if (i == 0) { return "claude-color"; }
+    if (i == 1) { return "openai"; }
+    if (i == 2) { return "gemini-color"; }
+    if (i == 3) { return "mistral-color"; }
+    if (i == 4) { return "deepseek-color"; }
+    if (i == 5) { return "meta-color"; }
+    if (i == 6) { return "huggingface-color"; }
+    if (i == 7) { return "qwen-color"; }
+    if (i == 8) { return "perplexity-color"; }
+    return "copilot-color";
+}
+
+fn gal_svg_logos(ui: *Ui, x: i32, y0: i32, cw: i32) void {
+    let dir: []u8 = "/Users/Shared/micah/Documents/koryphaios/frontend/static/provider-icons/lobehub/";
+    let y: i32 = y0;
+    y = y + gal_head(ui, x, y, "SVG LOGOS · 24 / 32 / 48 PT + TINTED MONO");
+    let card: Style = st_card(ui);
+    k_box(ui, x, y, cw, 236, card);
+    let i: i32 = 0;
+    while (i < 10) {
+        let id: i32 = asset_add(ui.assets, cat3(dir, gal_svg_name(i), ".svg"));
+        k_image(ui, id, x + 16 + i * 36, y + 16, 24, 24, FIT_CONTAIN);
+        k_image(ui, id, x + 16 + i * 41, y + 56, 32, 32, FIT_CONTAIN);
+        if (i < 5) { k_image(ui, id, x + 16 + i * 60, y + 104, 48, 48, FIT_CONTAIN); }
+        else { k_image(ui, id, x + 16 + (i - 5) * 60, y + 168, 48, 48, FIT_CONTAIN); }
+        i = i + 1;
+    }
+    let mono: i32 = asset_add(ui.assets, cat(dir, "openai.svg"));
+    k_image_tint(ui, mono, x + 340, y + 104, 48, 48, ui.th.accent);
+    k_icon_png(ui, mono, (x + 364) as f64, (y + 192) as f64, 32.0, ui.th.success);
+    return;
+}
+
 // ---------------------------------------------------------------------------
 // Styles + assets page: the "no custom code per app" surface. Every box here
 // is one k_box(Style) call; every image is a registered PNG drawn by id.
@@ -263,6 +299,8 @@ fn render_style_gallery(ui: *Ui) void {
     let cap: Style = st_grad_h(ui.th.success, ui.th.info, R_FULL);
     cap.shadow = ELEV_2;
     k_box(ui, x, y, cw, 44, cap);
+    y = y + 68;
+    gal_svg_logos(ui, x, y, cw);
     // ---- column 2: PNG assets
     let x2: i32 = x + cw + gap;
     y = y0 + 64;

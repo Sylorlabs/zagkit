@@ -1,0 +1,1528 @@
+// ============================================================================
+//  kit/svg.zag — native SVG rasterizer for logos and icons (pure Zag).
+//
+//      let img: PngImg = svg_decode(bytes, 128);        // or svg_decode_file
+//      if (img.err == PNG_OK) { ... img.px is RGBA8 straight alpha ... }
+//
+//  Subset: <svg viewBox|width/height>, <g>, <path> (M L H V C S Q T A Z, all
+//  relative forms), <circle>, <ellipse>, <rect rx ry>, <polygon>, <polyline>;
+//  fill (#rgb #rgba #rrggbb #rrggbbaa, rgb()/rgba(), CSS named colours,
+//  currentColor, none, url(#gradient)), fill-opacity, opacity, fill-rule
+//  (nonzero | evenodd), transform / gradientTransform (matrix translate scale
+//  rotate skewX skewY), style="prop:value" overrides, inheritance through
+//  groups. <linearGradient> and <radialGradient> (pad spread, focal point
+//  ignored) in userSpaceOnUse or objectBoundingBox units, stops with offset /
+//  stop-color / stop-opacity, href'd stop lists.
+//
+//  Not rendered: strokes, clip-path, mask, filter, text, <use>, images. Their
+//  subtrees (defs, clipPath, mask, filter, ...) are skipped; a clipped or
+//  filtered group draws its content unclipped / unfiltered.
+//
+//  currentColor paints black, so a monochrome logo works with k_image_tint;
+//  img.mono == 1 says every painted fill was currentColor.
+//
+//  Rasterizer: per shape, flattened edges -> SV_SS sub-scanlines per pixel row
+//  with exact horizontal span coverage, composited src-over in premultiplied
+//  f64, converted to straight-alpha RGBA8 at the end.
+//
+//  Never crashes on malformed input: structural problems return err != 0 with
+//  a msg. Bad path data renders up to the error (as browsers do).
+//
+//  Depends on PngImg (png_decode.zag) and f64_sqrt (gfx/raster.zag), which
+//  kit.zag imports first.
+// ============================================================================
+
+const SVG_E_EMPTY: i32 = 20;
+const SVG_E_PARSE: i32 = 21;
+const SVG_E_ROOT: i32 = 22;
+const SVG_E_VIEWBOX: i32 = 23;
+const SVG_E_SIZE: i32 = 24;
+const SVG_E_LIMIT: i32 = 25;
+
+const SV_SS: i32 = 5;          // sub-scanlines per pixel row
+const SV_MAXA: i32 = 128;      // attributes per element
+const SV_MAXD: i32 = 64;       // nesting depth
+const SV_MAXG: i32 = 256;      // gradients
+const SV_MAXS: i32 = 4096;     // gradient stops in total
+const SV_MAXE: i32 = 2000000;  // edges per shape
+const SV_PI: f64 = 3.141592653589793;
+
+// tag classes
+const SVT_OTHER: i32 = 0;      // unknown: subtree skipped
+const SVT_GROUP: i32 = 1;      // svg, g, a, switch
+const SVT_PATH: i32 = 2;
+const SVT_CIRCLE: i32 = 3;
+const SVT_ELLIPSE: i32 = 4;
+const SVT_RECT: i32 = 5;
+const SVT_POLYGON: i32 = 6;
+const SVT_POLYLINE: i32 = 7;
+const SVT_LINGRAD: i32 = 8;
+const SVT_RADGRAD: i32 = 9;
+const SVT_STOP: i32 = 10;
+const SVT_LINE: i32 = 11;
+
+struct SvM { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+struct SvSt {
+    fk: i32,          // 0 none, 1 colour, 2 gradient
+    frgb: i32, fa: f64, fg: i32, fcur: i32,
+    fop: f64, op: f64, rule: i32, skip: i32,
+    m: SvM
+}
+
+struct SvGr {
+    kind: i32, units: i32,        // kind: SVT_LINGRAD / SVT_RADGRAD; units 0 bbox, 1 user
+    x1: f64, y1: f64, x2: f64, y2: f64, cx: f64, cy: f64, r: f64,
+    t: SvM,
+    s0: i32, ns: i32,
+    ids: i32, ide: i32, hs: i32, he: i32
+}
+
+struct SvCtx {
+    src: []u8, n: i32,
+    w: i32, h: i32,
+    vbx: f64, vby: f64, vbw: f64, vbh: f64,
+    vs: f64, vtx: f64, vty: f64,
+    acc: *f64,
+    na: i32, ans: *i32, ane: *i32, avs: *i32, ave: *i32,
+    st: *SvSt, d: i32,
+    gr: *SvGr, ng: i32, cur_g: i32, gdep: i32,
+    so: *f64, sr: *f64, sgc: *f64, sb: *f64, sa: *f64, nst: i32,
+    ex0: *f64, ey0: *f64, ex1: *f64, ey1: *f64, edx: *f64, edr: *i32,
+    ne: i32, ecap: i32, eord: *i32, eact: *i32, xs: *f64, xd: *i32,
+    cov: *f64, lut: *f64,
+    // device bbox of the current shape's edges
+    dx0: f64, dy0: f64, dx1: f64, dy1: f64,
+    // user bbox of the current shape
+    bx0: f64, by0: f64, bx1: f64, by1: f64,
+    // user -> device for the current shape
+    dm: SvM,
+    // pen (user + device) and subpath start
+    ux: f64, uy: f64, usx: f64, usy: f64,
+    pdx: f64, pdy: f64, psx: f64, psy: f64,
+    // number scanner out-params
+    np: i32, nok: i32, npct: i32,
+    ncur: i32, noth: i32,
+    root: i32, rootc: i32,
+    err: i32, msg: []u8
+}
+
+// ------------------------------------------------------------------ math --
+fn sv_absf(v: f64) f64 { if (v < 0.0) { return -v; } return v; }
+fn sv_minf(a: f64, b: f64) f64 { if (a < b) { return a; } return b; }
+fn sv_maxf(a: f64, b: f64) f64 { if (a > b) { return a; } return b; }
+fn sv_clamp01(v: f64) f64 { if (v > 0.0) { if (v < 1.0) { return v; } return 1.0; } return 0.0; }
+
+fn sv_sin(x0: f64) f64 {
+    let two_pi: f64 = 6.283185307179586;
+    let x: f64 = x0;
+    if (x > 1000000.0 || x < -1000000.0) { return 0.0; }
+    let k: i64 = (x / two_pi) as i64;
+    x = x - (k as f64) * two_pi;
+    if (x > SV_PI) { x = x - two_pi; }
+    if (x < -SV_PI) { x = x + two_pi; }
+    if (x > SV_PI / 2.0) { x = SV_PI - x; }
+    if (x < -SV_PI / 2.0) { x = -SV_PI - x; }
+    let x2: f64 = x * x;
+    return x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 *
+        (1.0 - x2 / 110.0 * (1.0 - x2 / 156.0))))));
+}
+fn sv_cos(x: f64) f64 { return sv_sin(x + SV_PI / 2.0); }
+
+fn sv_atan(x0: f64) f64 {
+    let x: f64 = x0; let neg: i32 = 0;
+    if (x < 0.0) { x = -x; neg = 1; }
+    let inv: i32 = 0;
+    if (x > 1.0) { x = 1.0 / x; inv = 1; }
+    let r: f64 = x / (1.0 + f64_sqrt(1.0 + x * x));
+    r = r / (1.0 + f64_sqrt(1.0 + r * r));
+    let r2: f64 = r * r;
+    let t: f64 = r * (1.0 - r2 * (1.0 / 3.0 - r2 * (1.0 / 5.0 - r2 * (1.0 / 7.0 - r2 / 9.0))));
+    let res: f64 = 4.0 * t;
+    if (inv != 0) { res = SV_PI / 2.0 - res; }
+    if (neg != 0) { return -res; }
+    return res;
+}
+
+fn sv_atan2(y: f64, x: f64) f64 {
+    if (x > 0.0) { return sv_atan(y / x); }
+    if (x < 0.0) {
+        if (y >= 0.0) { return sv_atan(y / x) + SV_PI; }
+        return sv_atan(y / x) - SV_PI;
+    }
+    if (y > 0.0) { return SV_PI / 2.0; }
+    if (y < 0.0) { return -SV_PI / 2.0; }
+    return 0.0;
+}
+
+fn sv_mid() SvM { return SvM{ .a = 1.0, .b = 0.0, .c = 0.0, .d = 1.0, .e = 0.0, .f = 0.0 }; }
+fn sv_mk(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) SvM {
+    return SvM{ .a = a, .b = b, .c = c, .d = d, .e = e, .f = f };
+}
+// p.mul(q): apply q first, then p
+fn sv_mmul(p: SvM, q: SvM) SvM {
+    return SvM{ .a = p.a * q.a + p.c * q.b, .b = p.b * q.a + p.d * q.b,
+                .c = p.a * q.c + p.c * q.d, .d = p.b * q.c + p.d * q.d,
+                .e = p.a * q.e + p.c * q.f + p.e, .f = p.b * q.e + p.d * q.f + p.f };
+}
+
+// ------------------------------------------------------------- context --
+fn sv_ai(n: i32) *i32 { return (_zag_malloc(n * @sizeOf[i32]() + 64) as *i32); }
+fn sv_af(n: i32) *f64 { return (_zag_malloc(n * @sizeOf[f64]() + 64) as *f64); }
+
+fn sv_new(bytes: []u8) *SvCtx {
+    let c: *SvCtx = (_zag_malloc(@sizeOf[SvCtx]() + 64) as *SvCtx);
+    c.src = bytes; c.n = bytes.len;
+    c.w = 0; c.h = 0;
+    c.vbx = 0.0; c.vby = 0.0; c.vbw = 0.0; c.vbh = 0.0;
+    c.vs = 1.0; c.vtx = 0.0; c.vty = 0.0;
+    c.acc = 0 as *f64;
+    c.na = 0;
+    c.ans = sv_ai(SV_MAXA); c.ane = sv_ai(SV_MAXA); c.avs = sv_ai(SV_MAXA); c.ave = sv_ai(SV_MAXA);
+    c.st = (_zag_malloc(@sizeOf[SvSt]() * (SV_MAXD + 2) + 64) as *SvSt);
+    c.d = 0;
+    c.gr = (_zag_malloc(@sizeOf[SvGr]() * SV_MAXG + 64) as *SvGr);
+    c.ng = 0; c.cur_g = -1; c.gdep = -1;
+    c.so = sv_af(SV_MAXS); c.sr = sv_af(SV_MAXS); c.sgc = sv_af(SV_MAXS);
+    c.sb = sv_af(SV_MAXS); c.sa = sv_af(SV_MAXS); c.nst = 0;
+    c.ecap = 1024; c.ne = 0;
+    c.ex0 = sv_af(c.ecap); c.ey0 = sv_af(c.ecap); c.ex1 = sv_af(c.ecap); c.ey1 = sv_af(c.ecap);
+    c.edx = sv_af(c.ecap); c.edr = sv_ai(c.ecap);
+    c.eord = sv_ai(c.ecap); c.eact = sv_ai(c.ecap); c.xs = sv_af(c.ecap); c.xd = sv_ai(c.ecap);
+    c.cov = 0 as *f64;
+    c.lut = sv_af(256 * 4);
+    c.np = 0; c.nok = 0; c.npct = 0;
+    c.ncur = 0; c.noth = 0; c.root = 0; c.rootc = 0;
+    c.err = 0; c.msg = "";
+    c.dm = sv_mid();
+    return c;
+}
+
+fn sv_free(c: *SvCtx) void {
+    _zag_free(c.ex0 as *i8); _zag_free(c.ey0 as *i8); _zag_free(c.ex1 as *i8);
+    _zag_free(c.ey1 as *i8); _zag_free(c.edx as *i8); _zag_free(c.edr as *i8);
+    _zag_free(c.eord as *i8); _zag_free(c.eact as *i8); _zag_free(c.xs as *i8);
+    _zag_free(c.xd as *i8);
+    if (c.acc != 0 as *f64) { _zag_free(c.acc as *i8); }
+    if (c.cov != 0 as *f64) { _zag_free(c.cov as *i8); }
+    return;
+}
+
+fn sv_seterr(c: *SvCtx, code: i32, msg: []u8) void {
+    if (c.err == 0) { c.err = code; c.msg = msg; }
+    return;
+}
+
+// ------------------------------------------------------------- scanning --
+fn sv_ws(ch: i32) i32 {
+    if (ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12) { return 1; }
+    return 0;
+}
+fn sv_lower(ch: i32) i32 { if (ch >= 65 && ch <= 90) { return ch + 32; } return ch; }
+
+// src[a..b) equals lit (case-sensitive)
+fn sv_eq(c: *SvCtx, a: i32, b: i32, lit: []u8) i32 {
+    if (b - a != lit.len) { return 0; }
+    let k: i32 = 0;
+    while (k < lit.len) {
+        if ((c.src[a + k] as i32) != (lit[k] as i32)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+fn sv_ieq(c: *SvCtx, a: i32, b: i32, lit: []u8) i32 {
+    if (b - a != lit.len) { return 0; }
+    let k: i32 = 0;
+    while (k < lit.len) {
+        if (sv_lower(c.src[a + k] as i32) != sv_lower(lit[k] as i32)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+// src at i starts with lit
+fn sv_at(c: *SvCtx, i: i32, lit: []u8) i32 {
+    if (i + lit.len > c.n) { return 0; }
+    return sv_eq(c, i, i + lit.len, lit);
+}
+fn sv_rangeeq(c: *SvCtx, a0: i32, a1: i32, b0: i32, b1: i32) i32 {
+    if (a1 - a0 != b1 - b0) { return 0; }
+    let k: i32 = 0;
+    while (k < a1 - a0) {
+        if ((c.src[a0 + k] as i32) != (c.src[b0 + k] as i32)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+fn sv_findc(c: *SvCtx, i: i32, ch: i32) i32 {
+    let k: i32 = i;
+    while (k < c.n) { if ((c.src[k] as i32) == ch) { return k; } k = k + 1; }
+    return -1;
+}
+fn sv_find(c: *SvCtx, i: i32, lit: []u8) i32 {
+    let k: i32 = i;
+    while (k + lit.len <= c.n) { if (sv_at(c, k, lit) != 0) { return k; } k = k + 1; }
+    return -1;
+}
+
+// number at i (skipping whitespace and commas) before e. Sets c.np, c.nok,
+// c.npct (a trailing '%' was consumed).
+fn sv_num(c: *SvCtx, i0: i32, e: i32) f64 {
+    let i: i32 = i0;
+    c.nok = 0; c.npct = 0;
+    while (i < e && (sv_ws(c.src[i] as i32) != 0 || (c.src[i] as i32) == 44)) { i = i + 1; }
+    let neg: i32 = 0;
+    if (i < e && ((c.src[i] as i32) == 45 || (c.src[i] as i32) == 43)) {
+        if ((c.src[i] as i32) == 45) { neg = 1; }
+        i = i + 1;
+    }
+    let v: f64 = 0.0; let nd: i32 = 0;
+    while (i < e && (c.src[i] as i32) >= 48 && (c.src[i] as i32) <= 57) {
+        v = v * 10.0 + ((c.src[i] as i32) - 48) as f64; nd = nd + 1; i = i + 1;
+    }
+    if (i < e && (c.src[i] as i32) == 46) {
+        i = i + 1;
+        let sc: f64 = 0.1;
+        while (i < e && (c.src[i] as i32) >= 48 && (c.src[i] as i32) <= 57) {
+            v = v + ((c.src[i] as i32) - 48) as f64 * sc; sc = sc * 0.1; nd = nd + 1; i = i + 1;
+        }
+    }
+    if (nd == 0) { c.np = i0; return 0.0; }
+    if (i < e && ((c.src[i] as i32) == 101 || (c.src[i] as i32) == 69)) {
+        let j: i32 = i + 1; let eneg: i32 = 0;
+        if (j < e && ((c.src[j] as i32) == 45 || (c.src[j] as i32) == 43)) {
+            if ((c.src[j] as i32) == 45) { eneg = 1; }
+            j = j + 1;
+        }
+        if (j < e && (c.src[j] as i32) >= 48 && (c.src[j] as i32) <= 57) {
+            let ex: i32 = 0;
+            while (j < e && (c.src[j] as i32) >= 48 && (c.src[j] as i32) <= 57) {
+                if (ex < 1000) { ex = ex * 10 + ((c.src[j] as i32) - 48); }
+                j = j + 1;
+            }
+            if (ex > 300) { ex = 300; }
+            let k: i32 = 0;
+            while (k < ex) { if (eneg != 0) { v = v / 10.0; } else { v = v * 10.0; } k = k + 1; }
+            i = j;
+        }
+    }
+    if (i < e && (c.src[i] as i32) == 37) { c.npct = 1; i = i + 1; }
+    c.np = i; c.nok = 1;
+    if (neg != 0) { return -v; }
+    return v;
+}
+
+// arc flag: a single 0 / 1 (flags may run together: "a1 1 0 01.5.5")
+fn sv_flag(c: *SvCtx, i0: i32, e: i32) i32 {
+    let i: i32 = i0;
+    c.nok = 0;
+    while (i < e && (sv_ws(c.src[i] as i32) != 0 || (c.src[i] as i32) == 44)) { i = i + 1; }
+    if (i < e && ((c.src[i] as i32) == 48 || (c.src[i] as i32) == 49)) {
+        c.nok = 1; c.np = i + 1;
+        return (c.src[i] as i32) - 48;
+    }
+    c.np = i0;
+    return 0;
+}
+
+// --------------------------------------------------------- attributes --
+fn sv_addattr(c: *SvCtx, a0: i32, a1: i32, v0: i32, v1: i32) void {
+    if (c.na >= SV_MAXA) { return; }
+    c.ans[c.na] = a0; c.ane[c.na] = a1; c.avs[c.na] = v0; c.ave[c.na] = v1;
+    c.na = c.na + 1;
+    return;
+}
+
+// style="a:b; c:d" -> pseudo attributes appended after the real ones (so they
+// win the backwards lookup, like CSS over presentation attributes)
+fn sv_style(c: *SvCtx, v0: i32, v1: i32) void {
+    let i: i32 = v0;
+    while (i < v1) {
+        while (i < v1 && (sv_ws(c.src[i] as i32) != 0 || (c.src[i] as i32) == 59)) { i = i + 1; }
+        let ks: i32 = i;
+        while (i < v1 && (c.src[i] as i32) != 58 && (c.src[i] as i32) != 59) { i = i + 1; }
+        let ke: i32 = i;
+        while (ke > ks && sv_ws(c.src[ke - 1] as i32) != 0) { ke = ke - 1; }
+        if (i >= v1 || (c.src[i] as i32) != 58) { continue; }
+        i = i + 1;
+        while (i < v1 && sv_ws(c.src[i] as i32) != 0) { i = i + 1; }
+        let vs: i32 = i;
+        while (i < v1 && (c.src[i] as i32) != 59) { i = i + 1; }
+        let ve: i32 = i;
+        while (ve > vs && sv_ws(c.src[ve - 1] as i32) != 0) { ve = ve - 1; }
+        if (ke > ks) { sv_addattr(c, ks, ke, vs, ve); }
+    }
+    return;
+}
+
+// index of the last attribute called `name`, or -1
+fn sv_attr(c: *SvCtx, name: []u8) i32 {
+    let k: i32 = c.na - 1;
+    while (k >= 0) {
+        if (sv_eq(c, c.ans[k], c.ane[k], name) != 0) { return k; }
+        k = k - 1;
+    }
+    return -1;
+}
+
+fn sv_attr_num(c: *SvCtx, name: []u8, dflt: f64) f64 {
+    let k: i32 = sv_attr(c, name);
+    if (k < 0) { return dflt; }
+    let v: f64 = sv_num(c, c.avs[k], c.ave[k]);
+    if (c.nok == 0) { return dflt; }
+    if (c.npct != 0) { return v / 100.0; }
+    return v;
+}
+
+// value equal to lit (whitespace-trimmed)?
+fn sv_attr_is(c: *SvCtx, k: i32, lit: []u8) i32 {
+    let a: i32 = c.avs[k]; let b: i32 = c.ave[k];
+    while (a < b && sv_ws(c.src[a] as i32) != 0) { a = a + 1; }
+    while (b > a && sv_ws(c.src[b - 1] as i32) != 0) { b = b - 1; }
+    return sv_eq(c, a, b, lit);
+}
+
+// ------------------------------------------------------------- colours --
+fn sv_hexv(ch: i32) i32 {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 97 && ch <= 102) { return ch - 87; }
+    if (ch >= 65 && ch <= 70) { return ch - 55; }
+    return -1;
+}
+
+fn sv_named(c: *SvCtx, a: i32, b: i32) i32 {
+    if (sv_ieq(c, a, b, "black") != 0) { return 0x000000; }
+    if (sv_ieq(c, a, b, "white") != 0) { return 0xFFFFFF; }
+    if (sv_ieq(c, a, b, "red") != 0) { return 0xFF0000; }
+    if (sv_ieq(c, a, b, "green") != 0) { return 0x008000; }
+    if (sv_ieq(c, a, b, "blue") != 0) { return 0x0000FF; }
+    if (sv_ieq(c, a, b, "yellow") != 0) { return 0xFFFF00; }
+    if (sv_ieq(c, a, b, "gold") != 0) { return 0xFFD700; }
+    if (sv_ieq(c, a, b, "orange") != 0) { return 0xFFA500; }
+    if (sv_ieq(c, a, b, "darkorange") != 0) { return 0xFF8C00; }
+    if (sv_ieq(c, a, b, "orangered") != 0) { return 0xFF4500; }
+    if (sv_ieq(c, a, b, "purple") != 0) { return 0x800080; }
+    if (sv_ieq(c, a, b, "gray") != 0 || sv_ieq(c, a, b, "grey") != 0) { return 0x808080; }
+    if (sv_ieq(c, a, b, "darkgray") != 0 || sv_ieq(c, a, b, "darkgrey") != 0) { return 0xA9A9A9; }
+    if (sv_ieq(c, a, b, "lightgray") != 0 || sv_ieq(c, a, b, "lightgrey") != 0) { return 0xD3D3D3; }
+    if (sv_ieq(c, a, b, "silver") != 0) { return 0xC0C0C0; }
+    if (sv_ieq(c, a, b, "navy") != 0) { return 0x000080; }
+    if (sv_ieq(c, a, b, "teal") != 0) { return 0x008080; }
+    if (sv_ieq(c, a, b, "lime") != 0) { return 0x00FF00; }
+    if (sv_ieq(c, a, b, "aqua") != 0 || sv_ieq(c, a, b, "cyan") != 0) { return 0x00FFFF; }
+    if (sv_ieq(c, a, b, "fuchsia") != 0 || sv_ieq(c, a, b, "magenta") != 0) { return 0xFF00FF; }
+    if (sv_ieq(c, a, b, "maroon") != 0) { return 0x800000; }
+    if (sv_ieq(c, a, b, "olive") != 0) { return 0x808000; }
+    if (sv_ieq(c, a, b, "pink") != 0) { return 0xFFC0CB; }
+    if (sv_ieq(c, a, b, "hotpink") != 0) { return 0xFF69B4; }
+    if (sv_ieq(c, a, b, "brown") != 0) { return 0xA52A2A; }
+    if (sv_ieq(c, a, b, "indigo") != 0) { return 0x4B0082; }
+    if (sv_ieq(c, a, b, "violet") != 0) { return 0xEE82EE; }
+    if (sv_ieq(c, a, b, "crimson") != 0) { return 0xDC143C; }
+    if (sv_ieq(c, a, b, "coral") != 0) { return 0xFF7F50; }
+    if (sv_ieq(c, a, b, "tomato") != 0) { return 0xFF6347; }
+    if (sv_ieq(c, a, b, "salmon") != 0) { return 0xFA8072; }
+    if (sv_ieq(c, a, b, "khaki") != 0) { return 0xF0E68C; }
+    if (sv_ieq(c, a, b, "turquoise") != 0) { return 0x40E0D0; }
+    if (sv_ieq(c, a, b, "skyblue") != 0) { return 0x87CEEB; }
+    if (sv_ieq(c, a, b, "deepskyblue") != 0) { return 0x00BFFF; }
+    if (sv_ieq(c, a, b, "dodgerblue") != 0) { return 0x1E90FF; }
+    if (sv_ieq(c, a, b, "royalblue") != 0) { return 0x4169E1; }
+    if (sv_ieq(c, a, b, "steelblue") != 0) { return 0x4682B4; }
+    if (sv_ieq(c, a, b, "slategray") != 0 || sv_ieq(c, a, b, "slategrey") != 0) { return 0x708090; }
+    if (sv_ieq(c, a, b, "whitesmoke") != 0) { return 0xF5F5F5; }
+    return -1;
+}
+
+// parse a colour in src[a..b). Writes c.np = rgb, returns alpha (0..1) or -1.0
+fn sv_color(c: *SvCtx, a0: i32, b0: i32) f64 {
+    let a: i32 = a0; let b: i32 = b0;
+    while (a < b && sv_ws(c.src[a] as i32) != 0) { a = a + 1; }
+    while (b > a && sv_ws(c.src[b - 1] as i32) != 0) { b = b - 1; }
+    if (a >= b) { return -1.0; }
+    if ((c.src[a] as i32) == 35) {
+        let nh: i32 = b - a - 1;
+        let k: i32 = 0;
+        while (k < nh) { if (sv_hexv(c.src[a + 1 + k] as i32) < 0) { return -1.0; } k = k + 1; }
+        if (nh == 3 || nh == 4) {
+            let r: i32 = sv_hexv(c.src[a + 1] as i32) * 17;
+            let g: i32 = sv_hexv(c.src[a + 2] as i32) * 17;
+            let bl: i32 = sv_hexv(c.src[a + 3] as i32) * 17;
+            c.np = (r << 16) | (g << 8) | bl;
+            if (nh == 4) { return (sv_hexv(c.src[a + 4] as i32) * 17) as f64 / 255.0; }
+            return 1.0;
+        }
+        if (nh == 6 || nh == 8) {
+            let v: i32 = 0;
+            k = 0;
+            while (k < 6) { v = (v << 4) | sv_hexv(c.src[a + 1 + k] as i32); k = k + 1; }
+            c.np = v;
+            if (nh == 8) {
+                return (sv_hexv(c.src[a + 7] as i32) * 16 + sv_hexv(c.src[a + 8] as i32)) as f64 / 255.0;
+            }
+            return 1.0;
+        }
+        return -1.0;
+    }
+    if (sv_at(c, a, "rgb(") != 0 || sv_at(c, a, "rgba(") != 0) {
+        let i: i32 = sv_findc(c, a, 40) + 1;
+        let ch: *f64 = sv_af(4);
+        ch[3] = 1.0;
+        let k: i32 = 0;
+        while (k < 4) {
+            while (i < b && ((c.src[i] as i32) == 47 || sv_ws(c.src[i] as i32) != 0)) { i = i + 1; }
+            let v: f64 = sv_num(c, i, b);
+            if (c.nok == 0) { k = 4; }
+            else {
+                if (k < 3) {
+                    if (c.npct != 0) { v = v * 2.55; }
+                    ch[k] = sv_maxf(0.0, sv_minf(255.0, v));
+                } else {
+                    if (c.npct != 0) { v = v / 100.0; }
+                    ch[3] = sv_clamp01(v);
+                }
+                i = c.np;
+                k = k + 1;
+            }
+        }
+        let rr: i32 = (ch[0] + 0.5) as i32; let gg: i32 = (ch[1] + 0.5) as i32; let bb: i32 = (ch[2] + 0.5) as i32;
+        let al: f64 = ch[3];
+        _zag_free(ch as *i8);
+        c.np = (rr << 16) | (gg << 8) | bb;
+        return al;
+    }
+    if (sv_ieq(c, a, b, "transparent") != 0) { c.np = 0; return 0.0; }
+    let nv: i32 = sv_named(c, a, b);
+    if (nv < 0) { return -1.0; }
+    c.np = nv;
+    return 1.0;
+}
+
+// ---------------------------------------------------------- transforms --
+fn sv_xform(c: *SvCtx, a: i32, b: i32, m0: SvM) SvM {
+    let m: SvM = m0;
+    let i: i32 = a;
+    let v: *f64 = sv_af(6);
+    while (i < b) {
+        while (i < b && (sv_ws(c.src[i] as i32) != 0 || (c.src[i] as i32) == 44)) { i = i + 1; }
+        if (i >= b) { break; }
+        let ns: i32 = i;
+        while (i < b && sv_lower(c.src[i] as i32) >= 97 && sv_lower(c.src[i] as i32) <= 122) { i = i + 1; }
+        let ne: i32 = i;
+        while (i < b && sv_ws(c.src[i] as i32) != 0) { i = i + 1; }
+        if (ne == ns || i >= b || (c.src[i] as i32) != 40) { break; }
+        i = i + 1;
+        let nv: i32 = 0;
+        while (nv < 6) {
+            let x: f64 = sv_num(c, i, b);
+            if (c.nok == 0) { break; }
+            v[nv] = x; nv = nv + 1; i = c.np;
+        }
+        while (i < b && sv_ws(c.src[i] as i32) != 0) { i = i + 1; }
+        if (i >= b || (c.src[i] as i32) != 41) { break; }
+        i = i + 1;
+        let f: SvM = sv_mid();
+        if (sv_eq(c, ns, ne, "matrix") != 0 && nv == 6) {
+            f = sv_mk(v[0], v[1], v[2], v[3], v[4], v[5]);
+        } else if (sv_eq(c, ns, ne, "translate") != 0 && nv >= 1) {
+            let ty: f64 = 0.0;
+            if (nv >= 2) { ty = v[1]; }
+            f = sv_mk(1.0, 0.0, 0.0, 1.0, v[0], ty);
+        } else if (sv_eq(c, ns, ne, "scale") != 0 && nv >= 1) {
+            let sy: f64 = v[0];
+            if (nv >= 2) { sy = v[1]; }
+            f = sv_mk(v[0], 0.0, 0.0, sy, 0.0, 0.0);
+        } else if (sv_eq(c, ns, ne, "rotate") != 0 && nv >= 1) {
+            let an: f64 = v[0] * SV_PI / 180.0;
+            let cs: f64 = sv_cos(an); let sn: f64 = sv_sin(an);
+            f = sv_mk(cs, sn, -sn, cs, 0.0, 0.0);
+            if (nv >= 3) {
+                f = sv_mmul(sv_mk(1.0, 0.0, 0.0, 1.0, v[1], v[2]),
+                            sv_mmul(f, sv_mk(1.0, 0.0, 0.0, 1.0, -v[1], -v[2])));
+            }
+        } else if (sv_eq(c, ns, ne, "skewX") != 0 && nv >= 1) {
+            let an2: f64 = v[0] * SV_PI / 180.0;
+            f = sv_mk(1.0, 0.0, sv_sin(an2) / sv_cos(an2), 1.0, 0.0, 0.0);
+        } else if (sv_eq(c, ns, ne, "skewY") != 0 && nv >= 1) {
+            let an3: f64 = v[0] * SV_PI / 180.0;
+            f = sv_mk(1.0, sv_sin(an3) / sv_cos(an3), 0.0, 1.0, 0.0, 0.0);
+        }
+        m = sv_mmul(m, f);
+    }
+    _zag_free(v as *i8);
+    return m;
+}
+
+// ----------------------------------------------------------- gradients --
+fn sv_grad_find(c: *SvCtx, a: i32, b: i32) i32 {
+    let k: i32 = 0;
+    while (k < c.ng) {
+        if (sv_rangeeq(c, c.gr[k].ids, c.gr[k].ide, a, b) != 0) { return k; }
+        k = k + 1;
+    }
+    return -1;
+}
+
+// gradient whose stops apply to g (follows href up to 8 levels), or -1
+fn sv_grad_stops(c: *SvCtx, g0: i32) i32 {
+    let g: i32 = g0;
+    let hop: i32 = 0;
+    while (g >= 0 && hop < 8) {
+        if (c.gr[g].ns > 0) { return g; }
+        if (c.gr[g].he <= c.gr[g].hs) { return -1; }
+        g = sv_grad_find(c, c.gr[g].hs, c.gr[g].he);
+        hop = hop + 1;
+    }
+    return -1;
+}
+
+// a gradient coordinate: % or fraction in bbox units, user units otherwise
+fn sv_glen(c: *SvCtx, name: []u8, dflt: f64, units: i32, len: f64) f64 {
+    let k: i32 = sv_attr(c, name);
+    if (k < 0) {
+        if (units == 1) { return dflt * len; }
+        return dflt;
+    }
+    let v: f64 = sv_num(c, c.avs[k], c.ave[k]);
+    if (c.nok == 0) {
+        if (units == 1) { return dflt * len; }
+        return dflt;
+    }
+    if (c.npct != 0) {
+        v = v / 100.0;
+        if (units == 1) { return v * len; }
+    }
+    return v;
+}
+
+fn sv_grad_begin(c: *SvCtx, kind: i32) void {
+    if (c.ng >= SV_MAXG) { c.cur_g = -1; return; }
+    let g: *SvGr = &c.gr[c.ng];
+    g.kind = kind; g.units = 0;
+    let ku: i32 = sv_attr(c, "gradientUnits");
+    if (ku >= 0 && sv_attr_is(c, ku, "userSpaceOnUse") != 0) { g.units = 1; }
+    let rl: f64 = f64_sqrt((c.vbw * c.vbw + c.vbh * c.vbh) / 2.0);
+    g.x1 = sv_glen(c, "x1", 0.0, g.units, c.vbw);
+    g.y1 = sv_glen(c, "y1", 0.0, g.units, c.vbh);
+    g.x2 = sv_glen(c, "x2", 1.0, g.units, c.vbw);
+    g.y2 = sv_glen(c, "y2", 0.0, g.units, c.vbh);
+    g.cx = sv_glen(c, "cx", 0.5, g.units, c.vbw);
+    g.cy = sv_glen(c, "cy", 0.5, g.units, c.vbh);
+    g.r = sv_glen(c, "r", 0.5, g.units, rl);
+    g.t = sv_mid();
+    let kt: i32 = sv_attr(c, "gradientTransform");
+    if (kt >= 0) { g.t = sv_xform(c, c.avs[kt], c.ave[kt], sv_mid()); }
+    g.s0 = c.nst; g.ns = 0;
+    g.ids = 0; g.ide = 0; g.hs = 0; g.he = 0;
+    let ki: i32 = sv_attr(c, "id");
+    if (ki >= 0) { g.ids = c.avs[ki]; g.ide = c.ave[ki]; }
+    let kh: i32 = sv_attr(c, "href");
+    if (kh < 0) { kh = sv_attr(c, "xlink:href"); }
+    if (kh >= 0 && c.ave[kh] > c.avs[kh] && (c.src[c.avs[kh]] as i32) == 35) {
+        g.hs = c.avs[kh] + 1; g.he = c.ave[kh];
+    }
+    c.cur_g = c.ng;
+    c.ng = c.ng + 1;
+    return;
+}
+
+fn sv_stop(c: *SvCtx) void {
+    if (c.cur_g < 0 || c.nst >= SV_MAXS) { return; }
+    let g: *SvGr = &c.gr[c.cur_g];
+    if (g.s0 + g.ns != c.nst) { return; }   // stops must be contiguous
+    let off: f64 = sv_clamp01(sv_attr_num(c, "offset", 0.0));
+    if (g.ns > 0 && off < c.so[c.nst - 1]) { off = c.so[c.nst - 1]; }
+    let rgb: i32 = 0; let al: f64 = 1.0;
+    let kc: i32 = sv_attr(c, "stop-color");
+    if (kc >= 0) {
+        let ca: f64 = sv_color(c, c.avs[kc], c.ave[kc]);
+        if (ca >= 0.0) { rgb = c.np; al = ca; }
+    }
+    al = al * sv_clamp01(sv_attr_num(c, "stop-opacity", 1.0));
+    c.so[c.nst] = off;
+    c.sr[c.nst] = ((rgb >> 16) & 255) as f64 / 255.0;
+    c.sgc[c.nst] = ((rgb >> 8) & 255) as f64 / 255.0;
+    c.sb[c.nst] = (rgb & 255) as f64 / 255.0;
+    c.sa[c.nst] = al;
+    c.nst = c.nst + 1;
+    g.ns = g.ns + 1;
+    return;
+}
+
+// premultiplied 256-entry ramp for stops [s0, s0+ns) scaled by `mul`
+fn sv_lut(c: *SvCtx, s0: i32, ns: i32, mul: f64) void {
+    let i: i32 = 0;
+    let k: i32 = 0;
+    while (i < 256) {
+        let t: f64 = (i as f64) / 255.0;
+        while (k < ns - 1 && c.so[s0 + k + 1] < t) { k = k + 1; }
+        let r: f64 = 0.0; let g: f64 = 0.0; let b: f64 = 0.0; let a: f64 = 0.0;
+        let p: i32 = s0 + k;
+        if (ns == 1 || t <= c.so[s0]) { p = s0; }
+        if (ns > 1 && t > c.so[s0] && k < ns - 1 && t <= c.so[s0 + ns - 1]) {
+            let q: i32 = p + 1;
+            let span: f64 = c.so[q] - c.so[p];
+            let u: f64 = 0.0;
+            if (span > 0.0) { u = sv_clamp01((t - c.so[p]) / span); }
+            let a0: f64 = c.sa[p]; let a1: f64 = c.sa[q];
+            r = c.sr[p] * a0 * (1.0 - u) + c.sr[q] * a1 * u;
+            g = c.sgc[p] * a0 * (1.0 - u) + c.sgc[q] * a1 * u;
+            b = c.sb[p] * a0 * (1.0 - u) + c.sb[q] * a1 * u;
+            a = a0 * (1.0 - u) + a1 * u;
+        } else {
+            if (ns > 1 && t > c.so[s0 + ns - 1]) { p = s0 + ns - 1; }
+            a = c.sa[p];
+            r = c.sr[p] * a; g = c.sgc[p] * a; b = c.sb[p] * a;
+        }
+        c.lut[i * 4] = r * mul; c.lut[i * 4 + 1] = g * mul;
+        c.lut[i * 4 + 2] = b * mul; c.lut[i * 4 + 3] = a * mul;
+        i = i + 1;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------- edges --
+fn sv_growf(p: *f64, n: i32, cap: i32) *f64 {
+    let q: *f64 = sv_af(cap);
+    let k: i32 = 0;
+    while (k < n) { q[k] = p[k]; k = k + 1; }
+    _zag_free(p as *i8);
+    return q;
+}
+fn sv_growi(p: *i32, n: i32, cap: i32) *i32 {
+    let q: *i32 = sv_ai(cap);
+    let k: i32 = 0;
+    while (k < n) { q[k] = p[k]; k = k + 1; }
+    _zag_free(p as *i8);
+    return q;
+}
+
+fn sv_sane(v: f64) f64 {
+    if (v > -10000000.0 && v < 10000000.0) { return v; }
+    if (v >= 10000000.0) { return 10000000.0; }
+    if (v <= -10000000.0) { return -10000000.0; }
+    return 0.0;   // NaN
+}
+
+fn sv_edge(c: *SvCtx, x0a: f64, y0a: f64, x1a: f64, y1a: f64) void {
+    let x0: f64 = sv_sane(x0a); let y0: f64 = sv_sane(y0a);
+    let x1: f64 = sv_sane(x1a); let y1: f64 = sv_sane(y1a);
+    if (y0 == y1) { return; }
+    if (c.ne >= c.ecap) {
+        if (c.ecap >= SV_MAXE) { sv_seterr(c, SVG_E_LIMIT, "svg: too many edges"); return; }
+        let nc: i32 = c.ecap * 2;
+        c.ex0 = sv_growf(c.ex0, c.ne, nc); c.ey0 = sv_growf(c.ey0, c.ne, nc);
+        c.ex1 = sv_growf(c.ex1, c.ne, nc); c.ey1 = sv_growf(c.ey1, c.ne, nc);
+        c.edx = sv_growf(c.edx, c.ne, nc); c.edr = sv_growi(c.edr, c.ne, nc);
+        _zag_free(c.eord as *i8); _zag_free(c.eact as *i8);
+        _zag_free(c.xs as *i8); _zag_free(c.xd as *i8);
+        c.eord = sv_ai(nc); c.eact = sv_ai(nc); c.xs = sv_af(nc); c.xd = sv_ai(nc);
+        c.ecap = nc;
+    }
+    let k: i32 = c.ne;
+    if (y0 < y1) {
+        c.ex0[k] = x0; c.ey0[k] = y0; c.ex1[k] = x1; c.ey1[k] = y1; c.edr[k] = 1;
+    } else {
+        c.ex0[k] = x1; c.ey0[k] = y1; c.ex1[k] = x0; c.ey1[k] = y0; c.edr[k] = -1;
+    }
+    c.edx[k] = (c.ex1[k] - c.ex0[k]) / (c.ey1[k] - c.ey0[k]);
+    if (c.ey0[k] < c.dy0) { c.dy0 = c.ey0[k]; }
+    if (c.ey1[k] > c.dy1) { c.dy1 = c.ey1[k]; }
+    let xl: f64 = sv_minf(x0, x1); let xh: f64 = sv_maxf(x0, x1);
+    if (xl < c.dx0) { c.dx0 = xl; }
+    if (xh > c.dx1) { c.dx1 = xh; }
+    c.ne = k + 1;
+    return;
+}
+
+// --------------------------------------------------------------- pens --
+fn sv_devx(c: *SvCtx, x: f64, y: f64) f64 { return c.dm.a * x + c.dm.c * y + c.dm.e; }
+fn sv_devy(c: *SvCtx, x: f64, y: f64) f64 { return c.dm.b * x + c.dm.d * y + c.dm.f; }
+
+fn sv_bbox(c: *SvCtx, x: f64, y: f64) void {
+    if (x < c.bx0) { c.bx0 = x; }
+    if (x > c.bx1) { c.bx1 = x; }
+    if (y < c.by0) { c.by0 = y; }
+    if (y > c.by1) { c.by1 = y; }
+    return;
+}
+
+// flattened point: edge from the device pen to (x, y)
+fn sv_pt(c: *SvCtx, x: f64, y: f64) void {
+    sv_bbox(c, x, y);
+    let dx: f64 = sv_devx(c, x, y); let dy: f64 = sv_devy(c, x, y);
+    sv_edge(c, c.pdx, c.pdy, dx, dy);
+    c.pdx = dx; c.pdy = dy;
+    return;
+}
+
+fn sv_closesub(c: *SvCtx) void {
+    sv_edge(c, c.pdx, c.pdy, c.psx, c.psy);
+    c.pdx = c.psx; c.pdy = c.psy;
+    c.ux = c.usx; c.uy = c.usy;
+    return;
+}
+
+fn sv_moveto(c: *SvCtx, x: f64, y: f64) void {
+    sv_closesub(c);
+    sv_bbox(c, x, y);
+    c.ux = x; c.uy = y; c.usx = x; c.usy = y;
+    c.pdx = sv_devx(c, x, y); c.pdy = sv_devy(c, x, y);
+    c.psx = c.pdx; c.psy = c.pdy;
+    return;
+}
+
+fn sv_lineto(c: *SvCtx, x: f64, y: f64) void {
+    sv_pt(c, x, y);
+    c.ux = x; c.uy = y;
+    return;
+}
+
+fn sv_dist(c: *SvCtx, x0: f64, y0: f64, x1: f64, y1: f64) f64 {
+    let ax: f64 = sv_devx(c, x1, y1) - sv_devx(c, x0, y0);
+    let ay: f64 = sv_devy(c, x1, y1) - sv_devy(c, x0, y0);
+    return f64_sqrt(ax * ax + ay * ay);
+}
+
+fn sv_cubic(c: *SvCtx, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) void {
+    let x0: f64 = c.ux; let y0: f64 = c.uy;
+    let len: f64 = sv_dist(c, x0, y0, x1, y1) + sv_dist(c, x1, y1, x2, y2) + sv_dist(c, x2, y2, x3, y3);
+    let n: i32 = 1;
+    if (len > 0.5) { n = (f64_sqrt(len * 3.0) + 1.0) as i32; }
+    if (n > 128) { n = 128; }
+    if (n < 1) { n = 1; }
+    let k: i32 = 1;
+    while (k < n) {
+        let t: f64 = (k as f64) / (n as f64);
+        let u: f64 = 1.0 - t;
+        let w0: f64 = u * u * u; let w1: f64 = 3.0 * u * u * t; let w2: f64 = 3.0 * u * t * t; let w3: f64 = t * t * t;
+        sv_pt(c, w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3, w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3);
+        k = k + 1;
+    }
+    sv_pt(c, x3, y3);
+    c.ux = x3; c.uy = y3;
+    return;
+}
+
+fn sv_quad(c: *SvCtx, qx: f64, qy: f64, x3: f64, y3: f64) void {
+    let x0: f64 = c.ux; let y0: f64 = c.uy;
+    sv_cubic(c, x0 + 2.0 / 3.0 * (qx - x0), y0 + 2.0 / 3.0 * (qy - y0),
+             x3 + 2.0 / 3.0 * (qx - x3), y3 + 2.0 / 3.0 * (qy - y3), x3, y3);
+    return;
+}
+
+fn sv_arc(c: *SvCtx, rx0: f64, ry0: f64, rot: f64, large: i32, sweep: i32, x2: f64, y2: f64) void {
+    let x1: f64 = c.ux; let y1: f64 = c.uy;
+    if (x1 == x2 && y1 == y2) { return; }
+    let rx: f64 = sv_absf(rx0); let ry: f64 = sv_absf(ry0);
+    if (rx == 0.0 || ry == 0.0) { sv_lineto(c, x2, y2); return; }
+    let phi: f64 = rot * SV_PI / 180.0;
+    let cs: f64 = sv_cos(phi); let sn: f64 = sv_sin(phi);
+    let hx: f64 = (x1 - x2) / 2.0; let hy: f64 = (y1 - y2) / 2.0;
+    let x1p: f64 = cs * hx + sn * hy;
+    let y1p: f64 = -sn * hx + cs * hy;
+    let lam: f64 = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1.0) { let s: f64 = f64_sqrt(lam); rx = rx * s; ry = ry * s; }
+    let num: f64 = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    let den: f64 = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let co: f64 = 0.0;
+    if (den > 0.0) { co = f64_sqrt(sv_maxf(0.0, num / den)); }
+    if (large == sweep) { co = -co; }
+    let cxp: f64 = co * rx * y1p / ry;
+    let cyp: f64 = -co * ry * x1p / rx;
+    let cx: f64 = cs * cxp - sn * cyp + (x1 + x2) / 2.0;
+    let cy: f64 = sn * cxp + cs * cyp + (y1 + y2) / 2.0;
+    let ux: f64 = (x1p - cxp) / rx; let uy: f64 = (y1p - cyp) / ry;
+    let vx: f64 = (-x1p - cxp) / rx; let vy: f64 = (-y1p - cyp) / ry;
+    let t1: f64 = sv_atan2(uy, ux);
+    let dt: f64 = sv_atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+    if (sweep == 0 && dt > 0.0) { dt = dt - 2.0 * SV_PI; }
+    if (sweep != 0 && dt < 0.0) { dt = dt + 2.0 * SV_PI; }
+    let n: i32 = (sv_absf(dt) / (SV_PI / 2.0) + 0.999) as i32;
+    if (n < 1) { n = 1; }
+    if (n > 8) { n = 8; }
+    let seg: f64 = dt / (n as f64);
+    let hh: f64 = 4.0 / 3.0 * sv_sin(seg / 4.0) / sv_cos(seg / 4.0);
+    let i: i32 = 0;
+    while (i < n) {
+        let a0: f64 = t1 + (i as f64) * seg;
+        let a1: f64 = a0 + seg;
+        let c0: f64 = sv_cos(a0); let s0: f64 = sv_sin(a0);
+        let c1: f64 = sv_cos(a1); let s1: f64 = sv_sin(a1);
+        let p0x: f64 = cx + rx * c0 * cs - ry * s0 * sn; let p0y: f64 = cy + rx * c0 * sn + ry * s0 * cs;
+        let p1x: f64 = cx + rx * c1 * cs - ry * s1 * sn; let p1y: f64 = cy + rx * c1 * sn + ry * s1 * cs;
+        if (i == n - 1) { p1x = x2; p1y = y2; }
+        let d0x: f64 = -rx * s0 * cs - ry * c0 * sn; let d0y: f64 = -rx * s0 * sn + ry * c0 * cs;
+        let d1x: f64 = -rx * s1 * cs - ry * c1 * sn; let d1y: f64 = -rx * s1 * sn + ry * c1 * cs;
+        sv_cubic(c, p0x + hh * d0x, p0y + hh * d0y, p1x - hh * d1x, p1y - hh * d1y, p1x, p1y);
+        i = i + 1;
+    }
+    return;
+}
+
+fn sv_ellipse(c: *SvCtx, cx: f64, cy: f64, rx: f64, ry: f64) void {
+    if (rx <= 0.0 || ry <= 0.0) { return; }
+    let k: f64 = 0.5522847498307936;
+    sv_moveto(c, cx + rx, cy);
+    sv_cubic(c, cx + rx, cy + k * ry, cx + k * rx, cy + ry, cx, cy + ry);
+    sv_cubic(c, cx - k * rx, cy + ry, cx - rx, cy + k * ry, cx - rx, cy);
+    sv_cubic(c, cx - rx, cy - k * ry, cx - k * rx, cy - ry, cx, cy - ry);
+    sv_cubic(c, cx + k * rx, cy - ry, cx + rx, cy - k * ry, cx + rx, cy);
+    sv_closesub(c);
+    return;
+}
+
+fn sv_rrect(c: *SvCtx, x: f64, y: f64, w: f64, h: f64, rx0: f64, ry0: f64) void {
+    if (w <= 0.0 || h <= 0.0) { return; }
+    let rx: f64 = rx0; let ry: f64 = ry0;
+    if (rx < 0.0) { rx = ry; }
+    if (ry < 0.0) { ry = rx; }
+    if (rx < 0.0) { rx = 0.0; ry = 0.0; }
+    rx = sv_minf(rx, w / 2.0); ry = sv_minf(ry, h / 2.0);
+    if (rx <= 0.0 || ry <= 0.0) {
+        sv_moveto(c, x, y); sv_lineto(c, x + w, y); sv_lineto(c, x + w, y + h); sv_lineto(c, x, y + h);
+        sv_closesub(c);
+        return;
+    }
+    let k: f64 = 0.5522847498307936;
+    sv_moveto(c, x + rx, y);
+    sv_lineto(c, x + w - rx, y);
+    sv_cubic(c, x + w - rx + k * rx, y, x + w, y + ry - k * ry, x + w, y + ry);
+    sv_lineto(c, x + w, y + h - ry);
+    sv_cubic(c, x + w, y + h - ry + k * ry, x + w - rx + k * rx, y + h, x + w - rx, y + h);
+    sv_lineto(c, x + rx, y + h);
+    sv_cubic(c, x + rx - k * rx, y + h, x, y + h - ry + k * ry, x, y + h - ry);
+    sv_lineto(c, x, y + ry);
+    sv_cubic(c, x, y + ry - k * ry, x + rx - k * rx, y, x + rx, y);
+    sv_closesub(c);
+    return;
+}
+
+fn sv_points(c: *SvCtx, a: i32, b: i32) void {
+    let i: i32 = a; let first: i32 = 1;
+    while (i < b) {
+        let x: f64 = sv_num(c, i, b);
+        if (c.nok == 0) { break; }
+        let y: f64 = sv_num(c, c.np, b);
+        if (c.nok == 0) { break; }
+        i = c.np;
+        if (first != 0) { sv_moveto(c, x, y); first = 0; } else { sv_lineto(c, x, y); }
+    }
+    sv_closesub(c);
+    return;
+}
+
+fn sv_iscmd(ch: i32) i32 {
+    let l: i32 = sv_lower(ch);
+    if (l == 109 || l == 108 || l == 104 || l == 118 || l == 99 || l == 115 || l == 113 ||
+        l == 116 || l == 97 || l == 122) { return 1; }
+    return 0;
+}
+
+fn sv_path(c: *SvCtx, a: i32, b: i32) void {
+    let i: i32 = a;
+    let cmd: i32 = 0;
+    let lk: i32 = 0;              // last segment: 0 other, 1 cubic, 2 quad
+    let lcx: f64 = 0.0; let lcy: f64 = 0.0;   // last control point (absolute)
+    while (i < b && c.err == 0) {
+        while (i < b && (sv_ws(c.src[i] as i32) != 0 || (c.src[i] as i32) == 44)) { i = i + 1; }
+        if (i >= b) { break; }
+        let ch: i32 = c.src[i] as i32;
+        if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+            if (sv_iscmd(ch) == 0) { break; }
+            cmd = ch; i = i + 1;
+            if (cmd == 90 || cmd == 122) { sv_closesub(c); lk = 0; cmd = 0; continue; }
+        } else if (cmd == 0) { break; }
+        let rel: i32 = 0;
+        if (cmd >= 97) { rel = 1; }
+        let up: i32 = cmd;
+        if (rel != 0) { up = cmd - 32; }
+        let ox: f64 = 0.0; let oy: f64 = 0.0;
+        if (rel != 0) { ox = c.ux; oy = c.uy; }
+        if (up == 77) {
+            let x: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let y: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            sv_moveto(c, ox + x, oy + y);
+            lk = 0;
+            if (rel != 0) { cmd = 108; } else { cmd = 76; }
+        } else if (up == 76) {
+            let x2: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let y2: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            sv_lineto(c, ox + x2, oy + y2); lk = 0;
+        } else if (up == 72) {
+            let x3: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            i = c.np;
+            sv_lineto(c, ox + x3, c.uy); lk = 0;
+        } else if (up == 86) {
+            let y3: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            i = c.np;
+            let yy: f64 = y3;
+            if (rel != 0) { yy = c.uy + y3; }
+            sv_lineto(c, c.ux, yy); lk = 0;
+        } else if (up == 67) {
+            let p1: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let p2: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let p3: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let p4: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let p5: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let p6: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            lcx = ox + p3; lcy = oy + p4;
+            sv_cubic(c, ox + p1, oy + p2, lcx, lcy, ox + p5, oy + p6); lk = 1;
+        } else if (up == 83) {
+            let q1: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let q2: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let q3: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let q4: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            let r1x: f64 = c.ux; let r1y: f64 = c.uy;
+            if (lk == 1) { r1x = 2.0 * c.ux - lcx; r1y = 2.0 * c.uy - lcy; }
+            lcx = ox + q1; lcy = oy + q2;
+            sv_cubic(c, r1x, r1y, lcx, lcy, ox + q3, oy + q4); lk = 1;
+        } else if (up == 81) {
+            let w1: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let w2: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let w3: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let w4: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            lcx = ox + w1; lcy = oy + w2;
+            sv_quad(c, lcx, lcy, ox + w3, oy + w4); lk = 2;
+        } else if (up == 84) {
+            let z1: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let z2: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            let qx: f64 = c.ux; let qy: f64 = c.uy;
+            if (lk == 2) { qx = 2.0 * c.ux - lcx; qy = 2.0 * c.uy - lcy; }
+            lcx = qx; lcy = qy;
+            sv_quad(c, qx, qy, ox + z1, oy + z2); lk = 2;
+        } else if (up == 65) {
+            let arx: f64 = sv_num(c, i, b); if (c.nok == 0) { break; }
+            let ary: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let arot: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let alg: i32 = sv_flag(c, c.np, b); if (c.nok == 0) { break; }
+            let asw: i32 = sv_flag(c, c.np, b); if (c.nok == 0) { break; }
+            let ax: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            let ay: f64 = sv_num(c, c.np, b); if (c.nok == 0) { break; }
+            i = c.np;
+            sv_arc(c, arx, ary, arot, alg, asw, ox + ax, oy + ay); lk = 0;
+        } else { break; }
+    }
+    sv_closesub(c);
+    return;
+}
+
+// --------------------------------------------------------------- raster --
+// heap sort c.eord[0..ne) by ey0
+fn sv_sift(c: *SvCtx, root0: i32, n: i32) void {
+    let root: i32 = root0;
+    while (root * 2 + 1 < n) {
+        let ch: i32 = root * 2 + 1;
+        if (ch + 1 < n && c.ey0[c.eord[ch + 1]] > c.ey0[c.eord[ch]]) { ch = ch + 1; }
+        if (c.ey0[c.eord[ch]] <= c.ey0[c.eord[root]]) { return; }
+        let t: i32 = c.eord[ch]; c.eord[ch] = c.eord[root]; c.eord[root] = t;
+        root = ch;
+    }
+    return;
+}
+fn sv_sort(c: *SvCtx) void {
+    let n: i32 = c.ne;
+    let k: i32 = 0;
+    while (k < n) { c.eord[k] = k; k = k + 1; }
+    let s: i32 = n / 2 - 1;
+    while (s >= 0) { sv_sift(c, s, n); s = s - 1; }
+    let e: i32 = n - 1;
+    while (e > 0) {
+        let t: i32 = c.eord[0]; c.eord[0] = c.eord[e]; c.eord[e] = t;
+        sv_sift(c, 0, e);
+        e = e - 1;
+    }
+    return;
+}
+
+fn sv_span(c: *SvCtx, xa0: f64, xb0: f64, w: f64) void {
+    let wf: f64 = c.w as f64;
+    let xa: f64 = sv_maxf(0.0, xa0); let xb: f64 = sv_minf(wf, xb0);
+    if (xb <= xa) { return; }
+    let ia: i32 = xa as i32; let ib: i32 = xb as i32;
+    if (ia == ib) { c.cov[ia] = c.cov[ia] + (xb - xa) * w; return; }
+    c.cov[ia] = c.cov[ia] + ((ia + 1) as f64 - xa) * w;
+    let k: i32 = ia + 1;
+    while (k < ib) { c.cov[k] = c.cov[k] + w; k = k + 1; }
+    if (ib < c.w) { c.cov[ib] = c.cov[ib] + (xb - (ib as f64)) * w; }
+    return;
+}
+
+// fill the collected edges with state q
+fn sv_fill(c: *SvCtx, q: *SvSt) void {
+    if (c.ne == 0) { return; }
+    let mul: f64 = q.fop * q.op;
+    if (mul <= 0.0) { return; }
+    // paint setup
+    let solid: i32 = 1;
+    let pr: f64 = 0.0; let pg: f64 = 0.0; let pb: f64 = 0.0; let pa: f64 = 0.0;
+    let gkind: i32 = 0;
+    let i0: f64 = 0.0; let i1: f64 = 0.0; let i2: f64 = 0.0; let i3: f64 = 0.0; let i4: f64 = 0.0; let i5: f64 = 0.0;
+    let gx1: f64 = 0.0; let gy1: f64 = 0.0; let gdx: f64 = 0.0; let gdy: f64 = 0.0; let gil: f64 = 0.0;
+    let gcx: f64 = 0.0; let gcy: f64 = 0.0; let gir: f64 = 0.0;
+    if (q.fk == 1) {
+        if (q.fcur != 0) { c.ncur = c.ncur + 1; } else { c.noth = c.noth + 1; }
+        pa = q.fa * mul;
+        pr = ((q.frgb >> 16) & 255) as f64 / 255.0 * pa;
+        pg = ((q.frgb >> 8) & 255) as f64 / 255.0 * pa;
+        pb = (q.frgb & 255) as f64 / 255.0 * pa;
+    } else {
+        c.noth = c.noth + 1;
+        let g: *SvGr = &c.gr[q.fg];
+        let sg: i32 = sv_grad_stops(c, q.fg);
+        if (sg < 0) { return; }
+        let s0: i32 = c.gr[sg].s0; let ns: i32 = c.gr[sg].ns;
+        sv_lut(c, s0, ns, mul);
+        let gm: SvM = c.dm;
+        let ok: i32 = 1;
+        if (g.units == 0) {
+            let bw: f64 = c.bx1 - c.bx0; let bh: f64 = c.by1 - c.by0;
+            if (bw <= 0.0 || bh <= 0.0) { ok = 0; }
+            gm = sv_mmul(gm, sv_mk(bw, 0.0, 0.0, bh, c.bx0, c.by0));
+        }
+        gm = sv_mmul(gm, g.t);
+        let det: f64 = gm.a * gm.d - gm.b * gm.c;
+        if (sv_absf(det) < 0.000000000001) { ok = 0; }
+        if (g.kind == SVT_LINGRAD) {
+            gx1 = g.x1; gy1 = g.y1; gdx = g.x2 - g.x1; gdy = g.y2 - g.y1;
+            let l2: f64 = gdx * gdx + gdy * gdy;
+            if (l2 <= 0.0) { ok = 0; } else { gil = 1.0 / l2; }
+            gkind = 1;
+        } else {
+            gcx = g.cx; gcy = g.cy;
+            if (g.r <= 0.0) { ok = 0; } else { gir = 1.0 / g.r; }
+            gkind = 2;
+        }
+        if (ok != 0) {
+            solid = 0;
+            i0 = gm.d / det; i1 = -gm.b / det; i2 = -gm.c / det; i3 = gm.a / det;
+            i4 = -(i0 * gm.e + i2 * gm.f); i5 = -(i1 * gm.e + i3 * gm.f);
+        } else {
+            // degenerate: the last stop colour (spec: pad to the end)
+            pr = c.lut[255 * 4]; pg = c.lut[255 * 4 + 1]; pb = c.lut[255 * 4 + 2]; pa = c.lut[255 * 4 + 3];
+        }
+    }
+    let ymin: i32 = (sv_maxf(0.0, c.dy0)) as i32;
+    let ymax: i32 = (sv_minf(c.h as f64, c.dy1 + 1.0)) as i32;
+    let xmin: i32 = (sv_maxf(0.0, c.dx0)) as i32;
+    let xmax: i32 = (sv_minf(c.w as f64, c.dx1 + 2.0)) as i32;
+    if (ymin >= ymax || xmin >= xmax) { return; }
+    sv_sort(c);
+    let nact: i32 = 0; let nxt: i32 = 0;
+    let wgt: f64 = 1.0 / (SV_SS as f64);
+    let y: i32 = ymin;
+    while (y < ymax) {
+        let k: i32 = xmin;
+        while (k <= xmax) { c.cov[k] = 0.0; k = k + 1; }
+        let any: i32 = 0;
+        let s: i32 = 0;
+        while (s < SV_SS) {
+            let sy: f64 = (y as f64) + ((s as f64) + 0.5) * wgt;
+            while (nxt < c.ne && c.ey0[c.eord[nxt]] <= sy) { c.eact[nact] = c.eord[nxt]; nact = nact + 1; nxt = nxt + 1; }
+            let nx: i32 = 0;
+            let j: i32 = 0;
+            while (j < nact) {
+                let e: i32 = c.eact[j];
+                if (c.ey1[e] <= sy) { nact = nact - 1; c.eact[j] = c.eact[nact]; continue; }
+                let x: f64 = c.ex0[e] + (sy - c.ey0[e]) * c.edx[e];
+                let dr: i32 = c.edr[e];
+                let p: i32 = nx;
+                while (p > 0 && c.xs[p - 1] > x) { c.xs[p] = c.xs[p - 1]; c.xd[p] = c.xd[p - 1]; p = p - 1; }
+                c.xs[p] = x; c.xd[p] = dr;
+                nx = nx + 1;
+                j = j + 1;
+            }
+            let wnd: i32 = 0; let xa: f64 = 0.0;
+            j = 0;
+            while (j < nx) {
+                let was: i32 = wnd;
+                wnd = wnd + c.xd[j];
+                let pin: i32 = 0; let nin: i32 = 0;
+                if (q.rule != 0) { pin = was & 1; nin = wnd & 1; }
+                else { if (was != 0) { pin = 1; } if (wnd != 0) { nin = 1; } }
+                if (pin == 0 && nin != 0) { xa = c.xs[j]; }
+                if (pin != 0 && nin == 0) { sv_span(c, xa, c.xs[j], wgt); any = 1; }
+                j = j + 1;
+            }
+            s = s + 1;
+        }
+        if (any != 0) {
+            let x2: i32 = xmin;
+            let row: i32 = y * c.w * 4;
+            let gyc: f64 = (y as f64) + 0.5;
+            while (x2 < xmax) {
+                let cv: f64 = c.cov[x2];
+                if (cv > 0.0001) {
+                    if (cv > 1.0) { cv = 1.0; }
+                    let r: f64 = pr; let g2: f64 = pg; let b2: f64 = pb; let a2: f64 = pa;
+                    if (solid == 0) {
+                        let gxc: f64 = (x2 as f64) + 0.5;
+                        let u: f64 = i0 * gxc + i2 * gyc + i4;
+                        let v: f64 = i1 * gxc + i3 * gyc + i5;
+                        let t: f64 = 0.0;
+                        if (gkind == 1) { t = ((u - gx1) * gdx + (v - gy1) * gdy) * gil; }
+                        else { let ddx: f64 = u - gcx; let ddy: f64 = v - gcy; t = f64_sqrt(ddx * ddx + ddy * ddy) * gir; }
+                        let li: i32 = 0;
+                        if (t >= 1.0) { li = 255; } else if (t > 0.0) { li = (t * 255.0 + 0.5) as i32; }
+                        r = c.lut[li * 4]; g2 = c.lut[li * 4 + 1]; b2 = c.lut[li * 4 + 2]; a2 = c.lut[li * 4 + 3];
+                    }
+                    let sa: f64 = a2 * cv;
+                    if (sa > 0.0) {
+                        let o: i32 = row + x2 * 4;
+                        let inv: f64 = 1.0 - sa;
+                        c.acc[o] = r * cv + c.acc[o] * inv;
+                        c.acc[o + 1] = g2 * cv + c.acc[o + 1] * inv;
+                        c.acc[o + 2] = b2 * cv + c.acc[o + 2] * inv;
+                        c.acc[o + 3] = sa + c.acc[o + 3] * inv;
+                    }
+                }
+                x2 = x2 + 1;
+            }
+        }
+        y = y + 1;
+    }
+    return;
+}
+
+// ------------------------------------------------------------ elements --
+fn sv_tagclass(c: *SvCtx, a: i32, b: i32) i32 {
+    if (sv_eq(c, a, b, "path") != 0) { return SVT_PATH; }
+    if (sv_eq(c, a, b, "g") != 0 || sv_eq(c, a, b, "svg") != 0 || sv_eq(c, a, b, "a") != 0 ||
+        sv_eq(c, a, b, "switch") != 0) { return SVT_GROUP; }
+    if (sv_eq(c, a, b, "circle") != 0) { return SVT_CIRCLE; }
+    if (sv_eq(c, a, b, "ellipse") != 0) { return SVT_ELLIPSE; }
+    if (sv_eq(c, a, b, "rect") != 0) { return SVT_RECT; }
+    if (sv_eq(c, a, b, "polygon") != 0) { return SVT_POLYGON; }
+    if (sv_eq(c, a, b, "polyline") != 0) { return SVT_POLYLINE; }
+    if (sv_eq(c, a, b, "line") != 0) { return SVT_LINE; }
+    if (sv_eq(c, a, b, "linearGradient") != 0) { return SVT_LINGRAD; }
+    if (sv_eq(c, a, b, "radialGradient") != 0) { return SVT_RADGRAD; }
+    if (sv_eq(c, a, b, "stop") != 0) { return SVT_STOP; }
+    return SVT_OTHER;
+}
+
+// fill="..." onto q
+fn sv_paint(c: *SvCtx, k: i32, q: *SvSt) void {
+    let a: i32 = c.avs[k]; let b: i32 = c.ave[k];
+    while (a < b && sv_ws(c.src[a] as i32) != 0) { a = a + 1; }
+    while (b > a && sv_ws(c.src[b - 1] as i32) != 0) { b = b - 1; }
+    if (sv_eq(c, a, b, "none") != 0) { q.fk = 0; return; }
+    if (sv_ieq(c, a, b, "currentColor") != 0) { q.fk = 1; q.frgb = 0; q.fa = 1.0; q.fcur = 1; return; }
+    if (sv_eq(c, a, b, "inherit") != 0) { return; }
+    if (sv_at(c, a, "url(") != 0) {
+        let h: i32 = a + 4;
+        while (h < b && (sv_ws(c.src[h] as i32) != 0 || (c.src[h] as i32) == 39 || (c.src[h] as i32) == 34)) { h = h + 1; }
+        if (h < b && (c.src[h] as i32) == 35) { h = h + 1; }
+        let he: i32 = h;
+        while (he < b && (c.src[he] as i32) != 41 && (c.src[he] as i32) != 39 &&
+               (c.src[he] as i32) != 34 && sv_ws(c.src[he] as i32) == 0) { he = he + 1; }
+        let g: i32 = sv_grad_find(c, h, he);
+        if (g >= 0) { q.fk = 2; q.fg = g; q.fcur = 0; return; }
+        // fallback colour after ')'
+        let cl: i32 = h;
+        while (cl < b && (c.src[cl] as i32) != 41) { cl = cl + 1; }
+        if (cl < b) {
+            let fa: f64 = sv_color(c, cl + 1, b);
+            if (fa >= 0.0) { q.fk = 1; q.frgb = c.np; q.fa = fa; q.fcur = 0; return; }
+        }
+        q.fk = 0;
+        return;
+    }
+    let al: f64 = sv_color(c, a, b);
+    if (al >= 0.0) { q.fk = 1; q.frgb = c.np; q.fa = al; q.fcur = 0; }
+    return;
+}
+
+fn sv_apply(c: *SvCtx, q: *SvSt) void {
+    let k: i32 = sv_attr(c, "transform");
+    if (k >= 0) { q.m = sv_xform(c, c.avs[k], c.ave[k], q.m); }
+    k = sv_attr(c, "fill");
+    if (k >= 0) { sv_paint(c, k, q); }
+    k = sv_attr(c, "fill-opacity");
+    if (k >= 0) {
+        let v: f64 = sv_num(c, c.avs[k], c.ave[k]);
+        if (c.nok != 0) { if (c.npct != 0) { v = v / 100.0; } q.fop = sv_clamp01(v); }
+    }
+    k = sv_attr(c, "opacity");
+    if (k >= 0) {
+        let v2: f64 = sv_num(c, c.avs[k], c.ave[k]);
+        if (c.nok != 0) { if (c.npct != 0) { v2 = v2 / 100.0; } q.op = q.op * sv_clamp01(v2); }
+    }
+    k = sv_attr(c, "fill-rule");
+    if (k >= 0) {
+        if (sv_attr_is(c, k, "evenodd") != 0) { q.rule = 1; }
+        if (sv_attr_is(c, k, "nonzero") != 0) { q.rule = 0; }
+    }
+    k = sv_attr(c, "display");
+    if (k >= 0 && sv_attr_is(c, k, "none") != 0) { q.skip = 1; }
+    k = sv_attr(c, "visibility");
+    if (k >= 0 && sv_attr_is(c, k, "hidden") != 0) { q.fk = 0; }
+    return;
+}
+
+fn sv_shape(c: *SvCtx, tc: i32, q: *SvSt) void {
+    if (q.fk == 0 || q.skip != 0) { return; }
+    if (q.fk == 2 && (q.fg < 0 || q.fg >= c.ng)) { return; }
+    c.dm = sv_mmul(sv_mk(c.vs, 0.0, 0.0, c.vs, c.vtx, c.vty), q.m);
+    c.ne = 0;
+    c.dx0 = 1000000000.0; c.dy0 = 1000000000.0; c.dx1 = -1000000000.0; c.dy1 = -1000000000.0;
+    c.bx0 = 1000000000.0; c.by0 = 1000000000.0; c.bx1 = -1000000000.0; c.by1 = -1000000000.0;
+    c.ux = 0.0; c.uy = 0.0; c.usx = 0.0; c.usy = 0.0;
+    c.pdx = sv_devx(c, 0.0, 0.0); c.pdy = sv_devy(c, 0.0, 0.0); c.psx = c.pdx; c.psy = c.pdy;
+    if (tc == SVT_PATH) {
+        let k: i32 = sv_attr(c, "d");
+        if (k >= 0) { sv_path(c, c.avs[k], c.ave[k]); }
+    } else if (tc == SVT_CIRCLE) {
+        let r: f64 = sv_attr_num(c, "r", 0.0);
+        sv_ellipse(c, sv_attr_num(c, "cx", 0.0), sv_attr_num(c, "cy", 0.0), r, r);
+    } else if (tc == SVT_ELLIPSE) {
+        let rx: f64 = sv_attr_num(c, "rx", -1.0); let ry: f64 = sv_attr_num(c, "ry", -1.0);
+        if (rx < 0.0) { rx = ry; }
+        if (ry < 0.0) { ry = rx; }
+        sv_ellipse(c, sv_attr_num(c, "cx", 0.0), sv_attr_num(c, "cy", 0.0), rx, ry);
+    } else if (tc == SVT_RECT) {
+        sv_rrect(c, sv_attr_num(c, "x", 0.0), sv_attr_num(c, "y", 0.0),
+                 sv_attr_num(c, "width", 0.0), sv_attr_num(c, "height", 0.0),
+                 sv_attr_num(c, "rx", -1.0), sv_attr_num(c, "ry", -1.0));
+    } else if (tc == SVT_POLYGON || tc == SVT_POLYLINE) {
+        let kp: i32 = sv_attr(c, "points");
+        if (kp >= 0) { sv_points(c, c.avs[kp], c.ave[kp]); }
+    }
+    if (c.err == 0) { sv_fill(c, q); }
+    return;
+}
+
+// root <svg>: viewBox (or width/height) -> output size and px mapping
+fn sv_root(c: *SvCtx, size: i32) void {
+    let k: i32 = sv_attr(c, "viewBox");
+    let ok: i32 = 0;
+    if (k >= 0) {
+        let x: f64 = sv_num(c, c.avs[k], c.ave[k]);
+        if (c.nok != 0) {
+            let y: f64 = sv_num(c, c.np, c.ave[k]);
+            if (c.nok != 0) {
+                let w: f64 = sv_num(c, c.np, c.ave[k]);
+                if (c.nok != 0) {
+                    let h: f64 = sv_num(c, c.np, c.ave[k]);
+                    if (c.nok != 0) { c.vbx = x; c.vby = y; c.vbw = w; c.vbh = h; ok = 1; }
+                }
+            }
+        }
+        if (ok == 0) { sv_seterr(c, SVG_E_VIEWBOX, "svg: malformed viewBox"); return; }
+    } else {
+        let kw: i32 = sv_attr(c, "width"); let kh: i32 = sv_attr(c, "height");
+        if (kw >= 0 && kh >= 0) {
+            let w2: f64 = sv_num(c, c.avs[kw], c.ave[kw]);
+            let okw: i32 = c.nok;
+            if (c.npct != 0) { okw = 0; }
+            if (okw != 0 && c.np < c.ave[kw] && sv_eq(c, c.np, c.ave[kw], "px") == 0) { okw = 0; }
+            let h2: f64 = sv_num(c, c.avs[kh], c.ave[kh]);
+            let okh: i32 = c.nok;
+            if (c.npct != 0) { okh = 0; }
+            if (okh != 0 && c.np < c.ave[kh] && sv_eq(c, c.np, c.ave[kh], "px") == 0) { okh = 0; }
+            if (okw != 0 && okh != 0) { c.vbw = w2; c.vbh = h2; ok = 1; }
+        }
+        if (ok == 0) { sv_seterr(c, SVG_E_VIEWBOX, "svg: no viewBox and no pixel width/height"); return; }
+    }
+    if (!(c.vbw > 0.0 && c.vbh > 0.0 && c.vbw < 1000000000.0 && c.vbh < 1000000000.0)) {
+        sv_seterr(c, SVG_E_VIEWBOX, "svg: empty or invalid viewBox"); return;
+    }
+    if (c.vbw >= c.vbh) {
+        c.w = size; c.h = ((size as f64) * c.vbh / c.vbw + 0.5) as i32;
+    } else {
+        c.h = size; c.w = ((size as f64) * c.vbw / c.vbh + 0.5) as i32;
+    }
+    if (c.w < 1) { c.w = 1; }
+    if (c.h < 1) { c.h = 1; }
+    c.vs = sv_minf((c.w as f64) / c.vbw, (c.h as f64) / c.vbh);
+    c.vtx = ((c.w as f64) - c.vbw * c.vs) / 2.0 - c.vbx * c.vs;
+    c.vty = ((c.h as f64) - c.vbh * c.vs) / 2.0 - c.vby * c.vs;
+    return;
+}
+
+fn sv_open(c: *SvCtx, mode: i32, ns: i32, ne: i32, selfc: i32, size: i32) void {
+    let tc: i32 = sv_tagclass(c, ns, ne);
+    let p: *SvSt = &c.st[c.d];
+    let q: *SvSt = &c.st[c.d + 1];
+    q.* = p.*;
+    if (mode == 1) {
+        if (c.d == 0) { sv_root(c, size); }
+        if (tc == SVT_LINGRAD || tc == SVT_RADGRAD) {
+            sv_grad_begin(c, tc);
+            c.gdep = c.d + 1;
+            if (selfc != 0) { c.cur_g = -1; }
+        } else if (tc == SVT_STOP) {
+            sv_stop(c);
+        }
+        return;
+    }
+    if (tc == SVT_GROUP || tc == SVT_PATH || tc == SVT_CIRCLE || tc == SVT_ELLIPSE ||
+        tc == SVT_RECT || tc == SVT_POLYGON || tc == SVT_POLYLINE || tc == SVT_LINE) {
+        sv_apply(c, q);
+    } else {
+        q.skip = 1;
+    }
+    if (tc != SVT_GROUP && tc != SVT_LINE && tc != SVT_OTHER && tc != SVT_LINGRAD &&
+        tc != SVT_RADGRAD && tc != SVT_STOP) {
+        sv_shape(c, tc, q);
+    }
+    return;
+}
+
+fn sv_namech(ch: i32) i32 {
+    if (sv_ws(ch) != 0 || ch == 62 || ch == 47 || ch == 61 || ch == 60) { return 0; }
+    return 1;
+}
+
+fn sv_walk(c: *SvCtx, mode: i32, size: i32) void {
+    let n: i32 = c.n;
+    let i: i32 = 0;
+    c.d = 0; c.root = 0; c.rootc = 0;
+    let s0: *SvSt = &c.st[0];
+    s0.fk = 1; s0.frgb = 0; s0.fa = 1.0; s0.fg = -1; s0.fcur = 0;
+    s0.fop = 1.0; s0.op = 1.0; s0.rule = 0; s0.skip = 0; s0.m = sv_mid();
+    while (i < n && c.err == 0) {
+        if ((c.src[i] as i32) != 60) { i = i + 1; continue; }
+        if (c.rootc != 0) { break; }
+        if (sv_at(c, i, "<!--") != 0) {
+            let e: i32 = sv_find(c, i + 4, "-->");
+            if (e < 0) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated comment"); return; }
+            i = e + 3; continue;
+        }
+        if (sv_at(c, i, "<![CDATA[") != 0) {
+            let e2: i32 = sv_find(c, i + 9, "]]>");
+            if (e2 < 0) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated CDATA"); return; }
+            i = e2 + 3; continue;
+        }
+        if (i + 1 < n && ((c.src[i + 1] as i32) == 63 || (c.src[i + 1] as i32) == 33)) {
+            let e3: i32 = sv_findc(c, i, 62);
+            if (e3 < 0) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated declaration"); return; }
+            i = e3 + 1; continue;
+        }
+        if (i + 1 < n && (c.src[i + 1] as i32) == 47) {
+            let e4: i32 = sv_findc(c, i, 62);
+            if (e4 < 0) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated close tag"); return; }
+            if (c.d == 0) { sv_seterr(c, SVG_E_PARSE, "svg: unbalanced close tag"); return; }
+            if (mode == 1 && c.cur_g >= 0 && c.d == c.gdep) { c.cur_g = -1; }
+            c.d = c.d - 1;
+            if (c.d == 0) { c.rootc = 1; }
+            i = e4 + 1; continue;
+        }
+        // open tag
+        let ns: i32 = i + 1;
+        let j: i32 = ns;
+        while (j < n && sv_namech(c.src[j] as i32) != 0) { j = j + 1; }
+        let ne: i32 = j;
+        if (ne == ns) { sv_seterr(c, SVG_E_PARSE, "svg: bad tag"); return; }
+        c.na = 0;
+        let selfc: i32 = 0;
+        let done: i32 = 0;
+        while (done == 0) {
+            while (j < n && sv_ws(c.src[j] as i32) != 0) { j = j + 1; }
+            if (j >= n) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated tag"); return; }
+            let ch: i32 = c.src[j] as i32;
+            if (ch == 62) { j = j + 1; done = 1; continue; }
+            if (ch == 47) {
+                if (j + 1 < n && (c.src[j + 1] as i32) == 62) { selfc = 1; j = j + 2; done = 1; continue; }
+                sv_seterr(c, SVG_E_PARSE, "svg: stray '/' in tag"); return;
+            }
+            let as0: i32 = j;
+            while (j < n && sv_namech(c.src[j] as i32) != 0) { j = j + 1; }
+            let ae: i32 = j;
+            if (ae == as0) { sv_seterr(c, SVG_E_PARSE, "svg: bad attribute"); return; }
+            while (j < n && sv_ws(c.src[j] as i32) != 0) { j = j + 1; }
+            let vs: i32 = j; let ve: i32 = j;
+            if (j < n && (c.src[j] as i32) == 61) {
+                j = j + 1;
+                while (j < n && sv_ws(c.src[j] as i32) != 0) { j = j + 1; }
+                if (j >= n) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated attribute"); return; }
+                let qch: i32 = c.src[j] as i32;
+                if (qch == 34 || qch == 39) {
+                    vs = j + 1;
+                    let e5: i32 = sv_findc(c, vs, qch);
+                    if (e5 < 0) { sv_seterr(c, SVG_E_PARSE, "svg: unterminated attribute value"); return; }
+                    ve = e5; j = e5 + 1;
+                } else {
+                    vs = j;
+                    while (j < n && sv_ws(c.src[j] as i32) == 0 && (c.src[j] as i32) != 62) { j = j + 1; }
+                    ve = j;
+                }
+            }
+            sv_addattr(c, as0, ae, vs, ve);
+            if (sv_eq(c, as0, ae, "style") != 0) { sv_style(c, vs, ve); }
+        }
+        if (c.d == 0) {
+            if (sv_eq(c, ns, ne, "svg") == 0) { sv_seterr(c, SVG_E_ROOT, "svg: root element is not <svg>"); return; }
+            c.root = 1;
+        }
+        if (c.d >= SV_MAXD) { sv_seterr(c, SVG_E_LIMIT, "svg: nesting too deep"); return; }
+        sv_open(c, mode, ns, ne, selfc, size);
+        if (selfc == 0) { c.d = c.d + 1; }
+        else if (c.d == 0) { c.rootc = 1; }
+        i = j;
+    }
+    if (c.err != 0) { return; }
+    if (c.root == 0) { sv_seterr(c, SVG_E_ROOT, "svg: no <svg> element"); return; }
+    if (c.rootc == 0) { sv_seterr(c, SVG_E_PARSE, "svg: missing </svg>"); return; }
+    return;
+}
+
+fn svg_fail(code: i32, msg: []u8) PngImg {
+    return PngImg{ .w = 0, .h = 0, .px = 0 as *u8, .err = code, .msg = msg, .mono = 0 };
+}
+
+// rasterize an SVG document so its longer side is size_px pixels
+fn svg_decode(bytes: []u8, size_px: i32) PngImg {
+    if (bytes.len == 0) { return svg_fail(SVG_E_EMPTY, "svg: empty input"); }
+    if (size_px < 1 || size_px > 4096) { return svg_fail(SVG_E_SIZE, "svg: size_px out of range 1..4096"); }
+    let c: *SvCtx = sv_new(bytes);
+    sv_walk(c, 1, size_px);
+    if (c.err != 0) { let m: []u8 = c.msg; let e: i32 = c.err; sv_free(c); return svg_fail(e, m); }
+    let np: i32 = c.w * c.h;
+    c.acc = sv_af(np * 4);
+    let k: i32 = 0;
+    while (k < np * 4) { c.acc[k] = 0.0; k = k + 1; }
+    c.cov = sv_af(c.w + 4);
+    sv_walk(c, 2, size_px);
+    if (c.err != 0) { let m2: []u8 = c.msg; let e2: i32 = c.err; sv_free(c); return svg_fail(e2, m2); }
+    let px: *u8 = (_zag_malloc(np * 4 + 64) as *u8);
+    k = 0;
+    while (k < np) {
+        let o: i32 = k * 4;
+        let a: f64 = c.acc[o + 3];
+        if (a <= 0.0005) {
+            px[o] = 0; px[o + 1] = 0; px[o + 2] = 0; px[o + 3] = 0;
+        } else {
+            if (a > 1.0) { a = 1.0; }
+            let r: f64 = sv_clamp01(c.acc[o] / a); let g: f64 = sv_clamp01(c.acc[o + 1] / a);
+            let b: f64 = sv_clamp01(c.acc[o + 2] / a);
+            px[o] = ((r * 255.0 + 0.5) as i32) as u8; px[o + 1] = ((g * 255.0 + 0.5) as i32) as u8;
+            px[o + 2] = ((b * 255.0 + 0.5) as i32) as u8; px[o + 3] = ((a * 255.0 + 0.5) as i32) as u8;
+        }
+        k = k + 1;
+    }
+    let mono: i32 = 0;
+    if (c.ncur > 0 && c.noth == 0) { mono = 1; }
+    let w: i32 = c.w; let h: i32 = c.h;
+    sv_free(c);
+    return PngImg{ .w = w, .h = h, .px = px, .err = PNG_OK, .msg = "", .mono = mono };
+}
+
+fn svg_decode_file(path: []u8, size_px: i32) PngImg {
+    if (_zag_file_exists(path) == 0) { return svg_fail(PNG_E_TRUNC, "svg: file not found"); }
+    return svg_decode(_zag_read_file(path), size_px);
+}
+
+// path ends in .svg (any case)?
+fn svg_is_path(p: []u8) i32 {
+    if (p.len < 4) { return 0; }
+    let n: i32 = p.len;
+    if ((p[n - 4] as i32) != 46) { return 0; }
+    if (sv_lower(p[n - 3] as i32) != 115 || sv_lower(p[n - 2] as i32) != 118 || sv_lower(p[n - 1] as i32) != 103) { return 0; }
+    return 1;
+}

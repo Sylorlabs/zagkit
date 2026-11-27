@@ -26,7 +26,7 @@ let i: i32 = hit_test(ui, x, y);   // topmost hit -> ui.hits[i].act / .arg
 
 Every interactive widget records `{rect, id, role, state, act, arg, label}`. That record drives both the router and the accessibility/semantics audit, and it must be at least 44pt in both directions (`TOUCH_MIN`).
 
-## Assets: PNG images and icons (no per-app loaders)
+## Assets: PNG and SVG images and icons (no per-app loaders)
 
 ```zag
 let LOGO: i32 = asset_add(ui.assets, "assets/logo.png");  // once; idempotent
@@ -39,6 +39,13 @@ if (k_image(...) != PNG_OK) { /* draw a fallback */ }   // missing files draw no
 - Decoding happens on first draw. The scaled, premultiplied copy is cached per asset, so steady frames only blend.
 - `ui.assets.root` prefixes relative paths, for example an iOS bundle's resource dir.
 - PNG support covers 8-bit gray, RGB, palette, gray+alpha and RGBA, non-interlaced. 16-bit and interlaced files return typed errors.
+- SVG: register a path ending in `.svg` and every call above works unchanged. `kit/svg.zag` rasterizes it once at `SVG_ASSET_PX` (160 px on the longer side), and the asset cache scales that copy. To decode an SVG directly, call `svg_decode(bytes, size_px)` or `svg_decode_file(path, size_px)`. Both return a `PngImg` (RGBA8 straight alpha) with `err`/`msg` set on malformed input.
+  - Supported elements: `viewBox` (or pixel `width`/`height`), `g`, `path` (all commands, relative forms, arcs), `circle`, `ellipse`, `rect` (with `rx`/`ry`), `polygon`, `polyline`.
+  - Paint: `fill` as `#rgb[a]`, `#rrggbb[aa]`, `rgb()`/`rgba()`, CSS named colours, `none`, `currentColor` and `url(#gradient)`. Also `fill-opacity`, `opacity`, `fill-rule` (nonzero/evenodd), `transform`, `style="fill:..."`, and inheritance through groups.
+  - Gradients: linear and radial (no focal point), in user-space or bounding-box units, with `gradientTransform` and href'd stops.
+  - `currentColor` paints black, so `k_image_tint` recolours it. `img.mono == 1` means every fill was `currentColor`.
+  - Not drawn: strokes, `clip-path`, `mask`, `filter`, text and `<use>`. Clipped or filtered groups draw unclipped and unfiltered.
+  - Speed: a 24-unit logo decodes in 1–3 ms at 128 px, and all 861 Lobehub provider logos decode without error.
 - Line icons: `k_icon(ui, IC_*, cx, cy, size, rgb)` uses 49 bundled Lucide glyphs (`kit/icons_gen.zag`). To add more, put names in `tools/gen_icons.ts`, run `bun tools/gen_icons.ts`, then add the `IC_*` constants in `kit/kit.zag`.
 
 ## Styles: shading without hand-stacked draw calls
@@ -99,7 +106,7 @@ The kit owns action codes 0..63. Apps define their own as `ACT_APP + n`. The leg
 
 ## Tests
 
-`kit/tests/run.sh` runs `t_png` (decoder fixtures), `t_assets` (registry, fit math, tint and cache pixels, styles, tabs) and `t_widgets` (markdown + text edit in a kit-only program), then renders the gallery to `out/gallery/`.
+`kit/tests/run.sh` runs `t_png` (decoder fixtures), `t_svg` (real provider logos, gradients, fill rules, malformed input, timing, the `.svg` asset path), `t_assets` (registry, fit math, tint and cache pixels, styles, tabs) and `t_widgets` (markdown + text edit in a kit-only program), then renders the gallery to `out/gallery/`.
 
 ## Compiler gotchas
 

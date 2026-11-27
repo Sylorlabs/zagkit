@@ -1,0 +1,168 @@
+// kit/tests/t_svg.zag — svg_decode on real Lobehub provider logos (solid,
+// currentColor, gradient, multi-fill), colour of known regions, coverage,
+// malformed input, decode timing and the .svg asset path. Run from Zagkit/kit.
+@import("../kit.zag")
+
+fn chk(fails: *i32, ok: i32, what: []u8) void {
+    if (ok == 0) { fails.* = fails.* + 1; _zag_eprintln(cat("FAIL ", what)); }
+}
+
+fn lobe(name: []u8) []u8 {
+    return cat3("/Users/Shared/micah/Documents/koryphaios/frontend/static/provider-icons/lobehub/", name, ".svg");
+}
+
+fn near(a: i32, b: i32, tol: i32) i32 {
+    if (a - b <= tol && b - a <= tol) { return 1; }
+    return 0;
+}
+
+// pixel (x, y) of a decoded image as 0xRRGGBB, alpha in a separate call
+fn rgb_at(img: *PngImg, x: i32, y: i32) i32 {
+    let o: i32 = (y * img.w + x) * 4;
+    return ((img.px[o] as i32) << 16) | ((img.px[o + 1] as i32) << 8) | (img.px[o + 2] as i32);
+}
+fn a_at(img: *PngImg, x: i32, y: i32) i32 { return img.px[(y * img.w + x) * 4 + 3] as i32; }
+
+fn rgb_near(c: i32, want: i32, tol: i32) i32 {
+    if (near((c >> 16) & 255, (want >> 16) & 255, tol) == 0) { return 0; }
+    if (near((c >> 8) & 255, (want >> 8) & 255, tol) == 0) { return 0; }
+    return near(c & 255, want & 255, tol);
+}
+
+// pixel in viewBox units (24-unit lobehub box) -> image coords
+fn vb(img: *PngImg, u: f64) i32 { return (u * (img.w as f64) / 24.0) as i32; }
+
+// decode + common assertions; returns the image
+fn logo(fails: *i32, name: []u8, size: i32) PngImg {
+    let t0: i64 = _zag_clock_monotonic_ms();
+    let img: PngImg = svg_decode_file(lobe(name), size);
+    let dt: i64 = _zag_clock_monotonic_ms() - t0;
+    _zag_println(cat3("  ", name, cat3(" ", itos(size), cat3("px decode ", _zag_i64_to_str(dt), " ms"))));
+    chk(fails, img.err == PNG_OK, cat3(name, " decodes: ", img.msg));
+    if (img.err != PNG_OK) { return img; }
+    chk(fails, img.w == size && img.h == size, cat(name, " dimensions"));
+    chk(fails, dt < 50, cat(name, " decode under 50 ms"));
+    let n: i32 = img.w * img.h;
+    let k: i32 = 0; let opaque: i32 = 0; let clear: i32 = 0; let part: i32 = 0;
+    while (k < n) {
+        let a: i32 = img.px[k * 4 + 3] as i32;
+        if (a == 255) { opaque = opaque + 1; } else if (a == 0) { clear = clear + 1; } else { part = part + 1; }
+        k = k + 1;
+    }
+    chk(fails, opaque > n / 50, cat(name, " has solid coverage"));
+    chk(fails, clear > n / 20, cat(name, " is not fully opaque"));
+    chk(fails, part > 0, cat(name, " has anti-aliased edges"));
+    return img;
+}
+
+fn bad(fails: *i32, src: []u8, what: []u8) void {
+    let img: PngImg = svg_decode(src, 64);
+    chk(fails, img.err != PNG_OK && img.msg.len > 0, cat("malformed rejected: ", what));
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    _zag_println("t_svg:");
+
+    // single solid fill (Claude terracotta)
+    let cl: PngImg = logo(&fails, "claude-color", 128);
+    if (cl.err == PNG_OK) {
+        chk(&fails, rgb_near(rgb_at(&cl, 64, 64), 0xD97757, 2) && a_at(&cl, 64, 64) == 255, "claude centre colour");
+        chk(&fails, a_at(&cl, 1, 127) == 0, "claude corner clear");
+        chk(&fails, cl.mono == 0, "claude not mono");
+    }
+    // currentColor + evenodd on the root: black, mono flag, hole in the middle
+    let oa: PngImg = logo(&fails, "openai", 128);
+    if (oa.err == PNG_OK) {
+        chk(&fails, oa.mono == 1, "openai mono flag");
+        // evenodd leaves the centre hexagon open; every solid pixel is black
+        chk(&fails, a_at(&oa, 64, 64) == 0, "openai evenodd centre hole");
+        let k: i32 = 0; let nb: i32 = 0;
+        while (k < oa.w * oa.h) {
+            if (oa.px[k * 4 + 3] as i32 == 255 && rgb_at(&oa, k % oa.w, k / oa.w) != 0) { nb = nb + 1; }
+            k = k + 1;
+        }
+        chk(&fails, nb == 0, "openai currentColor renders black");
+    }
+    // gradients over a blue base
+    let ge: PngImg = logo(&fails, "gemini-color", 128);
+    if (ge.err == PNG_OK) {
+        chk(&fails, rgb_near(rgb_at(&ge, 64, 64), 0x3186FF, 6), "gemini centre blue");
+        let lt: i32 = rgb_at(&ge, vb(&ge, 3.0), 64);
+        chk(&fails, ((lt >> 16) & 255) > 200 && (lt & 255) < 120, "gemini left tip yellow (linear gradient)");
+        let tp: i32 = rgb_at(&ge, 64, vb(&ge, 3.0));
+        chk(&fails, ((tp >> 16) & 255) > 180 && ((tp >> 8) & 255) < 140, "gemini top tip red (linear gradient)");
+        chk(&fails, ge.mono == 0, "gemini not mono");
+    }
+    // multi-fill, named colour "gold"
+    let mi: PngImg = logo(&fails, "mistral-color", 128);
+    if (mi.err == PNG_OK) {
+        chk(&fails, rgb_near(rgb_at(&mi, vb(&mi, 5.1), vb(&mi, 5.1)), 0xFFD700, 2), "mistral gold (named)");
+        chk(&fails, rgb_near(rgb_at(&mi, vb(&mi, 5.0), vb(&mi, 18.8)), 0xE10500, 2), "mistral bottom red");
+        chk(&fails, rgb_near(rgb_at(&mi, vb(&mi, 12.0), vb(&mi, 11.9)), 0xFF8205, 2), "mistral middle bar");
+        chk(&fails, a_at(&mi, vb(&mi, 12.0), vb(&mi, 5.1)) == 0, "mistral gap clear");
+    }
+    let ds: PngImg = logo(&fails, "deepseek-color", 128);
+    if (ds.err == PNG_OK) {
+        // single fill: every solid pixel is the brand blue
+        let k2: i32 = 0; let nsol: i32 = 0; let nblue: i32 = 0;
+        while (k2 < ds.w * ds.h) {
+            if (ds.px[k2 * 4 + 3] as i32 == 255) {
+                nsol = nsol + 1;
+                if (rgb_near(rgb_at(&ds, k2 % ds.w, k2 / ds.w), 0x4D6BFE, 2) != 0) { nblue = nblue + 1; }
+            }
+            k2 = k2 + 1;
+        }
+        chk(&fails, nsol > 0 && nblue == nsol, "deepseek whale blue");
+    }
+    // other sizes and a non-square viewBox
+    let sm: PngImg = svg_decode_file(lobe("claude-color"), 24);
+    chk(&fails, sm.err == PNG_OK && sm.w == 24, "claude at 24 px");
+    let wide: PngImg = svg_decode("<svg viewBox=\"0 0 20 10\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#f00\"/><circle cx=\"15\" cy=\"5\" r=\"4\" fill=\"rgb(0,0,255)\" opacity=\".5\"/></svg>", 40);
+    chk(&fails, wide.err == PNG_OK && wide.w == 40 && wide.h == 20, "non-square viewBox size");
+    if (wide.err == PNG_OK) {
+        chk(&fails, rgb_at(&wide, 5, 10) == 0xFF0000 && a_at(&wide, 5, 10) == 255, "rect #f00");
+        chk(&fails, rgb_at(&wide, 30, 10) == 0x0000FF && near(a_at(&wide, 30, 10), 128, 2), "circle rgb() opacity .5");
+    }
+    // nonzero vs evenodd on two nested squares wound the same way
+    let nz: PngImg = svg_decode("<svg viewBox=\"0 0 10 10\"><path d=\"M0 0H10V10H0Z M3 3H7V7H3Z\"/></svg>", 20);
+    let eo: PngImg = svg_decode("<svg viewBox=\"0 0 10 10\"><path fill-rule=\"evenodd\" d=\"M0 0H10V10H0Z M3 3H7V7H3Z\"/></svg>", 20);
+    chk(&fails, nz.err == PNG_OK && a_at(&nz, 10, 10) == 255, "nonzero fills nested square");
+    chk(&fails, eo.err == PNG_OK && a_at(&eo, 10, 10) == 0 && a_at(&eo, 2, 2) == 255, "evenodd punches nested square");
+    // group inheritance + transform + style override
+    let gi: PngImg = svg_decode("<svg viewBox=\"0 0 10 10\"><g fill=\"white\" transform=\"translate(5 0)\"><rect width=\"5\" height=\"10\" style=\"fill:#00ff00\"/></g><g fill=\"orange\"><rect width=\"5\" height=\"10\"/></g></svg>", 10);
+    chk(&fails, gi.err == PNG_OK && rgb_at(&gi, 7, 5) == 0x00FF00 && rgb_at(&gi, 2, 5) == 0xFFA500, "group fill, transform, style");
+
+    // malformed input never crashes and reports an error
+    bad(&fails, "", "empty");
+    bad(&fails, "hello world", "no svg element");
+    bad(&fails, "<html><body/></html>", "wrong root");
+    bad(&fails, "<svg viewBox=\"0 0 24", "truncated attribute");
+    bad(&fails, "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0L10 10Z\"/>", "missing </svg>");
+    bad(&fails, "<svg viewBox=\"0 0 0 0\"></svg>", "empty viewBox");
+    bad(&fails, "<svg width=\"1em\" height=\"1em\"></svg>", "no usable size");
+    bad(&fails, "<svg viewBox=\"0 0 24 24\"><!-- open", "unterminated comment");
+    let junk: PngImg = svg_decode("<svg viewBox=\"0 0 24 24\"><path d=\"M1 1 L 5 x 9 9 A 1e999 -3 0 2 9 9 9 C\"/><circle r=\"-4\"/><rect width=\"nan\"/></svg>", 32);
+    chk(&fails, junk.err == PNG_OK, "bad path data renders up to the error");
+    let big: PngImg = svg_decode("<svg viewBox=\"0 0 24 24\"></svg>", 100000);
+    chk(&fails, big.err == SVG_E_SIZE, "size_px range");
+    let none: PngImg = svg_decode_file("/nonexistent/x.svg", 32);
+    chk(&fails, none.err != PNG_OK, "missing file");
+
+    // the asset path: .svg registers and draws like a PNG
+    let fc: *Faces = faces_new();
+    chk(&fails, faces_load(fc), "fonts load");
+    let ui: *Ui = ui_new(DEV_SMALL, theme_graphite(), fc);
+    let s1: i32 = asset_add(ui.assets, lobe("mistral-color"));
+    let s2: i32 = asset_add(ui.assets, lobe("openai"));
+    chk(&fails, asset_ok(ui.assets, s2) && asset_ok(ui.assets, s1) && asset_w(ui.assets, s1) == SVG_ASSET_PX, "svg asset decodes");
+    ui_begin(ui);
+    chk(&fails, k_image(ui, s1, 0, 0, 48, 48, FIT_CONTAIN) == PNG_OK, "k_image svg");
+    chk(&fails, k_image_tint(ui, s1, 60, 0, 48, 48, 0xFF0000) == PNG_OK, "k_image_tint svg");
+    let o: i32 = (dv(ui, 24) * ui.s.w + dv(ui, 84)) * 3;
+    chk(&fails, (ui.s.px[o] as i32) == 255 && (ui.s.px[o + 1] as i32) == 0, "tinted svg centre is tint");
+
+    if (fails == 0) { _zag_println("t_svg: PASS"); return 0; }
+    _zag_println(cat("t_svg: FAIL ", itos(fails)));
+    return 1;
+}
