@@ -46,7 +46,33 @@ if (k_image(...) != PNG_OK) { /* draw a fallback */ }   // missing files draw no
   - `currentColor` paints black, so `k_image_tint` recolours it. `img.mono == 1` means every fill was `currentColor`.
   - Not drawn: strokes, `clip-path`, `mask`, `filter`, text and `<use>`. Clipped or filtered groups draw unclipped and unfiltered.
   - Speed: a 24-unit logo decodes in 1–3 ms at 128 px, and all 861 Lobehub provider logos decode without error.
-- Line icons: `k_icon(ui, IC_*, cx, cy, size, rgb)` uses 49 bundled Lucide glyphs (`kit/icons_gen.zag`). To add more, put names in `tools/gen_icons.ts`, run `bun tools/gen_icons.ts`, then add the `IC_*` constants in `kit/kit.zag`.
+- Line icons: `k_icon(ui, IC_*, cx, cy, size, rgb)` uses 72 bundled Lucide glyphs (`kit/icons_gen.zag`). To add more, put names in `tools/gen_icons.ts`, run `bun tools/gen_icons.ts`, then add the `IC_*` constants in `kit/kit.zag`.
+
+## Effects: motion and light, one call each (`kit/fx.zag`)
+
+```zag
+k_activity(ui, ACTV_THINKING, cx, cy, 18.0, ui.th.accent);    // live status glyph
+k_shimmer(ui, ui.fm, "Thinking", x, base, TY_SM, text3, text1); // light sweep over text
+k_ping(ui, cx, cy, 16.0, ui.th.error);        // expanding ring ("live", Stop)
+k_breathe(ui, x, y, w, h, R_FULL, ui.th.warning);  // pulsing glow (waiting on you)
+k_dots(ui, cx, cy, 3.0, ui.th.text2);         // typing / streaming dots
+k_orbit(ui, cx, cy, 20.0, ui.th.accent);      // comet ring around a running avatar
+k_glow(ui, x, y, w, h, r, rgb, 12, 80);       // coloured soft glow outside a shape
+k_aura(ui, cx, cy, 200.0, ui.th.accent, 24);  // ambient radial light (dithered)
+k_backdrop(ui, x, y, w, h, 10, ui.th.s0, 110); // frosted glass over what is drawn
+k_skeleton(ui, x, y, w, h, R_SM);             // loading placeholder with sheen
+k_icon_fx(ui, IC_WRENCH, cx, cy, 18.0, rgb, alpha, rot_deg, scale);
+```
+
+- **Clock:** the host sets `ui.t` (seconds) before each render. Animated effects set `ui.anim = 1`, and `ui_begin` clears it, so after a render the host keeps redrawing only while something animates. With `ui.t == 0`, as in tests and screenshots, every effect draws its rest pose, so frames stay deterministic. `k_spinner` also spins with the clock.
+- **Activity kinds:** `ACTV_THINKING`, `TOOL`, `STREAMING`, `VERIFYING`, `COMPACTING`, `WAITING`, `ASKING`, `DONE`, `ERROR`, `SEARCHING`, `READING`, `WRITING`, `PAUSED` and `IDLE`. `actv_label(kind)` gives the short label, and `actv_active(kind)` is true while work is happening. These are the desktop's animated status icons.
+- **Rows:** set `r.actv = ACTV_*`.
+  - `LEAD_AVATAR` rows get the orbit ring while the activity is active.
+  - `LEAD_ACTIVITY` draws the live glyph as the row's lead.
+  - `LEAD_DOT` rows ping.
+- **Radius:** `k_rrect` and `k_rrect_a` clamp the radius to half the shorter side, so `R_FULL` always draws a capsule.
+- **Icons:** 72 Lucide icons, including activity glyphs (`IC_BULB`, `IC_WRENCH`, `IC_BOOK`, `IC_PEN`, `IC_SCAN`, `IC_HOURGLASS`, `IC_ASK`, `IC_CIRCLE_CHECK`, `IC_CIRCLE_X` …).
+- **Gallery:** `out/gallery/fx-gallery*.png` renders every effect at three clock values.
 
 ## Styles: shading without hand-stacked draw calls
 
@@ -113,3 +139,5 @@ The kit owns action codes 0..63. Apps define their own as `ACT_APP + n`. The leg
 - A function with an empty body `{ }` is silently dropped, and callers then fail with "unknown function". Write `{ return; }` for no-op hooks.
 - `@import` is only honoured at the top of a file, before the declarations.
 - `as` is the cast keyword, so it cannot be a variable name.
+- Don't redeclare a parameter with `let` (for example `let r: i32 = imin(r, …)`). The new variable shadows the parameter before its initializer runs, so it reads garbage. Use a new name.
+- Kit constants share one namespace with the app: prefix new families (`ACTV_*`, not `AG_*`).

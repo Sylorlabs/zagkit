@@ -137,12 +137,12 @@ fn render_icons_gallery(ui: *Ui) void {
     let y0: i32 = ui.safe_t;
     k_navbar(ui, 0, y0, ui.w, "Lucide icons", "", 110);
     k_hair(ui, 0, y0 + 44, ui.w, ui.th.border);
-    let cols: i32 = 4;
+    let cols: i32 = 6;
     let cw: i32 = (ui.w - 48) / cols;
     let i: i32 = 0;
     while (i < IC_COUNT) {
         let cx: i32 = 24 + (i % cols) * cw + cw / 2;
-        let cy: i32 = y0 + 84 + (i / cols) * 78;
+        let cy: i32 = y0 + 84 + (i / cols) * 74;
         k_icon(ui, i + 1, cx as f64, (cy - 14) as f64, 28.0, ui.th.text2);
         k_text_c(ui, ui.fm, icon_name(i + 1), cx as f64, (cy + 22) as f64, TY_XS, ui.th.text3);
         i = i + 1;
@@ -202,6 +202,26 @@ fn icon_name(kind: i32) []u8 {
     if (kind == IC_ARROW_UP) { return "arrow-up"; }
     if (kind == IC_MINUS) { return "minus"; }
     if (kind == IC_PANEL_OPEN) { return "menu"; }
+    if (kind == IC_BULB) { return "lightbulb"; }
+    if (kind == IC_WRENCH) { return "wrench"; }
+    if (kind == IC_BOOK) { return "book-open"; }
+    if (kind == IC_EYE) { return "eye"; }
+    if (kind == IC_ZAP) { return "zap"; }
+    if (kind == IC_CIRCLE_CHECK) { return "circle-check"; }
+    if (kind == IC_CIRCLE_X) { return "circle-x"; }
+    if (kind == IC_GLOBE) { return "globe"; }
+    if (kind == IC_LIST_CHECKS) { return "list-checks"; }
+    if (kind == IC_HAMMER) { return "hammer"; }
+    if (kind == IC_SCAN) { return "scan-search"; }
+    if (kind == IC_SHRINK) { return "minimize-2"; }
+    if (kind == IC_HOURGLASS) { return "hourglass"; }
+    if (kind == IC_ASK) { return "ask"; }
+    if (kind == IC_GAUGE) { return "gauge"; }
+    if (kind == IC_ROCKET) { return "rocket"; }
+    if (kind == IC_PEN) { return "pen-line"; }
+    if (kind == IC_DOT) { return "circle-dot"; }
+    if (kind == IC_MERGE) { return "git-merge"; }
+    if (kind == IC_LOADER) { return "loader"; }
     return "";
 }
 
@@ -349,6 +369,69 @@ fn render_style_gallery(ui: *Ui) void {
     k_home_indicator(ui);
 }
 
+// motion + light effects (kit/fx.zag) at a given clock value
+fn render_fx_gallery(ui: *Ui, t: f64) void {
+    ui_begin(ui);
+    ui.t = t;
+    k_rect(ui, 0, 0, ui.w, ui.h, ui.th.s1);
+    k_aura(ui, (ui.w / 2) as f64, 40.0, 260.0, ui.th.accent, 38);
+    k_status_bar(ui, "9:41");
+    let y0: i32 = ui.safe_t;
+    k_navbar(ui, 0, y0, ui.w, "Effects", "", 110);
+    let y: i32 = y0 + 60;
+    y = y + gal_head(ui, 16, y, "ACTIVITY");
+    let k: i32 = 1;
+    let cw: i32 = (ui.w - 32) / 5;
+    while (k <= ACTV_PAUSED) {
+        let cx: i32 = 16 + ((k - 1) % 5) * cw + cw / 2;
+        let cy: i32 = y + 22 + ((k - 1) / 5) * 64;
+        let col: i32 = ui.th.accent;
+        if (k == ACTV_DONE) { col = ui.th.success; }
+        if (k == ACTV_ERROR) { col = ui.th.error; }
+        if (k == ACTV_ASKING || k == ACTV_WAITING) { col = ui.th.warning; }
+        k_activity(ui, k, cx as f64, cy as f64, 22.0, col);
+        k_text_c(ui, ui.fr, actv_label(k), cx as f64, (cy + 30) as f64, TY_XS, ui.th.text3);
+        k = k + 1;
+    }
+    y = y + 3 * 64 + 12;
+    y = y + gal_head(ui, 16, y, "TEXT AND STATUS");
+    k_shimmer(ui, ui.fm, "Thinking about the plan", 16.0, (y + 18) as f64, TY_BASE, ui.th.text3, ui.th.text1);
+    k_dots(ui, (ui.w - 40) as f64, (y + 13) as f64, 3.0, ui.th.text2);
+    y = y + 40;
+    // waiting pill with breathing glow
+    k_breathe(ui, 16, y, 190, 36, R_FULL, ui.th.warning);
+    k_rrect(ui, 16, y, 190, 36, R_FULL, ui.th.s2);
+    k_disc(ui, 34.0, (y + 18) as f64, 4.0, ui.th.warning);
+    k_text(ui, ui.fm, "2 waiting on you", 46.0, (y + 23) as f64, TY_SM, ui.th.text1);
+    // stop button with ping
+    let sx: f64 = (ui.w - 40) as f64; let sy: f64 = (y + 18) as f64;
+    k_ping(ui, sx, sy, 18.0, ui.th.error);
+    k_disc(ui, sx, sy, 18.0, ui.th.text1);
+    k_rrect(ui, (sx - 6.0) as i32, (sy - 6.0) as i32, 12, 12, 3, ui.th.s1);
+    y = y + 60;
+    y = y + gal_head(ui, 16, y, "AGENTS");
+    let a: i32 = 0;
+    while (a < 4) {
+        let ax: f64 = (40 + a * 70) as f64; let ay: f64 = (y + 26) as f64;
+        if (a < 2) { k_orbit(ui, ax, ay, 22.0, ui.th.accent); }
+        k_avatar(ui, ax, ay, 36.0, accent_main(a), "KA", -1);
+        a = a + 1;
+    }
+    y = y + 70;
+    y = y + gal_head(ui, 16, y, "GLASS AND GLOW");
+    // stripes under a frosted panel
+    let i: i32 = 0;
+    while (i < 8) { k_rect(ui, 16 + i * 44, y, 22, 90, accent_main(i % 6)); i = i + 1; }
+    k_backdrop(ui, 40, y + 14, ui.w - 80, 62, 12, ui.th.s1, 120);
+    k_text(ui, ui.fm, "Frosted sheet", 56.0, (y + 50) as f64, TY_BASE, ui.th.text1);
+    y = y + 106;
+    k_glow(ui, 24, y + 10, 150, 44, R_LG, ui.th.accent, 18, 110);
+    k_rrect(ui, 24, y + 10, 150, 44, R_LG, ui.th.accent);
+    k_text_c(ui, ui.fm, "Primary", 99.0, (y + 38) as f64, TY_BASE, ui.th.on_accent);
+    k_skeleton(ui, 196, y + 14, ui.w - 220, 12, R_SM);
+    k_skeleton(ui, 196, y + 36, (ui.w - 220) * 2 / 3, 12, R_SM);
+}
+
 fn fnv(p: *u8, n: i32) i64 {
     let h: i64 = 1469598103934665603;
     let i: i32 = 0;
@@ -375,7 +458,7 @@ fn main() i32 {
     let ui: *Ui = ui_new(DEV_IPAD, theme_graphite(), fc);
     render_gallery(ui);
     emit(ui, dir, "kit-gallery");
-    let ui2: *Ui = ui_new(DEV_IPHONE, theme_graphite(), fc);
+    let ui2: *Ui = ui_new(DEV_IPAD, theme_graphite(), fc);
     render_icons_gallery(ui2);
     emit(ui2, dir, "icons-gallery");
     let ui3: *Ui = ui_new(DEV_IPAD, theme_graphite(), fc);
@@ -384,5 +467,12 @@ fn main() i32 {
     let ui4: *Ui = ui_new(DEV_IPAD, theme_paper(), fc);
     render_style_gallery(ui4);
     emit(ui4, dir, "style-gallery-light");
+    let ui5: *Ui = ui_new(DEV_IPHONE, theme_graphite(), fc);
+    render_fx_gallery(ui5, 0.0);
+    emit(ui5, dir, "fx-gallery");
+    render_fx_gallery(ui5, 0.55);
+    emit(ui5, dir, "fx-gallery-t055");
+    render_fx_gallery(ui5, 1.3);
+    emit(ui5, dir, "fx-gallery-t130");
     return 0;
 }

@@ -24,6 +24,13 @@ const ICONS: Record<string, string> = {
   IC_SHIELD: "shield-check", IC_QUESTION: "circle-question-mark", IC_UNDO: "rotate-ccw",
   IC_LOGOUT: "log-out", IC_LAYERS: "layers", IC_TERMINAL: "square-terminal",
   IC_ARROW_UP: "arrow-up", IC_MINUS: "minus", IC_PANEL_OPEN: "menu",
+  // kit v0.4: activity glyphs (kit/fx.zag k_activity) and richer rows
+  IC_BULB: "lightbulb", IC_WRENCH: "wrench", IC_BOOK: "book-open", IC_EYE: "eye",
+  IC_ZAP: "zap", IC_CIRCLE_CHECK: "circle-check", IC_CIRCLE_X: "circle-x",
+  IC_GLOBE: "globe", IC_LIST_CHECKS: "list-checks", IC_HAMMER: "hammer",
+  IC_SCAN: "scan-search", IC_SHRINK: "minimize-2", IC_HOURGLASS: "hourglass",
+  IC_ASK: "message-circle-question-mark", IC_GAUGE: "gauge", IC_ROCKET: "rocket",
+  IC_PEN: "pen-line", IC_DOT: "circle-dot", IC_MERGE: "git-merge", IC_LOADER: "loader-circle",
 };
 const SRC = "/Users/Shared/micah/Documents/koryphaios-mobile/node_modules/lucide-react-native/dist/esm/icons";
 const OUT = new URL("../kit/icons_gen.zag", import.meta.url).pathname;
@@ -78,9 +85,29 @@ function arcToCubics(x1: number, y1: number, rx0: number, ry0: number, rot: numb
   return out;
 }
 
+// path tokenizer: numbers, commands, and arc flags as single digits
+// (minified paths pack them: "a1.5 1.5 0 00-2.4-1.5" = flags 0,0 then -2.4)
+function tokenize(d: string): string[] {
+  const out: string[] = [];
+  const numRe = /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/;
+  let i = 0, cmd = "", argi = 0;
+  while (i < d.length) {
+    const ch = d[i];
+    if (/[MmLlHhVvCcSsQqTtAaZz]/.test(ch)) { out.push(ch); cmd = ch; argi = 0; i++; continue; }
+    if (/[\s,]/.test(ch)) { i++; continue; }
+    if ((cmd === "A" || cmd === "a") && (argi % 7 === 3 || argi % 7 === 4) && (ch === "0" || ch === "1")) {
+      out.push(ch); argi++; i++; continue;
+    }
+    const m = d.slice(i).match(numRe);
+    if (!m) { i++; continue; }
+    out.push(m[0]); argi++; i += m[0].length;
+  }
+  return out;
+}
+
 // flatten a path `d` into subpaths of points (each a stroked polyline)
 function parsePath(d: string): { pts: Pt[]; closed: boolean }[] {
-  const toks = d.match(/[MmLlHhVvCcSsQqTtAaZz]|-?\d*\.?\d+(?:e[+-]?\d+)?/g) || [];
+  const toks = tokenize(d);
   const subs: { pts: Pt[]; closed: boolean }[] = [];
   let i = 0, x = 0, y = 0, sx = 0, sy = 0, px = 0, py = 0, pcx = 0, pcy = 0;
   let cur: Pt[] = [];

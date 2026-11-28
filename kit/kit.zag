@@ -18,6 +18,7 @@
 @import("svg.zag")
 @import("icons_gen.zag")
 @import("assets.zag")
+@import("fx.zag")
 
 // ------------------------------------------------------------- roles --
 const ROLE_BUTTON: i32 = 1;
@@ -109,6 +110,14 @@ struct Ui {
     // scratch: stroke points (device px) and wrapped line ranges
     pt: *f64, npt: i32,
     ic_x: f64, ic_y: f64, ic_u: f64,
+    // icon transform extras (kit/fx.zag k_icon_fx): rotation as cos/sin and
+    // stroke alpha; ic_begin resets them so plain k_icon is unchanged
+    ic_cs: f64, ic_sn: f64, ic_a: i32,
+    // animation clock (kit/fx.zag): t = seconds, set by the host before each
+    // render (tests leave it 0, so frames stay deterministic). Animated
+    // widgets set anim = 1; ui_begin clears it, and a host keeps redrawing
+    // while it is set after a render.
+    t: f64, anim: i32,
     ln: *i32, nln: i32
 }
 
@@ -149,6 +158,8 @@ fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
     ui.nhit = 0; ui.rec = 1; ui.hdrop = 0;
     ui.ox = 0; ui.kb = 0; ui.embed = 0; ui.audit = 1; ui.ov = 0;
     ui.pressed_id = -1;
+    ui.ic_cs = 1.0; ui.ic_sn = 0.0; ui.ic_a = 255;
+    ui.t = 0.0; ui.anim = 0;
     ui.pt = (_zag_malloc(8 * 512 + 64) as *f64); ui.npt = 0;
     ui.ln = (_zag_malloc(@sizeOf[i32]() * 1024 + 64) as *i32); ui.nln = 0;
     ui.svx = (_zag_malloc(@sizeOf[i32]() * 16 * 5 + 64) as *i32);
@@ -161,7 +172,7 @@ fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
 
 // start a frame: forget hits, reset the clip and the audit counters
 fn ui_begin(ui: *Ui) void {
-    ui.nhit = 0; ui.hdrop = 0; ui.ov = 0; ui.ox = 0; ui.rec = 1;
+    ui.nhit = 0; ui.hdrop = 0; ui.ov = 0; ui.ox = 0; ui.rec = 1; ui.anim = 0;
     ui.nsv = 0; ui.v_on = 0; ui.vy0 = -100000; ui.vy1 = 100000;
     ui.vitems = 0; ui.vdrawn = 0; ui.vskip = 0;
     ui_noclip(ui);
@@ -333,12 +344,14 @@ fn k_rect_a(ui: *Ui, x: i32, y: i32, w: i32, h: i32, rgb: i32, a: i32) void {
 
 fn k_rrect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32) void {
     audit_x(ui, x as f64, (x + w) as f64, "rrect");
-    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r), rgb, 255);
+    let rc: i32 = imin(r, imin(w, h) / 2);   // R_FULL = capsule
+    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, rc), rgb, 255);
 }
 
 fn k_rrect_a(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32, a: i32) void {
     audit_x(ui, x as f64, (x + w) as f64, "rrect");
-    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, r), rgb, a);
+    let rc: i32 = imin(r, imin(w, h) / 2);   // R_FULL = capsule
+    fill_round_rect(ui.s, dx(ui, x), dv(ui, y), dv(ui, w), dv(ui, h), dv(ui, rc), rgb, a);
 }
 
 // 1-device-pixel outline (a true hairline at every scale)
@@ -676,23 +689,49 @@ const IC_TERMINAL: i32 = 49;
 const IC_ARROW_UP: i32 = 50;
 const IC_MINUS: i32 = 51;
 const IC_PANEL_OPEN: i32 = 52;   // "menu" (three lines)
-const IC_COUNT: i32 = 52;   // last icon id (tools/gen_icons.ts)
+const IC_BULB: i32 = 53;
+const IC_WRENCH: i32 = 54;
+const IC_BOOK: i32 = 55;
+const IC_EYE: i32 = 56;
+const IC_ZAP: i32 = 57;
+const IC_CIRCLE_CHECK: i32 = 58;
+const IC_CIRCLE_X: i32 = 59;
+const IC_GLOBE: i32 = 60;
+const IC_LIST_CHECKS: i32 = 61;
+const IC_HAMMER: i32 = 62;
+const IC_SCAN: i32 = 63;
+const IC_SHRINK: i32 = 64;
+const IC_HOURGLASS: i32 = 65;
+const IC_ASK: i32 = 66;
+const IC_GAUGE: i32 = 67;
+const IC_ROCKET: i32 = 68;
+const IC_PEN: i32 = 69;
+const IC_DOT: i32 = 70;
+const IC_MERGE: i32 = 71;
+const IC_LOADER: i32 = 72;
+const IC_COUNT: i32 = 72;   // last icon id (tools/gen_icons.ts)
 
 fn ic_begin(ui: *Ui, cx: f64, cy: f64, size: f64) void {
     ui.ic_x = cx; ui.ic_y = cy; ui.ic_u = size / 24.0; ui.npt = 0;
+    ui.ic_cs = 1.0; ui.ic_sn = 0.0; ui.ic_a = 255;
 }
 
 // grid point -> device px into the stroke buffer
 fn ip(ui: *Ui, gx: f64, gy: f64) void {
     if (ui.npt >= 250) { return; }
-    ui.pt[ui.npt * 2] = dxf(ui, ui.ic_x + (gx - 12.0) * ui.ic_u);
-    ui.pt[ui.npt * 2 + 1] = dyf(ui, ui.ic_y + (gy - 12.0) * ui.ic_u);
+    let ux: f64 = gx - 12.0; let uy: f64 = gy - 12.0;
+    if (ui.ic_sn != 0.0) {
+        let rx: f64 = ux * ui.ic_cs - uy * ui.ic_sn;
+        uy = ux * ui.ic_sn + uy * ui.ic_cs; ux = rx;
+    }
+    ui.pt[ui.npt * 2] = dxf(ui, ui.ic_x + ux * ui.ic_u);
+    ui.pt[ui.npt * 2 + 1] = dyf(ui, ui.ic_y + uy * ui.ic_u);
     ui.npt = ui.npt + 1;
 }
 
 fn istroke(ui: *Ui, rgb: i32) void {
     let wd: f64 = 2.0 * ui.ic_u * (ui.sc as f64);
-    stroke_polyline(ui.s, ui.pt, ui.npt, wd, rgb, 255);
+    stroke_polyline(ui.s, ui.pt, ui.npt, wd, rgb, ui.ic_a);
     ui.npt = 0;
 }
 
@@ -727,7 +766,7 @@ fn irrect(ui: *Ui, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, rgb: i32) void {
 
 fn idot(ui: *Ui, gx: f64, gy: f64, r: f64, rgb: i32) void {
     fill_disc(ui.s, dxf(ui, ui.ic_x + (gx - 12.0) * ui.ic_u), dyf(ui, ui.ic_y + (gy - 12.0) * ui.ic_u),
-              r * ui.ic_u * (ui.sc as f64), rgb, 255);
+              r * ui.ic_u * (ui.sc as f64), rgb, ui.ic_a);
 }
 
 fn k_icon(ui: *Ui, kind: i32, cx: f64, cy: f64, size: f64, rgb: i32) void {
@@ -735,7 +774,10 @@ fn k_icon(ui: *Ui, kind: i32, cx: f64, cy: f64, size: f64, rgb: i32) void {
     ic_begin(ui, cx, cy, size);
     k_icon_gen(ui, kind, rgb);   // real Lucide paths (icons_gen.zag)
 }
-fn k_spinner(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32, phase: i32) void {
+fn k_spinner(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32, phase0: i32) void {
+    // spins with the frame clock (kit/fx.zag); phase0 is the rest pose
+    let phase: i32 = phase0;
+    if (ui.t != 0.0) { phase = phase0 + ((fx_phase(ui, 1.0, 0.0) * 12.0) as i32); }
     let k: i32 = 0;
     while (k < 12) {
         let a: f64 = ((k as f64) * 30.0 + (phase as f64) * 30.0) * 0.017453292519943295;
@@ -1187,6 +1229,7 @@ fn k_avatar(ui: *Ui, cx: f64, cy: f64, d: f64, tint: i32, initials: []u8, status
 const LEAD_NONE: i32 = 0;
 const LEAD_TILE: i32 = 1;     // coloured rounded-square icon tile (Settings)
 const LEAD_AVATAR: i32 = 2;   // agent glyph
+const LEAD_ACTIVITY: i32 = 7; // live activity glyph (r.actv, kit/fx.zag)
 const LEAD_DOT: i32 = 3;      // status dot
 const LEAD_ICON: i32 = 4;     // plain tinted icon
 const LEAD_SPIN: i32 = 5;     // running spinner
@@ -1199,7 +1242,9 @@ struct Row {
     id: i32, act: i32, arg: i32, state: i32, role: i32,
     trail_rgb: i32,
     corners: i32,     // set by k_section: 1 top, 2 bottom, 3 both (fill rounding)
-    mono: i32         // render sub in the mono code face (log lines)
+    mono: i32,        // render sub in the mono code face (log lines)
+    actv: i32         // kit/fx ACTV_* live activity (-1 none): an avatar lead
+                      // gets the orbit ring while active; LEAD_ACTIVITY draws it
 }
 
 fn row_new(title: []u8, sub: []u8, id: i32, act: i32, arg: i32) Row {
@@ -1208,7 +1253,7 @@ fn row_new(title: []u8, sub: []u8, id: i32, act: i32, arg: i32) Row {
         .lead = LEAD_NONE, .icon = 0, .tint = -1, .status = -1,
         .chevron = 1, .badge = 0, .progress = -1, .sw = -1, .selected = 0,
         .id = id, .act = act, .arg = arg, .state = ST_DEFAULT, .role = ROLE_LINK,
-        .trail_rgb = -1, .corners = 0, .mono = 0
+        .trail_rgb = -1, .corners = 0, .mono = 0, .actv = -1
     };
     return r;
 }
@@ -1226,7 +1271,7 @@ fn lead_w(r: *Row) i32 {
     if (r.lead == LEAD_TILE) { return 20; }
     if (r.lead == LEAD_AVATAR) { return 30; }
     if (r.lead == LEAD_DOT) { return 8; }
-    if (r.lead == LEAD_ICON || r.lead == LEAD_SPIN || r.lead == LEAD_IMAGE) { return 20; }
+    if (r.lead == LEAD_ICON || r.lead == LEAD_SPIN || r.lead == LEAD_IMAGE || r.lead == LEAD_ACTIVITY) { return 20; }
     return 0;
 }
 
@@ -1270,9 +1315,16 @@ fn k_row(ui: *Ui, x: i32, y: i32, w: i32, r: *Row) i32 {
     } else if (r.lead == LEAD_AVATAR) {
         let at: i32 = r.tint;
         if (at < 0) { at = ui.th.text3; }
+        if (r.actv >= 0 && actv_active(r.actv) != 0) { k_orbit(ui, lx + 15.0, cy, 18.5, ui.th.accent); }
         k_avatar(ui, lx + 15.0, cy, 30.0, at, r.initials, r.status);
     } else if (r.lead == LEAD_DOT) {
+        // a dot with live activity (e.g. ACTV_ASKING) pings to draw the eye
+        if (r.actv >= 0 && actv_active(r.actv) != 0) { k_ping(ui, lx + 4.0, cy, 5.0, tn); }
         k_disc(ui, lx + 4.0, cy, 3.5, tn);
+    } else if (r.lead == LEAD_ACTIVITY) {
+        let ac: i32 = r.tint;
+        if (ac < 0) { ac = ui.th.accent; }
+        k_activity(ui, r.actv, lx + 10.0, cy, 20.0, ac);
     } else if (r.lead == LEAD_SPIN) {
         k_spinner(ui, lx + 10.0, cy, 8.0, tn, 0);
     } else if (r.lead == LEAD_IMAGE) {
