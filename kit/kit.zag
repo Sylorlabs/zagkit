@@ -279,6 +279,33 @@ fn hit_find(ui: *Ui, id: i32) i32 {
     return -1;
 }
 
+// number of hits whose stable id was already used this frame by a hit with a
+// different action (act/arg). Such pairs make id-based routing (tests,
+// accessibility, nav_tap_id) pick the wrong control. 0 is the healthy value.
+// Same id + same action (e.g. a row and its trailing glyph) is allowed.
+// `first` receives the first conflicting id (or -1).
+fn hit_dup_count(ui: *Ui, first: *i32) i32 {
+    first.* = -1;
+    let n: i32 = 0;
+    let i: i32 = 1;
+    while (i < ui.nhit) {
+        let j: i32 = 0;
+        let bad: i32 = 0;
+        while (j < i && bad == 0) {
+            let a: *Hit = &ui.hits[i];
+            let b: *Hit = &ui.hits[j];
+            if (a.id == b.id && a.id >= 0 && (a.act != b.act || a.arg != b.arg)) { bad = 1; }
+            j = j + 1;
+        }
+        if (bad != 0) {
+            if (first.* < 0) { first.* = ui.hits[i].id; }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
 // topmost hit containing (x, y) in points, or -1
 fn hit_test(ui: *Ui, x: i32, y: i32) i32 {
     let i: i32 = ui.nhit - 1;
