@@ -36,6 +36,8 @@ k_icon_png(ui, MONO, cx, cy, 20.0, ui.th.text2);        // same shape as k_icon
 if (k_image(...) != PNG_OK) { /* draw a fallback */ }   // missing files draw nothing
 ```
 
+- The asset table grows as needed, so a whole logo set (hundreds of files) can be registered.
+- `asset_mono(ui.assets, id)` is 1 for a monochrome SVG. A list row with `r.lead = LEAD_IMAGE; r.icon = id; r.tint = -1` draws colour logos as-is and tints mono marks to `th.text1` automatically, so one call handles both kinds of brand mark in light and dark themes.
 - Decoding happens on first draw. The scaled, premultiplied copy is cached per asset, so steady frames only blend.
 - `ui.assets.root` prefixes relative paths, for example an iOS bundle's resource dir.
 - PNG support covers 8-bit gray, RGB, palette, gray+alpha and RGBA, non-interlaced. 16-bit and interlaced files return typed errors.

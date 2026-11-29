@@ -75,11 +75,20 @@ fn asset_find(am: *Assets, path: []u8) i32 {
     return -1;
 }
 
-// register a PNG (idempotent: the same path returns the same id). -1 if full.
+// register a PNG or SVG (idempotent: the same path returns the same id). The
+// table grows as needed.
 fn asset_add(am: *Assets, path: []u8) i32 {
     let f: i32 = asset_find(am, path);
     if (f >= 0) { return f; }
-    if (am.n >= am.cap) { return -1; }
+    if (am.n >= am.cap) {
+        // grow: apps register logo sets far larger than the first 64
+        let nc: i32 = am.cap * 2;
+        let na: *Asset = (_zag_malloc(@sizeOf[Asset]() * nc + 64) as *Asset);
+        let i: i32 = 0;
+        while (i < am.n) { na[i] = am.a[i]; i = i + 1; }
+        am.a = na;
+        am.cap = nc;
+    }
     let ap: *Asset = &am.a[am.n];
     ap.path = path;
     ap.state = AS_UNLOADED;
@@ -257,4 +266,11 @@ fn k_icon_png(ui: *Ui, id: i32, cx: f64, cy: f64, size: f64, rgb: i32) i32 {
     let x: i32 = ((cx - size / 2.0) + 0.5) as i32;
     let y: i32 = ((cy - size / 2.0) + 0.5) as i32;
     return k_image_ex(ui, id, x, y, s, s, FIT_CONTAIN, rgb, 255);
+}
+
+// 1 when the asset is a monochrome SVG (every fill currentColor): draw it with
+// k_image_tint. PNGs and colour SVGs return 0.
+fn asset_mono(am: *Assets, id: i32) i32 {
+    if (asset_ok(am, id) == 0) { return 0; }
+    return am.a[id].img.mono;
 }
