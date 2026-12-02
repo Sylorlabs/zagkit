@@ -150,6 +150,14 @@ pub struct Glass {
     by: f64,
     bw: f64,
     bh: f64,
+    // Legibility, 0..1: backdrop-adaptive dimming of the transmission so WHITE
+    // content on the glass stays readable over bright or saturated backdrops
+    // (what Apple's dark-appearance glass does). The transmitted luminance L is
+    // compressed toward a ceiling of 0.16 by 1/sqrt(1 + (L/0.16)^2): a dark
+    // backdrop is left nearly alone, a bright one is pulled down to where white
+    // text keeps ~5:1 contrast. The rim, specular and glow are not dimmed, so
+    // the material keeps its edge. 0 = off (light-appearance content).
+    legibility: f64,
 }
 
 // The default is the REGULAR liquid-glass material: a thin, clear slab with a
@@ -201,6 +209,7 @@ pub fn glass_default(x: f64, y: f64, w: f64, h: f64) Glass {
         .uk = 0.0,
         .ax = 0.0, .ay = 0.0, .aw = 0.0, .ah = 0.0,
         .bx = 0.0, .by = 0.0, .bw = 0.0, .bh = 0.0,
+        .legibility = 0.0,
     };
 }
 
@@ -432,7 +441,7 @@ fn outline(g: Glass, cx: f64, cy: f64, hw: f64, hh: f64, px: f64, py: f64) sdf.S
 // The corner radius a shadow of this shape should follow. A shadow has to use
 // the same outline as the panel or it haloes: `min(hw,hh) * 0.62` was the
 // superellipse's effective corner and turned the window's own shadow into an
-// oval. A merged pair casts the shadow of its capsule-shaped bounding box.
+// oval. (A merged pair's shadow follows the merged outline: `shadow_dist`.)
 pub fn shadow_radius(g: Glass, hw: f64, hh: f64) f64 {
     if (g.uk > 0.0) { return m.min_d(hw, hh); }
     if (g.radius > 0.0) { return m.clamp_d(g.radius, 0.0, m.min_d(hw, hh)); }
@@ -528,6 +537,21 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let sg: f64 = c_g.y;
     let sb: f64 = c_b.z;
 
+    // ── light-backdrop edge ──
+    // Over white, refraction bends white into white and a white rim adds
+    // white: the glass vanishes. Apple's answer is a darker refracted band and
+    // a crisp dark line just inside the outline, so the edge is defined by
+    // shade instead of light. `light` is how bright the backdrop behind this
+    // pixel is, scaled by adaptive contrast.
+    let lum0: f64 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+    let light: f64 = m.smoothstep(0.25, 0.80, lum0) * g.adapt;
+    let lband: f64 = m.exp_d(0.0 - depth / (bev * 0.45));
+    // The dark line is a ring just inside the specular rim (highlight, then
+    // shade), so the edge reads crisp rather than as one soft gradient.
+    let lt: f64 = (depth - g.rim_w * 1.6) / (g.rim_w * 1.1);
+    let lline: f64 = m.exp_d(0.0 - lt * lt);
+    let lshade: f64 = 1.0 - light * (0.25 * lband + 0.55 * lline);
+
     // ── vibrancy + adaptive contrast ──
     // Saturation about the pixel's own luminance, then a lift on dark and a
     // dim on bright backdrops. Both vanish at vib = 1, adapt = 0.
@@ -540,6 +564,21 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     sr = sr * dim + lift;
     sg = sg * dim + lift;
     sb = sb * dim + lift * 1.04;
+
+    // ── legibility: compress bright transmission toward a 0.16 ceiling ──
+    if (g.legibility > 0.0) {
+        let lum2: f64 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+        let q2: f64 = lum2 / 0.16;
+        let kl: f64 = 1.0 / m.sqrt_d(1.0 + q2 * q2);
+        let sl: f64 = 1.0 - m.saturate(g.legibility) * (1.0 - kl);
+        // Dimming a saturated colour muddies it (yellow goes olive); lift
+        // its chroma in proportion, as Apple's vibrancy does under dark glass.
+        let lum3: f64 = lum2 * sl;
+        let ch: f64 = 1.0 + 0.7 * (1.0 - sl);
+        sr = m.max_d(lum3 + (sr * sl - lum3) * ch, 0.0);
+        sg = m.max_d(lum3 + (sg * sl - lum3) * ch, 0.0);
+        sb = m.max_d(lum3 + (sb * sl - lum3) * ch, 0.0);
+    }
 
     // ── Beer-Lambert absorption over the path through the slab ──
     let sin_i: f64 = m.saturate(m.len2(nx, ny));
@@ -564,9 +603,9 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let dark: f64 = 1.0 - g.edge_dark * m.exp_d(0.0 - depth / (bev * 0.30));
 
     let gain: f64 = g.gain;
-    let trans_r: f64 = sr * tr * ao * dark * gain;
-    let trans_g: f64 = sg * tg * ao * dark * gain;
-    let trans_b: f64 = sb * tb * ao * dark * gain;
+    let trans_r: f64 = sr * tr * ao * dark * lshade * gain;
+    let trans_g: f64 = sg * tg * ao * dark * lshade * gain;
+    let trans_b: f64 = sb * tb * ao * dark * lshade * gain;
 
     // ── Fresnel reflection of the studio environment ──
     let fres_raw: f64 = m.fresnel_dielectric(nz, g.ior);
@@ -624,10 +663,12 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let key_side: f64 = fpos * fpos * fpos;
     let far_side: f64 = fneg * fneg * fneg * 0.55;
     let rim_fall: f64 = m.exp_d(0.0 - depth / g.rim_w);
-    let rim_term: f64 = g.rim * rim_fall * (0.16 + key_side + far_side) * (1.0 + 2.0 * pg);
+    let rim_term: f64 = g.rim * rim_fall * (0.16 + key_side + far_side) * (1.0 + 2.0 * pg)
+                        * (1.0 - 0.35 * light);
     // Inner glow: the same light spread over the bevel, brighter toward the key.
     let glow_fall: f64 = m.exp_d(0.0 - depth / (bev * 0.42));
-    let glow_term: f64 = g.glow * glow_fall * (0.30 + 0.70 * fpos + 0.35 * fneg) * (1.0 + pg);
+    let glow_term: f64 = g.glow * glow_fall * (0.30 + 0.70 * fpos + 0.35 * fneg) * (1.0 + pg)
+                         * (1.0 - 0.50 * light);
     let face_pg: f64 = pg * 0.10;
 
     let lit: f64 = spec_key2 + spec_fill;
@@ -658,48 +699,103 @@ pub fn shadow(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
               contact_r * s, contact_a);
 }
 
+// The shadow's box, in device pixels: the shape's box grown by the offset (on
+// its side only) and the lobes' reach. render/gpu.zag uses the same numbers so
+// both paths cover the same pixels.
+pub fn shadow_reach(amb_r: f64, con_r: f64) f64 {
+    return m.max_d(amb_r * 2.0, con_r * 1.2) + 3.0;
+}
+pub fn shadow_x0(g: Glass, dx: f64, amb_r: f64, con_r: f64) i32 {
+    return m.floor_d(g.x + m.min_d(dx, 0.0) - shadow_reach(amb_r, con_r)) as i32;
+}
+pub fn shadow_x1(g: Glass, dx: f64, amb_r: f64, con_r: f64) i32 {
+    return m.ceil_d(g.x + g.w + m.max_d(dx, 0.0) + shadow_reach(amb_r, con_r)) as i32;
+}
+pub fn shadow_y0(g: Glass, dy: f64, amb_r: f64, con_r: f64) i32 {
+    return m.floor_d(g.y + m.min_d(dy, 0.0) - shadow_reach(amb_r, con_r)) as i32;
+}
+pub fn shadow_y1(g: Glass, dy: f64, amb_r: f64, con_r: f64) i32 {
+    return m.ceil_d(g.y + g.h + m.max_d(dy, 0.0) + shadow_reach(amb_r, con_r)) as i32;
+}
+
+// The distance a shadow lobe falls off from: the shape moved by (ox, oy). A
+// merged pair uses the merged outline itself (the smooth union), so the bridge
+// casts a bridge-shaped shadow instead of a bounding capsule's; a single shape
+// uses an exact rounded box (the squircle's field saturates far outside it).
+fn shadow_dist(g: Glass, px: f64, py: f64, ox: f64, oy: f64) f64 {
+    let hw: f64 = g.w * 0.5;
+    let hh: f64 = g.h * 0.5;
+    let cx: f64 = g.x + hw;
+    let cy: f64 = g.y + hh;
+    if (g.uk > 0.0) {
+        let s: sdf.Sd = outline(g, cx, cy, hw, hh, px - ox, py - oy);
+        return s.d;
+    }
+    let r: sdf.Sd = sdf.round_box(cx + ox, cy + oy, hw, hh, shadow_radius(g, hw, hh), px, py);
+    return r.d;
+}
+
+// max(d, 0), rounded over [-w, w] so the falloff has no crease where it meets
+// the plateau under an offset shape (C1: value and slope continuous).
+pub fn soft_pos(d: f64, w: f64) f64 {
+    if (d >= w) { return d; }
+    if (d <= 0.0 - w) { return 0.0; }
+    let t: f64 = d + w;
+    return t * t / (4.0 * w);
+}
+
+// Shadow opacity at one pixel.
+//
+// The lobes are measured from the OFFSET shape, and they are full strength
+// everywhere inside it (the plateau): a shadow dropped 8 pt is dark directly
+// under the panel's lower edge, not only past the offset outline. The old
+// shadow painted only outside the offset outline, so any vertical offset left
+// an unshadowed slab between the panel and its shadow.
+//
+// What is masked is the CASTING shape (no offset), with the complement of the
+// panel's own anti-aliased coverage, so the shadow meets the glass edge with
+// no gap and no double darkening, and a shadow drawn before a separate
+// snapshot (shadow_cmd, then glass) never lands under the glass.
+//
+// The contact lobe sits at 40% of the offset: occlusion right under a surface
+// does not travel with the key light the way the ambient shadow does.
+pub fn shadow_alpha(g: Glass, px: f64, py: f64, dx: f64, dy: f64,
+                    amb_r: f64, amb_a: f64, con_r: f64, con_a: f64) f64 {
+    let hw: f64 = g.w * 0.5;
+    let hh: f64 = g.h * 0.5;
+    let cast: sdf.Sd = outline(g, g.x + hw, g.y + hh, hw, hh, px, py);
+    let mask: f64 = m.saturate(0.5 + cast.d);
+    if (mask <= 0.0) { return 0.0; }
+    let da: f64 = soft_pos(shadow_dist(g, px, py, dx, dy), amb_r * 0.25);
+    let dc: f64 = soft_pos(shadow_dist(g, px, py, dx * 0.4, dy * 0.4), con_r * 0.5);
+    // Polynomial falloff, not exponential: it reaches exactly zero at its own
+    // reach, so the pass cannot leave a rectangular step at the edge of its
+    // bounding box, and it costs one multiply instead of pow+exp.
+    let ta: f64 = m.saturate(1.0 - da / (amb_r * 1.9));
+    let tc: f64 = m.saturate(1.0 - dc / (con_r * 1.1));
+    let amb: f64 = amb_a * ta * ta * ta * ta;
+    let con: f64 = con_a * tc * tc * tc;
+    return m.saturate(amb + con) * mask;
+}
+
 // As `shadow`, with everything already in device pixels.
 pub fn shadow_px(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
               ambient_r: f64, ambient_a: f64,
               contact_r: f64, contact_a: f64) void {
-    let cx: f64 = g.x + g.w * 0.5 + dx;
-    let cy: f64 = g.y + g.h * 0.5 + dy;
-    let hw: f64 = g.w * 0.5;
-    let hh: f64 = g.h * 0.5;
-    let reach: f64 = ambient_r * 2.0 + 3.0;
-    let x0: i32 = m.floor_d(cx - hw - reach) as i32;
-    let x1: i32 = m.ceil_d(cx + hw + reach) as i32;
-    let y0: i32 = m.floor_d(cy - hh - reach) as i32;
-    let y1: i32 = m.ceil_d(cy + hh + reach) as i32;
+    let x0: i32 = shadow_x0(g, dx, ambient_r, contact_r);
+    let x1: i32 = shadow_x1(g, dx, ambient_r, contact_r);
+    let y0: i32 = shadow_y0(g, dy, ambient_r, contact_r);
+    let y1: i32 = shadow_y1(g, dy, ambient_r, contact_r);
     let py: i32 = y0;
     while (py < y1) {
         let px: i32 = x0;
         while (px < x1) {
             let fx: f64 = (px as f64) + 0.5;
             let fy: f64 = (py as f64) + 0.5;
-            // An exact rounded-box distance (not the superellipse's near-field
-            // approximation): a shadow has to reach zero smoothly at its own
-            // reach, and the squircle field saturates when far outside it.
-            let sd0: sdf.Sd = sdf.round_box(cx, cy, hw, hh, shadow_radius(g, hw, hh), fx, fy);
-            // Outside the shape only: the panel itself will paint over the rest.
-            // Outside the outline only. A shadow painted *under* the glass
-            // would land in the backdrop that paint() then snapshots, and the
-            // panel would refract its own shadow — a smoked centre and a dark
-            // mark at the shape's centre where the refraction slope is zero.
-            let d: f64 = sd0.d;
-            if (d > 0.0) {
-                // Polynomial falloff, not exponential: it reaches exactly zero
-                // at its own reach, so the pass cannot leave a rectangular step
-                // at the edge of its bounding box (an exponential never gets
-                // there), and it costs one multiply instead of pow+exp.
-                let ta: f64 = m.saturate(1.0 - d / (ambient_r * 1.9));
-                let tc: f64 = m.saturate(1.0 - d / (contact_r * 1.1));
-                let amb: f64 = ambient_a * ta * ta * ta * ta;
-                let con: f64 = contact_a * tc * tc * tc;
-                let a: f64 = m.saturate(amb + con);
-                if (a > 0.002) {
-                    hdr.fb_blend(fb, px, py, m.v3(0.0, 0.0, 0.0), a);
-                }
+            let a: f64 = shadow_alpha(g, fx, fy, dx, dy, ambient_r, ambient_a,
+                                      contact_r, contact_a);
+            if (a > 0.002) {
+                hdr.fb_blend(fb, px, py, m.v3(0.0, 0.0, 0.0), a);
             }
             px = px + 1;
         }

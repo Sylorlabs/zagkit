@@ -240,7 +240,8 @@ pub fn glass_cmd(fb: @borrows_mut *hdr.Fb, gl0: glass.Glass, shadow_on: i32,
     // always the default); 41-43 carry the pointer light and the smooth union,
     // with the union's rectangles in lanes 5/17/26/43 (expn and frost are
     // unused by a union).
-    put(fb, i, 24, gl.vib);
+    // Lane 24 packs vibrancy with legibility (both 1/16384 precision).
+    put(fb, i, 24, glass.pack2(gl.vib * 256.0, gl.legibility * 256.0));
     put(fb, i, 25, glass.pack2(gl.adapt * 256.0, gl.glow * 256.0));
     put(fb, i, 26, 0.0);
     put(fb, i, 41, glass.pack2(gl.mx, gl.my));
@@ -279,6 +280,32 @@ pub fn shadow_cmd(fb: @borrows_mut *hdr.Fb, gl0: glass.Glass,
     put(fb, i, 8, amb_r); put(fb, i, 9, amb_a);
     put(fb, i, 10, con_r); put(fb, i, 11, con_a);
     put(fb, i, 12, gl.radius);
+    // A merged pair casts the merged outline's shadow: carry the union.
+    put(fb, i, 13, gl.uk);
+    put(fb, i, 14, glass.pack2(gl.ax, gl.ay));
+    put(fb, i, 15, glass.pack2(gl.aw, gl.ah));
+    put(fb, i, 16, glass.pack2(gl.bx, gl.by));
+    put(fb, i, 17, glass.pack2(gl.bw, gl.bh));
+}
+
+// Rebuild the casting shape a `shadow_cmd` described (device pixels).
+pub fn shadow_glass_from(fb: @borrows_mut *hdr.Fb, i: i32) glass.Glass {
+    let gl: glass.Glass = glass.glass_default(lane_at(fb, i, 1), lane_at(fb, i, 2),
+                                              lane_at(fb, i, 3), lane_at(fb, i, 4));
+    gl.expn = lane_at(fb, i, 5);
+    gl.radius = lane_at(fb, i, 12);
+    gl.uk = lane_at(fb, i, 13);
+    if (gl.uk > 0.0) {
+        let l14: f64 = lane_at(fb, i, 14);
+        let l15: f64 = lane_at(fb, i, 15);
+        let l16: f64 = lane_at(fb, i, 16);
+        let l17: f64 = lane_at(fb, i, 17);
+        gl.ax = glass.unpack_hi(l14); gl.ay = glass.unpack_lo(l14);
+        gl.aw = glass.unpack_hi(l15); gl.ah = glass.unpack_lo(l15);
+        gl.bx = glass.unpack_hi(l16); gl.by = glass.unpack_lo(l16);
+        gl.bw = glass.unpack_hi(l17); gl.bh = glass.unpack_lo(l17);
+    }
+    return gl;
 }
 
 // Rebuild the Glass a `glass_cmd` described.
@@ -295,7 +322,8 @@ pub fn glass_from(fb: @borrows_mut *hdr.Fb, i: i32) glass.Glass {
     gl.lx = lane_at(fb, i, 18); gl.ly = lane_at(fb, i, 19); gl.lz = lane_at(fb, i, 20);
     gl.spec = lane_at(fb, i, 21); gl.rough = lane_at(fb, i, 22);
     gl.refl = lane_at(fb, i, 23);
-    gl.vib = lane_at(fb, i, 24);
+    let vl: f64 = lane_at(fb, i, 24);
+    gl.vib = glass.unpack_hi(vl) / 256.0; gl.legibility = glass.unpack_lo(vl) / 256.0;
     let ag: f64 = lane_at(fb, i, 25);
     gl.adapt = glass.unpack_hi(ag) / 256.0; gl.glow = glass.unpack_lo(ag) / 256.0;
     let pm: f64 = lane_at(fb, i, 41);

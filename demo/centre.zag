@@ -14,10 +14,11 @@
 //              glass refracts. Over a flat field a lens has nothing to bend.
 //   window     a translucent app window on the left: header, a Now Playing card
 //              and a grouped device list, all on one 32 pt content column.
-//   floating   the Display panel (liquid glass) hovering 48 pt down from the
-//              window's top and crossing its right edge by 48 pt — only the
-//              window's empty gutter is under it, so the lens bends a real edge
-//              without hiding content — and a glass dock centred below.
+//   floating   the Display panel (liquid glass) hovering beside the window and
+//              crossing its right edge by 32 pt — just the window's empty
+//              gutter and its rim are under it, so the lens bends one clean
+//              edge (a band of depth, not a smudge) and the rest of the panel
+//              refracts wallpaper — and a glass dock centred below.
 //
 // Everything is in points on a 4 pt grid; the tokens below are the only place a
 // size, gap, radius or text tier is chosen. The retina path scales points to
@@ -123,7 +124,7 @@ pub fn row_w() f64 { return col_w(); }
 pub fn row_h() f64 { return ROW_LIST(); }
 
 // The floating Display panel.
-pub fn panel_x() f64 { return win_x() + win_w() - S12(); }
+pub fn panel_x() f64 { return win_x() + win_w() - S8(); }
 // Its title shares the window title's baseline, so the two headers read as
 // one line across the composition instead of a near miss.
 pub fn panel_y() f64 { return title_base() - 46.0; }
@@ -360,13 +361,12 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     }
 }
 
-// One liquid-glass surface through the GPU material (CPU fallback inside).
-// The same material settings `gp.panel` uses, but with the shadow centred: the
-// material shadow is drawn outside its offset outline only, so a vertical
-// offset shows an unshadowed slab under the glass.
-fn glass_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
-                 x: f64, y: f64, w: f64, h: f64, radius: f64,
-                 bevel: f64, thickness: f64, blur: f64, shadow_a: f64) i32 {
+// One liquid-glass surface: the material settings every floating surface in
+// this demo shares, in points. Callers then make it reactive (glass_pointer,
+// glass_press, glass_squish, glass_merge) before `glass_draw` hands it to the
+// GPU material (CPU fallback inside).
+fn surface_glass(x: f64, y: f64, w: f64, h: f64, radius: f64,
+                 bevel: f64, thickness: f64, blur: f64) glass.Glass {
     let gl: glass.Glass = glass.glass_default(x, y, w, h);
     gl.radius = radius;
     gl.expn = 4.5;
@@ -376,7 +376,130 @@ fn glass_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
     gl.tint = m.v3(0.88, 0.93, 1.0);
     gl.sheen = 0.003;
     gl.rim = 0.12;
-    return gp.panel_fx(gpu, fb, gl, 0.0, 0.0, 40.0, shadow_a, 8.0, shadow_a * 0.5);
+    return gl;
+}
+
+// Draw a surface with a shadow dropped `dy` points. The material shadow is full
+// strength under its offset outline now (render/glass.zag's plateau), so a
+// floating surface gets a real downward shadow instead of a centred halo.
+fn glass_draw(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
+              dy: f64, amb_r: f64, amb_a: f64) i32 {
+    return gp.panel_fx(gpu, fb, gl, 0.0, dy, amb_r, amb_a, 6.0 + dy * 0.25, amb_a * 0.55);
+}
+
+// Is the pointer within `pad` points of a box? Raw, this frame — the glass
+// reacts to where the pointer is, not to last frame's hit table.
+fn near(c: @borrows *ui.Ctx, x: f64, y: f64, w: f64, h: f64, pad: f64) f64 {
+    if (c.*.mx >= x - pad && c.*.mx < x + w + pad && c.*.my >= y - pad && c.*.my < y + h + pad) {
+        return 1.0;
+    }
+    return 0.0;
+}
+
+// Spring slots this file owns (kit widgets own theirs; ids step by 3 there).
+fn ID_PANEL_HOVER() i32 { return 42; }
+fn ID_DOCK_HOVER() i32 { return 43; }
+fn ID_DOCK_PRESS() i32 { return 44; }
+fn ID_SEG() i32 { return 4; }        // 4 hover/slot, 5 thumb position, 6 press
+
+// ── the liquid segmented control ──────────────────────────────────────────
+//
+// The thumb is a small piece of real glass sitting in a capsule track. It rides
+// an under-damped spring (ratio ~0.62), so it lands with one visible overshoot;
+// while it moves it stretches along its travel and thins (squish by velocity);
+// mid-flight a droplet grows at the destination and the thumb flows into it
+// through a gooey neck (glass_merge); and it swells under the finger
+// (glass_press). Over it, a white wash and the selected label at full strength
+// make the selection unmistakable on any backdrop.
+fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu,
+                    p: @borrows *ui.Pal, a: @borrows *text.Atlas,
+                    x: f64, y: f64, w: f64, h: f64, sel: @borrows_mut *i32) i32 {
+    let id: i32 = ID_SEG();
+    let f: i32 = ui.slot(c, id, x, y, w, h);
+    let hot: f64 = ui.pulse(c, id, (f & 1) as f64);
+    let cur: f64 = ui.pulse_k(c, id + 1, sel.* as f64, 260.0, 20.0);
+    let vel: f64 = ui.pulse_vel(c, id + 1);
+    let prs: f64 = ui.pulse_k(c, id + 2, ((f & 2) != 0) as f64, 520.0, 30.0);
+
+    // The track is a recess (darker than the glass around it) and the thumb a
+    // lighter raised lens: selection reads by value, not by a faint outline,
+    // and white labels keep their contrast on both.
+    let r: f64 = h * 0.5;
+    draw.fill_box(fb, x, y, w, h, r, p.*.black, 0.20 - hot * 0.03);
+
+    let inset: f64 = 3.0;
+    let seg: f64 = (w - inset * 2.0) / 3.0;
+    let th: f64 = h - inset * 2.0;
+    let tcx: f64 = x + inset + seg * (cur + 0.5);
+    let tcy: f64 = y + h * 0.5;
+
+    // Squish by velocity (segments per second): stretch along x, thin in y.
+    // Then keep it inside the track: an overshoot past either end compresses
+    // the thumb against the wall (and it bulges a little) instead of poking out.
+    let st: f64 = m.min_d(m.abs_d(vel) * 0.055, 0.42);
+    let half: f64 = seg * (1.0 + st) * 0.5;
+    let left: f64 = m.max_d(tcx - half, x + inset);
+    let right: f64 = m.min_d(tcx + half, x + w - inset);
+    if (right - left < th) {
+        if (left <= x + inset + 0.01) { right = left + th; } else { left = right - th; }
+    }
+    let sx: f64 = (right - left) / seg;
+    let sy: f64 = 1.0 - st * 0.30;
+    if (sx < 1.0) { sy = sy + (1.0 - sx) * 0.35; }
+    let gh: f64 = m.min_d(th * sy, h - 2.0);
+    let gl: glass.Glass = surface_glass(left, tcy - gh * 0.5, right - left, gh, gh * 0.5, 7.0, 8.0, 1.5);
+    gl.rim = 0.55;
+    gl.glow = 0.16;
+    gl.vib = 1.25;
+    gl = glass.glass_press(gl, prs * 0.9);
+
+    // The droplet at the destination: zero at either end of a move, fullest
+    // mid-flight, so the neck forms and snaps as the thumb arrives.
+    let dist: f64 = m.abs_d((sel.* as f64) - cur);
+    let amt: f64 = m.saturate(dist * 3.0) * m.saturate((0.95 - dist) * 2.5);
+    if (amt > 0.02) {
+        let dcx: f64 = x + inset + seg * ((sel.* as f64) + 0.5);
+        let bw: f64 = seg * 0.42 * amt;
+        let bh: f64 = th * 0.66 * amt;
+        gl = glass.glass_merge(gl, dcx - bw * 0.5, tcy - bh * 0.5, bw, bh, 4.0 + 10.0 * amt);
+    }
+    gl = glass.glass_pointer(gl, c.*.mx, c.*.my, hot * 0.6);
+    let _g: i32 = glass_draw(gpu, fb, gl, 2.0, 10.0, 0.30);
+
+    // The wash and the hairline make the thumb read as *selected* over pink
+    // glass, not as a faint bubble.
+    let ww: f64 = right - left;
+    let wh: f64 = gh;
+    let wx: f64 = left;
+    let wy: f64 = tcy - wh * 0.5;
+    draw.fill_box(fb, wx, wy, ww, wh, wh * 0.5, p.*.white, 0.13 + prs * 0.05);
+    ui.top_sheen(fb, wx, wy + 0.5, ww, wh * 0.5, 0.30);
+
+    let by: f64 = y + h * 0.5 + 5.5;
+    let i: i32 = 0;
+    while (i < 3) {
+        let cx: f64 = x + inset + seg * (i as f64);
+        let d: f64 = m.saturate(m.abs_d((i as f64) - cur));
+        let al: f64 = 0.60 + (1.0 - d) * 0.40;
+        if (i == 0) {
+            ui.label_center(c, fb, a, cx, seg, by, "Light", p.*.text, al);
+        } else if (i == 1) {
+            ui.label_center(c, fb, a, cx, seg, by, "Dark", p.*.text, al);
+        } else {
+            ui.label_center(c, fb, a, cx, seg, by, "Auto", p.*.text, al);
+        }
+        i = i + 1;
+    }
+
+    let changed: i32 = 0;
+    if ((f & 4) != 0) {
+        let si: i32 = ((c.*.mx - x - inset) / seg) as i32;
+        if (si < 0) { si = 0; }
+        if (si > 2) { si = 2; }
+        if (si != sel.*) { changed = 1; }
+        sel.* = si;
+    }
+    return changed;
 }
 
 // ── per-frame drawing ─────────────────────────────────────────────────────
@@ -405,12 +528,19 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // Liquid glass, 28 pt corners. A thin slab with a wide bevel so the lens
     // bends the window edge and the aurora visibly; a light frost so text on it
     // stays legible over saturated colour.
-    let _used_gpu: i32 = glass_surface(gpu, fb, panel_x(), panel_y(), panel_w(), panel_h(),
-                                       R_PANEL(), 16.0, 13.0, 16.0, 0.42);
-    // A dimming veil inside the glass: the "regular" material of a dark
-    // appearance. It keeps white text at AA contrast over magenta and amber.
-    draw.fill_box(fb, panel_x() + 1.0, panel_y() + 1.0, panel_w() - 2.0, panel_h() - 2.0,
-                  R_PANEL() - 1.0, srgb(0.04, 0.03, 0.10), 0.30);
+    // The material's own `legibility` replaces the hand-painted 0.30 veil: it
+    // dims bright, saturated transmission (magenta, amber) toward a ceiling
+    // where white text keeps its contrast, leaves dark areas alone, and keeps
+    // the rim and specular at full strength — a veil dimmed those too.
+    // The specular follows the pointer: the key light turns toward it as it
+    // nears the panel and fades back to rest when it leaves.
+    let ph: f64 = ui.pulse_k(c, ID_PANEL_HOVER(), near(c, panel_x(), panel_y(), panel_w(), panel_h(), 24.0),
+                             90.0, 19.0);
+    let pg: glass.Glass = surface_glass(panel_x(), panel_y(), panel_w(), panel_h(), R_PANEL(), 16.0, 13.0, 18.0);
+    pg.legibility = 1.0;
+    pg.gain = 0.86;
+    if (ph > 0.002) { pg = glass.glass_pointer(pg, c.*.mx, c.*.my, ph * 0.35); }
+    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 18.0, 48.0, 0.46);
 
     let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", p.*.text, A_PRIMARY());
     let _t2: f64 = text.draw(fb, &ty.*.caption, content_x(), psub_base(),
@@ -422,8 +552,8 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // address of a field through a borrowed pointer is a *shared* borrow in
     // edition 2027, and the widget needs to write.
     let appearance: i32 = app.*.appearance;
-    let _seg_changed: i32 = ui.segmented3(c, fb, p, 4, &ty.*.body_med, content_x(), seg_y(),
-                                          content_w(), seg_h(), "Light", "Dark", "Auto", &appearance);
+    let _seg_changed: i32 = segmented_liquid(c, fb, gpu, p, &ty.*.body_med, content_x(), seg_y(),
+                                             content_w(), seg_h(), &appearance);
     app.*.appearance = appearance;
 
     // Brightness: the value text is rebuilt from the live number each frame,
@@ -469,25 +599,62 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     }
 
     // ── 3. the dock ──
-    // A glass shelf over the aurora, with five app icons on it. Icons are
-    // coloured tiles with one white mark each: one set, one style.
-    let _dock_gpu: i32 = glass_surface(gpu, fb, dock_x0(), dock_top(), dock_w(), dock_h(),
-                                       24.0, 12.0, 10.0, 14.0, 0.32);
-    draw.fill_box(fb, dock_x0() + 1.0, dock_top() + 1.0, dock_w() - 2.0, dock_h() - 2.0, 23.0,
-                  srgb(0.04, 0.03, 0.10), 0.14);
+    // A glass shelf over the aurora with five app icons. Under the pointer the
+    // icons magnify — the one beneath most, its neighbours on a smooth gaussian
+    // falloff — each on its own spring, growing upward out of the shelf while
+    // the shelf widens to hold them. The shelf's specular follows the pointer
+    // and the glass swells when an icon is pressed.
+    let s0: f64 = dock_icon();
+    let dzone: f64 = near(c, dock_x0(), dock_top() - 24.0, dock_w(), dock_h() + 24.0, 0.0);
+    let dh: f64 = ui.pulse_k(c, ID_DOCK_HOVER(), dzone, 90.0, 19.0);
+    let dpress: i32 = 0;
+    let total: f64 = dock_pad() * 2.0 + dock_gap() * 4.0;
     let d: i32 = 0;
     while (d < 5) {
-        let dx: f64 = dock_x(d);
-        let s: f64 = dock_icon();
-        let lift: f64 = ui.app_icon(c, fb, p, 60 + d * 3, dx, dock_y(), s, dock_top_c(d), dock_bot_c(d));
-        let mx: f64 = dx + s * 0.5;
-        let my: f64 = dock_y() + lift + s * 0.5;
-        dock_mark(fb, p, d, mx, my, dock_bot_c(d));
-        // Running apps get a dot under the icon.
-        if (d == 0 || d == 1 || d == 4) {
-            draw.fill_circle(fb, mx, dock_top() + dock_h() - 5.0, 2.0, p.*.white, 0.70);
-        }
+        let f: i32 = ui.slot(c, 60 + d * 3, dock_x(d), dock_y(), s0, s0);
+        if ((f & 2) != 0) { dpress = 1; }
+        let dcx: f64 = dock_x(d) + s0 * 0.5;
+        let u: f64 = (c.*.mx - dcx) / (s0 * 1.25);
+        let gain: f64 = m.exp_d(0.0 - u * u) * dzone;
+        let k: f64 = ui.pulse_k(c, 61 + d * 3, 1.0 + 0.32 * gain, 360.0, 28.0);
+        total = total + s0 * k;
         d = d + 1;
+    }
+    let dprs: f64 = ui.pulse_k(c, ID_DOCK_PRESS(), dpress as f64, 520.0, 26.0);
+    let shelf_x: f64 = ((W() as f64) - total) * 0.5;
+    let dg: glass.Glass = surface_glass(shelf_x, dock_top(), total, dock_h(), 24.0, 12.0, 10.0, 14.0);
+    dg.legibility = 0.35;
+    dg = glass.glass_press(dg, m.max_d(dprs, 0.0) * 0.35);
+    if (dh > 0.002) { dg = glass.glass_pointer(dg, c.*.mx, c.*.my, dh * 0.6); }
+    let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 10.0, 30.0, 0.36);
+    let base: f64 = dock_y() + s0;     // icons stand on one baseline
+    let ix: f64 = shelf_x + dock_pad();
+    let e: i32 = 0;
+    while (e < 5) {
+        let si: f64 = s0 * ui.pulse_val(c, 61 + e * 3);
+        let ip: f64 = ui.pulse_k(c, 62 + e * 3, (c.*.active == 60 + e * 3) as f64, 600.0, 34.0);
+        dock_tile(fb, p, e, ix, base - si, si, ip);
+        // Running apps get a dot under the icon.
+        if (e == 0 || e == 1 || e == 4) {
+            draw.fill_circle(fb, ix + si * 0.5, dock_top() + dock_h() - 5.0, 2.0, p.*.white, 0.70);
+        }
+        ix = ix + si + dock_gap();
+        e = e + 1;
+    }
+}
+
+// One dock icon at size `s` (the mark scales with it), dimmed and pressed in
+// by `press`.
+fn dock_tile(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, d: i32, x: f64, y: f64, s: f64, press: f64) void {
+    let k: f64 = s / dock_icon();
+    let r: f64 = s * 0.2237;
+    ui.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 4.0 * k, 0.30);
+    draw.fill_box(fb, x - 0.5, y - 0.5, s + 1.0, s + 1.0, r + 0.5, p.*.white, 0.18);
+    draw.vgrad_box(fb, x, y, s, s, r, dock_top_c(d), dock_bot_c(d), 1.0, 1.0);
+    ui.top_sheen(fb, x, y + 1.0, s, r, 0.22);
+    dock_mark(fb, p, d, x + s * 0.5, y + s * 0.5, k, dock_bot_c(d));
+    if (press > 0.01) {
+        draw.fill_box(fb, x, y, s, s, r, p.*.black, 0.22 * m.saturate(press));
     }
 }
 
@@ -507,32 +674,32 @@ fn dock_bot_c(d: i32) m.V3 {
     return srgb(0.10, 0.68, 0.30);
 }
 
-fn dock_mark(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, d: i32, mx: f64, my: f64, ink: m.V3) void {
+fn dock_mark(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, d: i32, mx: f64, my: f64, k: f64, ink: m.V3) void {
     let wh: m.V3 = p.*.white;
     if (d == 0) {
         // Files: a folder.
-        draw.fill_box(fb, mx - 13.0, my - 10.0, 11.0, 6.0, 2.0, wh, 0.95);
-        draw.fill_box(fb, mx - 13.0, my - 7.0, 26.0, 18.0, 3.0, wh, 0.95);
+        draw.fill_box(fb, mx - 13.0 * k, my - 10.0 * k, 11.0 * k, 6.0 * k, 2.0 * k, wh, 0.95);
+        draw.fill_box(fb, mx - 13.0 * k, my - 7.0 * k, 26.0 * k, 18.0 * k, 3.0 * k, wh, 0.95);
     } else if (d == 1) {
         // Music: a note.
-        draw.fill_circle(fb, mx - 4.0, my + 7.0, 5.0, wh, 0.95);
-        draw.capsule(fb, mx + 0.0, my + 7.0, mx + 0.0, my - 11.0, 1.6, wh, 0.95);
-        draw.capsule(fb, mx + 0.0, my - 11.0, mx + 8.0, my - 7.0, 1.6, wh, 0.95);
+        draw.fill_circle(fb, mx - 4.0 * k, my + 7.0 * k, 5.0 * k, wh, 0.95);
+        draw.capsule(fb, mx, my + 7.0 * k, mx, my - 11.0 * k, 1.6 * k, wh, 0.95);
+        draw.capsule(fb, mx, my - 11.0 * k, mx + 8.0 * k, my - 7.0 * k, 1.6 * k, wh, 0.95);
     } else if (d == 2) {
         // Notes: a sheet with lines.
-        draw.fill_box(fb, mx - 11.0, my - 13.0, 22.0, 26.0, 3.0, wh, 0.96);
-        draw.fill_box(fb, mx - 7.0, my - 6.0, 14.0, 2.0, 1.0, ink, 0.75);
-        draw.fill_box(fb, mx - 7.0, my - 1.0, 14.0, 2.0, 1.0, ink, 0.75);
-        draw.fill_box(fb, mx - 7.0, my + 4.0, 9.0, 2.0, 1.0, ink, 0.75);
+        draw.fill_box(fb, mx - 11.0 * k, my - 13.0 * k, 22.0 * k, 26.0 * k, 3.0 * k, wh, 0.96);
+        draw.fill_box(fb, mx - 7.0 * k, my - 6.0 * k, 14.0 * k, 2.0 * k, 1.0 * k, ink, 0.75);
+        draw.fill_box(fb, mx - 7.0 * k, my - 1.0 * k, 14.0 * k, 2.0 * k, 1.0 * k, ink, 0.75);
+        draw.fill_box(fb, mx - 7.0 * k, my + 4.0 * k, 9.0 * k, 2.0 * k, 1.0 * k, ink, 0.75);
     } else if (d == 3) {
         // Settings: a ring with a hub.
-        draw.fill_circle(fb, mx, my, 12.0, wh, 0.95);
-        draw.fill_circle(fb, mx, my, 7.5, ink, 1.0);
-        draw.fill_circle(fb, mx, my, 3.5, wh, 0.95);
+        draw.fill_circle(fb, mx, my, 12.0 * k, wh, 0.95);
+        draw.fill_circle(fb, mx, my, 7.5 * k, ink, 1.0);
+        draw.fill_circle(fb, mx, my, 3.5 * k, wh, 0.95);
     } else {
         // Messages: a speech bubble.
-        draw.fill_box(fb, mx - 13.0, my - 10.0, 26.0, 18.0, 9.0, wh, 0.96);
-        draw.capsule(fb, mx - 7.0, my + 6.0, mx - 10.0, my + 11.0, 1.8, wh, 0.96);
+        draw.fill_box(fb, mx - 13.0 * k, my - 10.0 * k, 26.0 * k, 18.0 * k, 9.0 * k, wh, 0.96);
+        draw.capsule(fb, mx - 7.0 * k, my + 6.0 * k, mx - 10.0 * k, my + 11.0 * k, 1.8 * k, wh, 0.96);
     }
 }
 
@@ -600,53 +767,91 @@ fn knob_x(v: f64) f64 {
     return content_x() + 11.0 + (content_w() - 22.0) * v;
 }
 
-pub fn script_x(f: i32) f64 {
-    // idle -> night shift -> brightness knob -> segmented "Auto" -> apply -> row
-    let p0x: f64 = panel_x() + panel_w() - 48.0;
-    let p1x: f64 = content_x() + content_w() - 35.0;
-    let p2x: f64 = knob_x(0.62);
-    let p2e: f64 = knob_x(0.84);
-    let p3x: f64 = content_x() + content_w() * 5.0 / 6.0;
-    let p4x: f64 = content_x() + content_w() * 0.5;
-    let p5x: f64 = row_x() + 200.0;
-    if (f < 18) { return p0x; }
-    if (f < 46) { return lerp_at(f, 18, 46, p0x, p1x); }
-    if (f < 78) { return p1x; }
-    if (f < 96) { return lerp_at(f, 78, 96, p1x, p2x); }
-    if (f < 132) { return lerp_at(f, 96, 132, p2x, p2e); }
-    if (f < 150) { return lerp_at(f, 132, 150, p2e, p3x); }
-    if (f < 172) { return p3x; }
-    if (f < 194) { return lerp_at(f, 172, 194, p3x, p4x); }
-    if (f < 212) { return p4x; }
-    if (f < 238) { return lerp_at(f, 212, 238, p4x, p5x); }
-    return p5x;
+// The tour, 240 frames: sweep the dock (magnification wave) and press an icon,
+// flick Night Shift, drag brightness down then up, tap "Light" (one-segment
+// hop) then "Auto" (a two-segment flight — the liquid stretch and the droplet
+// are clearest here), press and hold Apply (squash, then a rebound on release),
+// and come to rest over a device row. Each leg is (from frame, to frame).
+fn sk(i: i32) i32 {
+    if (i == 0) { return 0; }
+    if (i == 1) { return 8; }     // into the dock, over Files
+    if (i == 2) { return 40; }    // sweep to Messages
+    if (i == 3) { return 52; }    // hold (press 44..52)
+    if (i == 4) { return 74; }    // to Night Shift
+    if (i == 5) { return 86; }    // hold (click 76..82)
+    if (i == 6) { return 98; }    // to the brightness knob
+    if (i == 7) { return 102; }   // grab
+    if (i == 8) { return 116; }   // drag down
+    if (i == 9) { return 132; }   // drag up
+    if (i == 10) { return 148; }  // to "Light"
+    if (i == 11) { return 156; }  // hold (click 150..154)
+    if (i == 12) { return 170; }  // to "Auto"
+    if (i == 13) { return 178; }  // hold (click 172..176)
+    if (i == 14) { return 194; }  // to Apply
+    if (i == 15) { return 212; }  // hold (press 196..210)
+    if (i == 16) { return 236; }  // to a device row
+    return 100000;
 }
 
-pub fn script_y(f: i32) f64 {
-    let y0: f64 = dock_top() + 24.0;
-    let y1: f64 = toggle1_y() + ROW_CTRL() * 0.5;
-    let y2: f64 = slider_y() + 35.0;
-    let y3: f64 = seg_y() + seg_h() * 0.5;
-    let y4: f64 = apply_btn_y() + apply_btn_h() * 0.5;
-    let y5: f64 = row_y(1) + row_h() * 0.5;
-    if (f < 18) { return y0; }
-    if (f < 46) { return lerp_at(f, 18, 46, y0, y1); }
-    if (f < 78) { return y1; }
-    if (f < 96) { return lerp_at(f, 78, 96, y1, y2); }
-    if (f < 132) { return y2; }
-    if (f < 150) { return lerp_at(f, 132, 150, y2, y3); }
-    if (f < 172) { return y3; }
-    if (f < 194) { return lerp_at(f, 172, 194, y3, y4); }
-    if (f < 212) { return y4; }
-    if (f < 238) { return lerp_at(f, 212, 238, y4, y5); }
-    return y5;
+fn spx(i: i32) f64 {
+    let seg_c: f64 = content_w() / 6.0;
+    if (i == 0) { return dock_x0() - 36.0; }
+    if (i == 1) { return dock_x(0) + dock_icon() * 0.5; }
+    if (i == 2) { return dock_x(4) + dock_icon() * 0.5; }
+    if (i == 3) { return dock_x(4) + dock_icon() * 0.5; }
+    if (i == 4) { return content_x() + content_w() - 35.0; }
+    if (i == 5) { return content_x() + content_w() - 35.0; }
+    if (i == 6) { return knob_x(0.62); }
+    if (i == 7) { return knob_x(0.62); }
+    if (i == 8) { return knob_x(0.28); }
+    if (i == 9) { return knob_x(0.84); }
+    if (i == 10) { return content_x() + seg_c; }
+    if (i == 11) { return content_x() + seg_c; }
+    if (i == 12) { return content_x() + seg_c * 5.0; }
+    if (i == 13) { return content_x() + seg_c * 5.0; }
+    if (i == 14) { return content_x() + content_w() * 0.5; }
+    if (i == 15) { return content_x() + content_w() * 0.5; }
+    return row_x() + 200.0;
 }
+
+fn spy(i: i32) f64 {
+    if (i == 0) { return dock_y() + 30.0; }
+    if (i <= 3) { return dock_y() + 30.0; }
+    if (i <= 5) { return toggle1_y() + ROW_CTRL() * 0.5; }
+    if (i <= 9) { return slider_y() + 35.0; }
+    if (i <= 13) { return seg_y() + seg_h() * 0.5; }
+    if (i <= 15) { return apply_btn_y() + apply_btn_h() * 0.5; }
+    return row_y(1) + row_h() * 0.5;
+}
+
+// The drag legs are linear (a hand dragging moves at a steady speed); the
+// travel legs ease in and out.
+fn sp_at(f: i32, want_x: i32) f64 {
+    let i: i32 = 0;
+    while (i < 16 && f >= sk(i + 1)) { i = i + 1; }
+    let a: f64 = spy(i);
+    let b: f64 = spy(i + 1);
+    if (want_x != 0) { a = spx(i); b = spx(i + 1); }
+    if (i >= 16) { return a; }
+    let f0: i32 = sk(i);
+    let f1: i32 = sk(i + 1);
+    if (f <= f0) { return a; }
+    if (f >= f1) { return b; }
+    let t: f64 = ((f - f0) as f64) / ((f1 - f0) as f64);
+    if (i == 7 || i == 8) { return m.mix_d(a, b, t); }
+    return m.mix_d(a, b, anim.ease_in_out(t));
+}
+
+pub fn script_x(f: i32) f64 { return sp_at(f, 1); }
+pub fn script_y(f: i32) f64 { return sp_at(f, 0); }
 
 pub fn script_down(f: i32) i32 {
-    if (f >= 54 && f < 62) { return 1; }    // click Night Shift
-    if (f >= 100 && f < 124) { return 1; }  // drag brightness
-    if (f >= 158 && f < 164) { return 1; }  // click Auto
-    if (f >= 198 && f < 206) { return 1; }  // click Apply
+    if (f >= 44 && f < 52) { return 1; }    // press Messages in the dock
+    if (f >= 76 && f < 82) { return 1; }    // click Night Shift
+    if (f >= 100 && f < 132) { return 1; }  // drag brightness
+    if (f >= 150 && f < 154) { return 1; }  // click Light
+    if (f >= 172 && f < 176) { return 1; }  // click Auto
+    if (f >= 196 && f < 210) { return 1; }  // press and hold Apply
     return 0;
 }
 

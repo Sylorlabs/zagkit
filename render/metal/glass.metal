@@ -74,6 +74,7 @@ struct P {
     float by;
     float bw;
     float bh;
+    float legib;      // legibility (backdrop-adaptive dimming), 0..1
 };
 
 static inline float sat(float v) { return clamp(v, 0.0f, 1.0f); }
@@ -327,6 +328,14 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float sg = cg.g;
     float sb = cb.b;
 
+    // ── light-backdrop edge ──
+    float lum0 = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+    float light = smoothstep(0.25f, 0.80f, lum0) * p.adapt;
+    float lband = exp(-depth / (bev * 0.45f));
+    float lt = (depth - p.rimw * 1.6f) / (p.rimw * 1.1f);
+    float lline = exp(-lt * lt);
+    float lshade = 1.0f - light * (0.25f * lband + 0.55f * lline);
+
     // ── vibrancy + adaptive contrast ──
     float lum = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
     sr = max(lum + (sr - lum) * p.vib, 0.0f);
@@ -337,6 +346,19 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     sr = sr * dimf + lift;
     sg = sg * dimf + lift;
     sb = sb * dimf + lift * 1.04f;
+
+    // ── legibility ──
+    if (p.legib > 0.0f) {
+        float lum2 = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+        float q2 = lum2 / 0.16f;
+        float kl = 1.0f / sqrt(1.0f + q2 * q2);
+        float sl = 1.0f - sat(p.legib) * (1.0f - kl);
+        float lum3 = lum2 * sl;
+        float ch = 1.0f + 0.7f * (1.0f - sl);
+        sr = max(lum3 + (sr * sl - lum3) * ch, 0.0f);
+        sg = max(lum3 + (sg * sl - lum3) * ch, 0.0f);
+        sb = max(lum3 + (sb * sl - lum3) * ch, 0.0f);
+    }
 
     // ── absorption ──
     float sin_i = sat(sqrt(nx * nx + ny * ny));
@@ -358,7 +380,7 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
 
     float ao = 1.0f - p.inner_ao * exp(-depth / (bev * 0.55f));
     float dark = 1.0f - p.edge_dark * exp(-depth / (bev * 0.30f));
-    float3 trans = float3(sr, sg, sb) * tr * (ao * dark * p.gain);
+    float3 trans = float3(sr, sg, sb) * tr * (ao * dark * lshade * p.gain);
 
     // ── Fresnel reflection ──
     float fr = fresnel_dielectric(nz, p.ior);
@@ -400,9 +422,11 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float key_side = fpos * fpos * fpos;
     float far_side = fneg * fneg * fneg * 0.55f;
     float rim_fall = exp(-depth / p.rimw);
-    float rim_term = p.rim * rim_fall * (0.16f + key_side + far_side) * (1.0f + 2.0f * pg);
+    float rim_term = p.rim * rim_fall * (0.16f + key_side + far_side) * (1.0f + 2.0f * pg)
+                   * (1.0f - 0.35f * light);
     float glow_fall = exp(-depth / (bev * 0.42f));
-    float glow_term = p.glow * glow_fall * (0.30f + 0.70f * fpos + 0.35f * fneg) * (1.0f + pg);
+    float glow_term = p.glow * glow_fall * (0.30f + 0.70f * fpos + 0.35f * fneg) * (1.0f + pg)
+                    * (1.0f - 0.50f * light);
     float face_pg = pg * 0.10f;
 
     float add = rim_term + glow_term + face_pg;

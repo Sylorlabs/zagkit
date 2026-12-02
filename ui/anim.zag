@@ -30,12 +30,24 @@ pub fn spring(v0: f64) Spring {
 // Semi-implicit Euler with a stiffness/damping pair. `k` around 220 and `d`
 // around 26 gives a settle time near 200 ms with a single small overshoot —
 // the range Apple's own controls live in.
+//
+// The frame's dt is cut into substeps of at most 1/240 s, so a stiff spring
+// stays stable at 30 fps and settles along the same curve at 60 and 120 Hz.
+// (Damping ratio is d / (2 sqrt(k)): below 1 overshoots, 1 is critical.)
 pub fn spring_to(s: Spring, target: f64, dt: f64, k: f64, d: f64) Spring {
-    let step: f64 = m.clamp_d(dt, 0.0, 0.05);
-    let accel: f64 = (target - s.v) * k - s.vel * d;
-    let v1: f64 = s.vel + accel * step;
-    let x1: f64 = s.v + v1 * step;
-    return Spring{ .v = x1, .vel = v1 };
+    let left: f64 = m.clamp_d(dt, 0.0, 0.05);
+    let x: f64 = s.v;
+    let v: f64 = s.vel;
+    let guard: i32 = 0;
+    while (left > 0.0000001 && guard < 16) {
+        let step: f64 = m.min_d(left, 0.0041666667);
+        let accel: f64 = (target - x) * k - v * d;
+        v = v + accel * step;
+        x = x + v * step;
+        left = left - step;
+        guard = guard + 1;
+    }
+    return Spring{ .v = x, .vel = v };
 }
 
 // Already settled? Lets a caller skip work (and stop a redraw) when nothing is

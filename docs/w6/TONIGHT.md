@@ -24,11 +24,11 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 
 ## Checklist
 - [x] 0. Checkpoint: pure-Zag Inter text, 2x device scale, W6 liquid glass, Control Centre redesign
-- [ ] 1. Get rid of the gradient banding: dither in the final encode, identical on CPU and GPU
-- [ ] 2. Layout defects: stray dark box in Now Playing, dark band where the panel overlaps the window edge, contrast of the selected segment, shadow slab
+- [x] 1. Get rid of the gradient banding: dither in the final encode, identical on CPU and GPU
+- [x] 2. Layout defects: stray dark box in Now Playing, dark band where the panel overlaps the window edge, contrast of the selected segment, shadow slab
 - [x] 3. Real typography: Inter Medium and SemiBold atlases, GPOS kerning, font lookup that doesn't depend on the current folder
 - [x] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
-- [ ] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
+- [x] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
 - [ ] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
 - [ ] 7. Design review passes (after 3, 5 and 6)
 - [ ] 8. Kit stack (iPhone galleries) to the same bar
@@ -44,3 +44,6 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - 2026-12-02: typography: Inter Regular/Medium/SemiBold atlases (ui/type.zag), GPOS kerning, cwd-independent font lookup. The 16-slot atlas limit in render/gpu.zag lands with the glass/banding commit.
 - 2026-12-02: banding fixed (TPDF dither in the encode + a 16385-knot sRGB table): render/hdr.zag + compose.metal, committed with glass because hdr.zag is shared.
 - 2026-12-02: live window presents through CAMetalLayer (render/present.zag, present.metal): 2x 21 -> 119 fps, 1x 38 -> 120 fps, idle 0.1% CPU. `fbg_record` split in gpu.zag and the regenerated shader_src land with the glass commit. Window pixels not yet checked by eye (screencapture came back black).
+- 2026-12-02: layout fixes (the stray box was the Apply glow drawn at 1x; 32pt panel overlap; recessed segmented track) + motion (springs substepped at 1/240 s, liquid segmented thumb with glass_merge, pointer specular, dock magnification). Contact sheet: motion-contact.jpg. Glass polish (Gaussian blur, shadow fix, legibility) committed in its in-progress state; all gates pass.
+- Design follow-ups from self-critique: the panel's left edge still shows a window strip; magenta contrast is about 4:1; the segmented thumb is a little candy-like; dock magnification 1.32x could drop to 1.25x; the toggle colour fade goes muddy; a panel blur above 18 overflows the GPU staging buffer and falls back to the CPU.
+- Build trap: delete a binary before rebuilding over one that just ran, otherwise macOS kills the next run (exit 137).

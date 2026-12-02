@@ -264,6 +264,36 @@ pub fn pulse(c: @borrows_mut *Ctx, id: i32, target: f64) f64 {
     return n.v;
 }
 
+// As `pulse`, with the spring's own stiffness and damping. Damping ratio is
+// d / (2 sqrt(k)): ~0.6 for a thumb that lands with a visible overshoot, ~0.85
+// for a knob that follows a finger without wobbling, 1.0 for no overshoot.
+pub fn pulse_k(c: @borrows_mut *Ctx, id: i32, target: f64, k: f64, d: f64) f64 {
+    if (id <= 0 || id >= max_widgets()) { return target; }
+    if (c.*.frames <= 1) {
+        c.*.sv[id] = target;
+        c.*.svel[id] = 0.0;
+        return target;
+    }
+    let s: anim.Spring = anim.Spring{ .v = c.*.sv[id], .vel = c.*.svel[id] };
+    let n: anim.Spring = anim.spring_to(s, target, c.*.dt, k, d);
+    c.*.sv[id] = n.v;
+    c.*.svel[id] = n.vel;
+    return n.v;
+}
+
+// The value slot `id`'s spring holds (what the last `pulse`/`pulse_k` returned).
+pub fn pulse_val(c: @borrows *Ctx, id: i32) f64 {
+    if (id <= 0 || id >= max_widgets()) { return 0.0; }
+    return c.*.sv[id];
+}
+
+// The velocity (units per second) of slot `id`'s spring after this frame's step:
+// what a widget stretches by while it moves.
+pub fn pulse_vel(c: @borrows *Ctx, id: i32) f64 {
+    if (id <= 0 || id >= max_widgets()) { return 0.0; }
+    return c.*.svel[id];
+}
+
 // ── chrome ────────────────────────────────────────────────────────────────
 //
 // Every edge in this layer follows its shape. A hairline is either the same
@@ -319,24 +349,33 @@ pub fn bordered_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r:
 // A soft coloured glow under a control — the coloured counterpart of a shadow.
 fn glow_box(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64,
             col: m.V3, strength: f64) void {
-    let reach: f64 = 24.0;
+    // The glow command and the CPU loop below both work in device pixels; the
+    // widget layer is in points. Unscaled, a 2x frame drew this glow at half
+    // its coordinates — the stray dark-blue box in the Now Playing card.
+    let sc: f64 = hdr.fb_scale(fb);
+    let reach: f64 = 24.0 * sc;
     if (hdr.fb_recording(fb)) {
-        cmds.glow_box(fb, x, y, w, h, radius, col, strength, reach);
+        cmds.glow_box(fb, x * sc, y * sc, w * sc, h * sc, radius * sc, col, strength, reach);
         return;
     }
-    let x0: i32 = m.floor_d(x - reach) as i32;
-    let x1: i32 = m.ceil_d(x + w + reach) as i32;
-    let y0: i32 = m.floor_d(y - reach) as i32;
-    let y1: i32 = m.ceil_d(y + h + reach) as i32;
-    let cx: f64 = x + w * 0.5;
-    let cy: f64 = y + h * 0.5;
+    let gx: f64 = x * sc;
+    let gy: f64 = y * sc;
+    let gw: f64 = w * sc;
+    let gh: f64 = h * sc;
+    let gr: f64 = radius * sc;
+    let x0: i32 = m.floor_d(gx - reach) as i32;
+    let x1: i32 = m.ceil_d(gx + gw + reach) as i32;
+    let y0: i32 = m.floor_d(gy - reach) as i32;
+    let y1: i32 = m.ceil_d(gy + gh + reach) as i32;
+    let cx: f64 = gx + gw * 0.5;
+    let cy: f64 = gy + gh * 0.5;
     let py: i32 = y0;
     while (py < y1) {
         let px: i32 = x0;
         while (px < x1) {
             let fx: f64 = (px as f64) + 0.5;
             let fy: f64 = (py as f64) + 0.5;
-            let sd0: sdf.Sd = sdf.round_box(cx, cy, w * 0.5, h * 0.5, radius, fx, fy);
+            let sd0: sdf.Sd = sdf.round_box(cx, cy, gw * 0.5, gh * 0.5, gr, fx, fy);
             let d: f64 = m.max_d(sd0.d, 0.0);
             let t: f64 = m.saturate(1.0 - d / reach);
             let a: f64 = strength * t * t * t;
@@ -370,10 +409,8 @@ pub fn glass_panel(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f6
 
 // The material's shadow alone, for a surface that paints its own body.
 //
-// The material shadow is painted *outside* its (offset) outline only, so any
-// vertical offset leaves an unshadowed slab between the body and the offset
-// edge. Keep `dy` at 0 for the material shadow and get direction from
-// `soft_shadow` instead.
+// The material shadow is full strength under its offset outline (the plateau),
+// so a downward `dy` is safe: no unshadowed slab between body and shadow.
 pub fn surface_shadow(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64,
                       dy: f64, amb_r: f64, amb_a: f64) void {
     let g: glass.Glass = glass.glass_default(x, y, w, h);
@@ -406,8 +443,10 @@ pub fn card(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f
 // sheen along the top edge.
 pub fn window_direct(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                      radius: f64, alpha: f64) void {
-    surface_shadow(fb, x, y, w, h, radius, 0.0, 56.0, 0.42);
-    soft_shadow(fb, x + 8.0, y + 8.0, w - 16.0, h - 8.0, radius, 24.0, 18.0, 0.30);
+    // One material shadow dropped 20 pt: the plateau fix in render/glass.zag
+    // shades directly under an offset shape, so the hand-stacked box shadow that
+    // faked the direction (and banded) is gone.
+    surface_shadow(fb, x, y, w, h, radius, 20.0, 64.0, 0.52);
     draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, radius + 1.0, m.v3(1.0, 1.0, 1.0), 0.13);
     draw.vgrad_box(fb, x, y, w, h, radius,
                    m.v3(lin(0.115), lin(0.112), lin(0.140)),
@@ -454,8 +493,11 @@ pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
                   title: @borrows []u8, on: i32) i32 {
     let f: i32 = slot(c, id, x, y, w, h);
     let hot: f64 = pulse(c, id, (f & 1) as f64);
-    let pressed: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
-    let sw_on: f64 = pulse(c, id + 2, on as f64);
+    // The knob travels on an under-damped spring (ratio ~0.66): it lands with
+    // one small overshoot, the "flick" of a physical switch. Press stretch is
+    // stiffer and nearly critical so it follows the finger.
+    let pressed: f64 = pulse_k(c, id + 1, ((f & 2) != 0) as f64, 520.0, 40.0);
+    let sw_on: f64 = pulse_k(c, id + 2, on as f64, 340.0, 24.0);
 
     if (hot > 0.002) {
         draw.fill_box(fb, x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.*.white, 0.035 * hot);
@@ -467,17 +509,21 @@ pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     let sx: f64 = x + w - sw - 14.0;
     let sy: f64 = y + (h - sh) * 0.5;
     draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.white, 0.16 + hot * 0.04);
-    if (sw_on > 0.002) {
-        draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.accent, m.saturate(sw_on));
+    let fill: f64 = m.saturate(sw_on);
+    if (fill > 0.002) {
+        draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.accent, fill);
     }
 
-    // The knob stretches while pressed, the way a finger-sized switch does.
+    // The knob stretches while pressed, the way a finger-sized switch does, and
+    // along its travel while it moves (velocity in widths per second).
     let kd: f64 = 22.0;
-    let kw: f64 = kd + pressed * 5.0;
+    let speed: f64 = m.abs_d(pulse_vel(c, id + 2));
+    let kw: f64 = kd + pressed * 5.0 + m.min_d(speed * 1.1, 7.0);
+    let kh: f64 = kd - m.min_d(speed * 0.25, 1.5);
     let kx: f64 = m.mix_d(sx + 2.0, sx + sw - 2.0 - kw, sw_on);
-    let ky: f64 = sy + 2.0;
-    soft_shadow(fb, kx, ky, kw, kd, kd * 0.5, 3.0, 1.5, 0.22);
-    draw.fill_box(fb, kx, ky, kw, kd, kd * 0.5, p.*.white, 1.0);
+    let ky: f64 = sy + 2.0 + (kd - kh) * 0.5;
+    soft_shadow(fb, kx, ky, kw, kh, kh * 0.5, 3.0, 1.5, 0.22);
+    draw.fill_box(fb, kx, ky, kw, kh, kh * 0.5, p.*.white, 1.0);
 
     if ((f & 4) != 0) { return 1; }
     return 0;
@@ -490,7 +536,7 @@ pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
                   title: @borrows []u8, val: @borrows_mut *f64, pct: @borrows []u8) void {
     let f: i32 = slot(c, id, x - 8.0, y, w + 16.0, h);
     let hot: f64 = pulse(c, id, (f & 1) as f64);
-    let act: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
+    let act: f64 = pulse_k(c, id + 1, ((f & 2) != 0) as f64, 420.0, 30.0);
 
     let ty: f64 = y + 15.0;
     label(c, fb, a, x, ty, title, p.*.text, 0.96);
@@ -506,17 +552,28 @@ pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
         let nv: f64 = m.saturate((c.*.mx - tx) / tw);
         val.* = nv;
     }
-    let v: f64 = m.saturate(val.*);
+    // The drawn value chases the real one on a stiff, nearly critical spring
+    // (ratio ~0.87): it follows the finger with a few ms of weight and never
+    // wobbles, and a jump (a click on the track) glides instead of teleporting.
+    let v: f64 = m.saturate(pulse_k(c, id + 2, m.saturate(val.*), 900.0, 52.0));
+    let vel: f64 = pulse_vel(c, id + 2);
 
-    draw.fill_box(fb, tx, tyy, tw, th, th * 0.5, p.*.white, 0.16 + hot * 0.03);
+    // The track thickens a touch while held, like the system slider.
+    let thk: f64 = th + act * 2.0;
+    let tyk: f64 = tyy - act * 1.0;
+    draw.fill_box(fb, tx, tyk, tw, thk, thk * 0.5, p.*.white, 0.16 + hot * 0.03 + act * 0.04);
     // The fill runs under the knob's centre so its end never shows as a cap.
     let kx: f64 = kr + (tw - kr * 2.0) * v + tx;
-    draw.fill_box(fb, tx, tyy, kx - tx, th, th * 0.5, p.*.accent, 1.0);
+    draw.fill_box(fb, tx, tyk, kx - tx, thk, thk * 0.5, p.*.accent, 1.0);
 
+    // The knob swells while held and stretches along its travel by speed.
     let ky: f64 = tyy + th * 0.5;
-    let kk: f64 = kr + act * 1.0;
-    soft_shadow(fb, kx - kk, ky - kk, kk * 2.0, kk * 2.0, kk, 3.0, 1.5, 0.24);
-    draw.fill_circle(fb, kx, ky, kk, p.*.white, 1.0);
+    let kk: f64 = kr + act * 3.0;
+    let stretch: f64 = m.min_d(m.abs_d(vel) * 9.0, 7.0);
+    let kw: f64 = kk * 2.0 + stretch;
+    let kh: f64 = kk * 2.0 - stretch * 0.25;
+    soft_shadow(fb, kx - kw * 0.5, ky - kh * 0.5, kw, kh, kh * 0.5, 3.0 + act * 2.0, 1.5 + act * 1.0, 0.24 + act * 0.06);
+    draw.fill_box(fb, kx - kw * 0.5, ky - kh * 0.5, kw, kh, kh * 0.5, p.*.white, 1.0);
 }
 
 // Three-way segmented control: a translucent track and a raised thumb that
@@ -578,18 +635,25 @@ pub fn button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, 
               title: @borrows []u8, accent: m.V3) i32 {
     let f: i32 = slot(c, id, x, y, w, h);
     let hot: f64 = pulse(c, id, (f & 1) as f64);
-    let prs: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
-    let yy: f64 = y + prs * 1.0;
+    // Press is an under-damped spring (ratio ~0.55): the body squashes in fast
+    // and rebounds past rest on release — the liquid "boing" of a glass control.
+    let prs: f64 = pulse_k(c, id + 1, ((f & 2) != 0) as f64, 600.0, 27.0);
     let r: f64 = 12.0;
+    // Squash about the centre: wider and shorter while held. `prs` may go a
+    // little negative on the rebound, which briefly stretches the other way.
+    let bw: f64 = w * (1.0 + 0.020 * prs);
+    let bh: f64 = h * (1.0 - 0.060 * prs);
+    let bx: f64 = x + (w - bw) * 0.5;
+    let yy: f64 = y + (h - bh) * 0.5;
 
-    glow_box(c, fb, x + 8.0, y + 10.0, w - 16.0, h - 8.0, r, accent, 0.05 + hot * 0.05);
-    soft_shadow(fb, x, yy, w, h, r, 6.0, 4.0 - prs * 2.0, 0.22);
-    let k: f64 = 1.0 + hot * 0.12 - prs * 0.16;
+    glow_box(c, fb, x + 8.0, y + 10.0, w - 16.0, h - 8.0, r, accent, 0.05 + hot * 0.05 + m.max_d(prs, 0.0) * 0.06);
+    soft_shadow(fb, bx, yy, bw, bh, r, 6.0, 4.0 - prs * 2.0, 0.22);
+    let k: f64 = 1.0 + hot * 0.12 + prs * 0.10;
     let top: m.V3 = m.v3(accent.x * 1.25 * k + 0.02, accent.y * 1.18 * k + 0.02, accent.z * k);
     let bot: m.V3 = m.v3(accent.x * 0.80 * k, accent.y * 0.84 * k, accent.z * 0.90 * k);
-    draw.vgrad_box(fb, x, yy, w, h, r, top, bot, 1.0, 1.0);
-    top_sheen(fb, x, yy + 1.0, w, r, 0.18);
-    text.draw_centered(fb, a, x, w, yy + h * 0.5 + 5.5, title, p.*.white, 1.0);
+    draw.vgrad_box(fb, bx, yy, bw, bh, r, top, bot, 1.0, 1.0);
+    top_sheen(fb, bx, yy + 1.0, bw, r, 0.18 + m.max_d(prs, 0.0) * 0.10);
+    text.draw_centered(fb, a, x, w, y + h * 0.5 + 5.5, title, p.*.white, 1.0);
     if ((f & 4) != 0) { return 1; }
     return 0;
 }

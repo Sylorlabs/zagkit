@@ -1,32 +1,34 @@
 // render/vulkan/glass.comp — the liquid-glass material as GLSL compute.
 //
-// Vulkan counterpart of render/metal/glass.metal. Same terms, same order, same
-// constants; the differences are the language and the explicit workgroup layout
-// Vulkan requires.
+// GENERATED from render/metal/glass.metal by a mechanical transliteration
+// (float2/3 -> vec2/3, thread refs -> out params, `p` a storage block): same
+// terms, same order, same constants, same 55-float parameter block written by
+// `params_fill` in render/gpu_glass.zag. Regenerate it whenever glass.metal
+// changes; glslc validates it in tools/build_gpu.sh.
+//
+// NOTE: the Vulkan backend is probed only (host/vulkan.zag); nothing dispatches
+// this kernel yet, so it is compile-checked, not pixel-checked.
 //
 //   glslc -O -fshader-stage=compute glass.comp -o glass.spv
-//
-// The parameter block is bound as a std430 storage buffer rather than as push
-// constants: the field order then matches the Metal struct exactly, so the host
-// side (`render/gpu_glass.zag`) writes one buffer layout for both backends.
 
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct P {
-    int   w;          // backdrop region width
-    int   h;          // backdrop region height
-    int   ox;         // panel box origin x (frame space)
-    int   oy;         // panel box origin y
-    int   ow;         // panel box width
-    int   oh;         // panel box height
-    int   bx;         // backdrop region origin x
-    int   by;         // backdrop region origin y
+    float w;          // backdrop width
+    float h;          // backdrop height
+    float ox;         // panel box origin x
+    float oy;         // panel box origin y
+    float ow;         // panel box width
+    float oh;         // panel box height
+    float bx_bg;      // backdrop region origin x (frame space)
+    float by_bg;      // backdrop region origin y
     float cx;         // panel centre x
     float cy;         // panel centre y
     float hw;         // panel half width
     float hh;         // panel half height
+    float radius;     // corner radius, px (0 keeps the superellipse)
     float expn;       // superellipse exponent
     float bevel;      // bevel width, px
     float thickness;  // slab thickness, px
@@ -50,11 +52,31 @@ struct P {
     float fy;
     float fz;
     float fill;       // fill light gain
+    float tr;         // absorption tint (was hard-coded here; now the Glass's)
+    float tg;
+    float tb;
+    float vib;        // vibrancy: saturation of the transmission
+    float adapt;      // adaptive contrast
+    float glow;       // inner glow gain
+    float mx;         // pointer position, frame px
+    float my;
+    float pglow;      // pointer light amount
+    float uk;         // smooth-union radius (0 = single shape)
+    float ax;         // shape A rect (union mode)
+    float ay;
+    float aw;
+    float ah;
+    float bx;         // capsule B rect (union mode)
+    float by;
+    float bw;
+    float bh;
+    float legib;      // legibility (backdrop-adaptive dimming), 0..1
 };
 
 layout(std430, binding = 0) readonly buffer Bg { float bg[]; };
 layout(std430, binding = 1) writeonly buffer Out { float outv[]; };
 layout(std430, binding = 2) readonly buffer Params { P p; };
+
 
 float sat(float v) { return clamp(v, 0.0, 1.0); }
 
@@ -65,6 +87,7 @@ float smoother(float e0, float e1, float x) {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
+// C2 bevel profile and its slope (peak 1.875 at u = 0.5).
 float bevel_h(float u) {
     float t = sat(u);
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
@@ -76,8 +99,10 @@ float bevel_slope(float u) {
     return 30.0 * t * t * o * o;
 }
 
+// Superellipse: 1.0 exactly on the outline; first-order distance, bounded by
+// the inradius so the interior never produces a degenerate value.
 float squircle_d(float cx, float cy, float hw, float hh, float n,
-                 float px, float py, out vec2 grad) {
+                               float px, float py, out vec2 grad) {
     float ax = abs(px - cx) / hw;
     float ay = abs(py - cy) / hh;
     float an = pow(ax, n);
@@ -95,6 +120,42 @@ float squircle_d(float cx, float cy, float hw, float hh, float n,
     return max((f - 1.0) / g, -inr);
 }
 
+// Exact rounded-box distance and its unit gradient, matching render/sdf.zag's
+// `round_box`. Corners become absolute with this: a superellipse's roundness
+// scales with the box, so a 508x348 panel with exponent 4.5 has a 90-pixel corner
+// and reads as a blob rather than as a window.
+float round_box_d(float cx, float cy, float hw, float hh, float rr,
+                                float px, float py, out vec2 grad) {
+    float r = clamp(rr, 0.0, min(hw, hh));
+    float qx = abs(px - cx) - (hw - r);
+    float qy = abs(py - cy) - (hh - r);
+    float mx = max(qx, 0.0);
+    float my = max(qy, 0.0);
+    float outside = sqrt(mx * mx + my * my);
+    float inside = min(max(qx, qy), 0.0);
+    float dist = outside + inside - r;
+    if (outside > 0.0) {
+        float gx = mx * sign(px - cx);
+        float gy = my * sign(py - cy);
+        float gl = sqrt(gx * gx + gy * gy);
+        if (gl > 1e-9) {
+            grad = vec2(gx / gl, gy / gl);
+        } else {
+            grad = vec2(sign(px - cx) * sign(mx), sign(py - cy) * sign(my));
+        }
+        return dist;
+    }
+    if (qx > qy) {
+        grad = vec2(sign(px - cx), 0.0);
+    } else {
+        grad = vec2(0.0, sign(py - cy));
+    }
+    return dist;
+}
+
+// The backdrop buffer holds only the material's sample region, not the whole
+// frame, so sampling addresses are local. Keeping it local is what makes an
+// upload of a panel cost a few hundred KB instead of the whole framebuffer.
 vec3 texel(int x, int y, int w, int h) {
     int xx = clamp(x, 0, w - 1);
     int yy = clamp(y, 0, h - 1);
@@ -116,14 +177,15 @@ vec3 sample_bg(float x, float y, int w, int h) {
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
+// Analytic studio: dark room, one softbox high up, a hard horizon, a key glint.
 vec3 env(vec3 r, vec3 L) {
     float up = sat(r.y * 0.5 + 0.5);
     float box = smoother(0.76, 0.86, up) * (1.0 - smoother(0.97, 1.0, up));
     float horizon = exp(-abs(r.y - 0.06) * 46.0);
     float bl = box * 0.85;
     vec3 base = vec3(0.0035 + bl * 0.80 + horizon * 0.30,
-                     0.0040 + bl * 0.85 + horizon * 0.33,
-                     0.0065 + bl * 1.00 + horizon * 0.38);
+                         0.0040 + bl * 0.85 + horizon * 0.33,
+                         0.0065 + bl * 1.00 + horizon * 0.38);
     float d = max(dot(r, L), 0.0);
     float k = 3.2 * pow(d, 32.0) + 22.0 * pow(d, 160.0);
     return base + vec3(k);
@@ -141,6 +203,7 @@ float fresnel_dielectric(float cosi, float n) {
     return sat(0.5 * (rs + rp));
 }
 
+// Khronos PBR-Neutral tone map.
 vec3 tonemap(vec3 c) {
     float startc = 0.76;
     float desat_amt = 0.15;
@@ -164,84 +227,149 @@ float srgb(float x) {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
-void main() {
-    // Dispatched as (ow, oh, 1) with one invocation per pixel.
-    int gx = int(gl_GlobalInvocationID.x);
-    int gy = int(gl_GlobalInvocationID.y);
-    if (gx >= p.ow || gy >= p.oh) return;
-    int i = gy * p.ow + gx;
+// The outline: smooth union of A and capsule B, a rounded box (with the
+// gradient direction taken from a box rounded by at least the bevel, so a tight
+// corner does not crease the lens), or the superellipse. Mirrors `outline` in
+// render/glass.zag.
+float outline(float px, float py, out vec2 grad) {
+    if (p.uk > 0.0) {
+        vec2 ga, gb;
+        float da = round_box_d(p.ax + p.aw * 0.5, p.ay + p.ah * 0.5,
+                               p.aw * 0.5, p.ah * 0.5, p.radius, px, py, ga);
+        float bhw = p.bw * 0.5;
+        float bhh = p.bh * 0.5;
+        float db = round_box_d(p.bx + bhw, p.by + bhh, bhw, bhh, min(bhw, bhh), px, py, gb);
+        float k = p.uk;
+        float hm = sat(0.5 + 0.5 * (db - da) / k);
+        float d = mix(db, da, hm) - k * hm * (1.0 - hm);
+        // Exact gradient of the smooth union, NOT normalised (see glass.zag).
+        grad = mix(gb, ga, hm);
+        return d;
+    }
+    if (p.radius > 0.0) {
+        float d = round_box_d(p.cx, p.cy, p.hw, p.hh, p.radius, px, py, grad);
+        float rg = min(max(p.radius, p.bevel), min(p.hw, p.hh));
+        if (rg > p.radius) {
+            vec2 g2;
+            float _d = round_box_d(p.cx, p.cy, p.hw, p.hh, rg, px, py, g2);
+            
+            grad = g2;
+        }
+        return d;
+    }
+    return squircle_d(p.cx, p.cy, p.hw, p.hh, p.expn, px, py, grad);
+}
 
-    float px = float(p.ox + gx) + 0.5;
-    float py = float(p.oy + gy) + 0.5;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    int ow = int(p.ow);
+    int oh = int(p.oh);
+    int gx = int(gid.x);
+    int gy = int(gid.y);
+    if (gx >= ow || gy >= oh) return;
+    int i = gy * ow + gx;
+
+    float px = p.ox + float(gx) + 0.5;
+    float py = p.oy + float(gy) + 0.5;
 
     vec2 grad;
-    float sd = squircle_d(p.cx, p.cy, p.hw, p.hh, p.expn, px, py, grad);
+    float sd = outline(px, py, grad);
     float cov = sat(0.5 - sd);
     int o = i * 4;
     if (cov <= 0.0) {
-        outv[o] = 0.0; outv[o + 1] = 0.0; outv[o + 2] = 0.0; outv[o + 3] = 0.0;
+        outv[o] = 0.0;
+        outv[o + 1] = 0.0;
+        outv[o + 2] = 0.0;
+        outv[o + 3] = 0.0;
         return;
     }
 
-    float depth = min(-sd, p.bevel * 8.0);
-    float u = depth / p.bevel;
-    float slope = p.thickness * bevel_slope(u) / p.bevel;
+    // ── bevel and slab, clamped to what the shape can hold ──
+    float small = min(p.hw, p.hh);
+    if (p.uk > 0.0) small = min(min(p.aw, p.ah), min(p.bw, p.bh)) * 0.5;
+    float bev = max(min(p.bevel, small * 0.85), 0.5);
+    float thick = p.thickness * bev / max(p.bevel, 0.5);
 
-    float inv = 1.0 / sqrt(slope * slope + 1.0);
-    float nx = slope * grad.x * inv;
-    float ny = slope * grad.y * inv;
+    float depth = min(-sd, bev * 8.0);
+    float u = sat(depth / bev);
+    // Convex circular fillet: dh/du = q / sqrt(1-q^2).
+    float q = 1.0 - u;
+    float base = max(1.0 - q * q, 0.0001);
+    float dh = q / sqrt(base);
+    float slope = thick * dh / bev;
+
+    float nsx = slope * grad.x;
+    float nsy = slope * grad.y;
+    float inv = 1.0 / sqrt(nsx * nsx + nsy * nsy + 1.0);
+    float nx = nsx * inv;
+    float ny = nsy * inv;
     float nz = inv;
 
-    float disp = p.thickness * slope * p.refr * 0.42;
-    float ox = grad.x * disp;
-    float oy = grad.y * disp;
-    float ds = p.dispersion * sat(slope * 0.55);
-    float lx = px - float(p.bx);
-    float ly = py - float(p.by);
-    vec3 cr = sample_bg(lx + ox * (1.0 - ds), ly + oy * (1.0 - ds), p.w, p.h);
-    vec3 cg = sample_bg(lx + ox, ly + oy, p.w, p.h);
-    vec3 cb = sample_bg(lx + ox * (1.0 + ds), ly + oy * (1.0 + ds), p.w, p.h);
-    vec3 sampled = vec3(cr.r, cg.g, cb.b);
+    // ── refraction (Snell) ──
+    float eta = 1.0 / p.ior;
+    float kk = max(1.0 - eta * eta * (1.0 - nz * nz), 0.0);
+    float tk = sqrt(kk) - eta * nz;
+    float tlat = tk * sqrt(nx * nx + ny * ny);
+    float tz = eta + tk * nz;
+    float tanr = tlat / max(tz, 0.05);
+    float disp = thick * p.refr * tanr;
+    float ox = -grad.x * disp;
+    float oy = -grad.y * disp;
+    float ds = p.dispersion * sat(tanr * 1.2);
+    float lx = px - p.bx_bg;
+    float ly = py - p.by_bg;
+    int bw = int(p.w);
+    int bh = int(p.h);
+    vec3 cr = sample_bg(lx + ox * (1.0 - ds), ly + oy * (1.0 - ds), bw, bh);
+    vec3 cg = sample_bg(lx + ox, ly + oy, bw, bh);
+    vec3 cb = sample_bg(lx + ox * (1.0 + ds), ly + oy * (1.0 + ds), bw, bh);
+    float sr = cr.r;
+    float sg = cg.g;
+    float sb = cb.b;
 
-    float sin_i = sat(slope / sqrt(slope * slope + 1.0));
-    float sin_t = sin_i / p.ior;
+    // ── light-backdrop edge ──
+    float lum0 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+    float light = smoothstep(0.25, 0.80, lum0) * p.adapt;
+    float lband = exp(-depth / (bev * 0.45));
+    float lt = (depth - p.rimw * 1.6) / (p.rimw * 1.1);
+    float lline = exp(-lt * lt);
+    float lshade = 1.0 - light * (0.25 * lband + 0.55 * lline);
+
+    // ── vibrancy + adaptive contrast ──
+    float lum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+    sr = max(lum + (sr - lum) * p.vib, 0.0);
+    sg = max(lum + (sg - lum) * p.vib, 0.0);
+    sb = max(lum + (sb - lum) * p.vib, 0.0);
+    float lift = p.adapt * 0.045 * (1.0 - smoothstep(0.0, 0.30, lum));
+    float dimf = 1.0 - p.adapt * 0.14 * smoothstep(0.30, 1.0, lum);
+    sr = sr * dimf + lift;
+    sg = sg * dimf + lift;
+    sb = sb * dimf + lift * 1.04;
+
+    // ── legibility ──
+    if (p.legib > 0.0) {
+        float lum2 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+        float q2 = lum2 / 0.16;
+        float kl = 1.0 / sqrt(1.0 + q2 * q2);
+        float sl = 1.0 - sat(p.legib) * (1.0 - kl);
+        float lum3 = lum2 * sl;
+        float ch = 1.0 + 0.7 * (1.0 - sl);
+        sr = max(lum3 + (sr * sl - lum3) * ch, 0.0);
+        sg = max(lum3 + (sg * sl - lum3) * ch, 0.0);
+        sb = max(lum3 + (sb * sl - lum3) * ch, 0.0);
+    }
+
+    // ── absorption ──
+    float sin_i = sat(sqrt(nx * nx + ny * ny));
+    float sin_t = sin_i * eta;
     float cos_t = sqrt(sat(1.0 - sin_t * sin_t));
-    float path = p.thickness / max(cos_t, 0.25);
+    float path = thick / max(cos_t, 0.25);
     float od = p.absorb * path;
-    vec3 tr = vec3(exp(-od * (1.0 - 0.86 * 0.92)),
-                   exp(-od * (1.0 - 0.94 * 0.92)),
-                   exp(-od * (1.0 - 1.00 * 0.92)));
+    vec3 tr = vec3(exp(-od * (1.0 - p.tr * 0.92)),
+                       exp(-od * (1.0 - p.tg * 0.92)),
+                       exp(-od * (1.0 - p.tb * 0.92)));
 
-    float ao = 1.0 - p.inner_ao * exp(-depth / (p.bevel * 0.55));
-    float dark = 1.0 - p.edge_dark * exp(-pow(depth / (p.bevel * 0.22), 2.0));
-    vec3 trans = sampled * tr * (ao * dark * p.gain);
-
-    float fr = fresnel_dielectric(nz, p.ior);
-    float fres = fr * fr;
-    vec3 R = vec3(2.0 * nx * nz, 2.0 * ny * nz, 2.0 * nz * nz - 1.0);
-    vec3 e = env(R, vec3(p.lx, p.ly, p.lz));
-    vec3 refl = vec3(e.r * fres * p.refl * 0.88,
-                     e.g * fres * p.refl * 0.96,
-                     e.b * fres * p.refl * 1.06);
-
-    float rr = max(p.rough, 0.02);
-    int expo = int(2.0 / (rr * rr) - 2.0);
-    if (expo < 2) expo = 2;
-    vec3 H = normalize(vec3(p.lx, p.ly, p.lz + 1.0));
-    float ndh = sat(dot(vec3(nx, ny, nz), H));
-    float ndl = sat(nx * p.lx + ny * p.ly + nz * p.lz);
-    float sk = p.spec * pow(ndh, float(expo)) * smoother(0.0, 0.35, ndl);
-    vec3 HF = normalize(vec3(p.fx, p.fy, p.fz + 1.0));
-    float ndhf = sat(dot(vec3(nx, ny, nz), HF));
-    float sf = p.spec * p.fill * pow(ndhf, float(expo / 3));
-    float lit = sk + sf;
-
-    float rim_fall = exp(-depth / p.rimw);
-    float facing = sat(0.5 + 0.5 * (grad.x * p.lx + grad.y * p.ly));
-    float rim_term = p.rim * rim_fall * (0.06 + 0.94 * facing) * (0.30 + fres);
-    float sheen_fall = exp(-depth / (p.rimw * 7.0));
-    float sheen = p.rim * 0.16 * sheen_fall * facing * facing;
-
+    // ── face sheen ──
     float sxp = px - p.cx;
     float syp = py - p.cy;
     float along = sxp * 0.82 + syp * 0.57;
@@ -249,11 +377,62 @@ void main() {
     float streak = 1.0 - sat(abs(along / span));
     float sface = p.sheen * streak * streak * streak;
 
-    vec3 col = trans + refl + vec3(lit * 0.94, lit * 0.98, lit * 1.04)
-             + vec3(rim_term + sheen)
-             + vec3(sface, sface * 1.02, sface * 1.06);
+    float ao = 1.0 - p.inner_ao * exp(-depth / (bev * 0.55));
+    float dark = 1.0 - p.edge_dark * exp(-depth / (bev * 0.30));
+    vec3 trans = vec3(sr, sg, sb) * tr * (ao * dark * lshade * p.gain);
 
-    // Linear output: the compositor owns tone mapping (see the Metal kernel).
+    // ── Fresnel reflection ──
+    float fr = fresnel_dielectric(nz, p.ior);
+    float fres = fr * fr;
+    vec3 R = vec3(2.0 * nx * nz, 2.0 * ny * nz, 2.0 * nz * nz - 1.0);
+    vec3 e = env(R, vec3(p.lx, p.ly, p.lz));
+    vec3 refl = vec3(e.r * fres * p.refl * 0.88,
+                         e.g * fres * p.refl * 0.96,
+                         e.b * fres * p.refl * 1.06);
+
+    // ── specular: key + fill ──
+    float rr = max(p.rough, 0.02);
+    int expo = int(2.0 / (rr * rr) - 2.0);
+    if (expo < 2) expo = 2;
+    vec3 H = normalize(vec3(p.lx, p.ly, p.lz + 1.0));
+    float ndh = sat(dot(vec3(nx, ny, nz), H));
+    float ndl = sat(nx * p.lx + ny * p.ly + nz * p.lz);
+    float sk = p.spec * pow(ndh, float(expo)) * smoothstep(0.0, 0.35, ndl);
+    vec3 HF = normalize(vec3(p.fx, p.fy, p.fz + 1.0));
+    float ndhf = sat(dot(vec3(nx, ny, nz), HF));
+    float sf = p.spec * p.fill * pow(ndhf, float(expo / 3));
+    float lit = sk + sf;
+
+    // ── pointer light ──
+    float pg = 0.0;
+    if (p.pglow > 0.0) {
+        float pr = small * 1.6 + 24.0;
+        float pdx = px - p.mx;
+        float pdy = py - p.my;
+        pg = p.pglow * exp(-(pdx * pdx + pdy * pdy) / (pr * pr));
+    }
+
+    // ── two-sided specular rim + inner glow ──
+    float l2 = sqrt(p.lx * p.lx + p.ly * p.ly);
+    vec2 ln = l2 > 1e-6 ? vec2(p.lx, p.ly) / l2 : vec2(0.0);
+    float facing = grad.x * ln.x + grad.y * ln.y;
+    float fpos = sat(facing);
+    float fneg = sat(-facing);
+    float key_side = fpos * fpos * fpos;
+    float far_side = fneg * fneg * fneg * 0.55;
+    float rim_fall = exp(-depth / p.rimw);
+    float rim_term = p.rim * rim_fall * (0.16 + key_side + far_side) * (1.0 + 2.0 * pg)
+                   * (1.0 - 0.35 * light);
+    float glow_fall = exp(-depth / (bev * 0.42));
+    float glow_term = p.glow * glow_fall * (0.30 + 0.70 * fpos + 0.35 * fneg) * (1.0 + pg)
+                    * (1.0 - 0.50 * light);
+    float face_pg = pg * 0.10;
+
+    float add = rim_term + glow_term + face_pg;
+    vec3 col = trans + refl + vec3(lit * 0.94, lit * 0.98, lit * 1.04)
+               + vec3(add, add, add * 1.03)
+               + vec3(sface, sface * 1.02, sface * 1.06);
+    // Output stays LINEAR (the framebuffer tone maps at present time).
     outv[o] = col.x;
     outv[o + 1] = col.y;
     outv[o + 2] = col.z;

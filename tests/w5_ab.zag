@@ -160,39 +160,94 @@ fn main() i32 {
     // ── the shadow, GPU against the CPU reference ──
     // `panel_force_gpu` passes zero ambient alpha, so the panel comparison above
     // never draws a shadow. This does, into two blank framebuffers.
-    let sh_gpu: hdr.Fb = hdr.fb_new(w, h);
-    let sh_cpu: hdr.Fb = hdr.fb_new(w, h);
-    hdr.fb_clear(&sh_gpu, 0.0, 0.0, 0.0);
-    hdr.fb_clear(&sh_cpu, 0.0, 0.0, 0.0);
-    let shrc: i32 = gp.shadow_probe(&gpu, &sh_gpu, g, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
-    glass.shadow(g, &sh_cpu, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
-    let shworst: f64 = 0.0;
-    if (shrc != 0) {
-        let sy: i32 = 60;
-        while (sy < 300) {
-            let sx: i32 = 20;
-            while (sx < 380) {
-                let a: m.V3 = hdr.fb_get(&sh_cpu, sx, sy);
-                let b: m.V3 = hdr.fb_get(&sh_gpu, sx, sy);
-                let d: f64 = m.abs_d(a.x - b.x);
-                if (d > shworst) { shworst = d; }
-                sx = sx + 1;
-            }
-            sy = sy + 1;
+    // Cleared to WHITE: a black shadow blended over black is black on both
+    // paths, which made this comparison vacuous. Two shapes: the panel with a
+    // downward offset, and a merged (gooey) pair.
+    let pass_s: i32 = 0;
+    while (pass_s < 2) {
+        let sg: glass.Glass = g;
+        if (pass_s == 1) {
+            sg = glass.glass_default(60.0, 70.0, 140.0, 60.0);
+            sg.radius = 30.0;
+            sg = glass.glass_merge(sg, 230.0, 80.0, 90.0, 44.0, 40.0);
         }
+        let sh_gpu: hdr.Fb = hdr.fb_new(w, h);
+        let sh_cpu: hdr.Fb = hdr.fb_new(w, h);
+        hdr.fb_clear(&sh_gpu, 1.0, 1.0, 1.0);
+        hdr.fb_clear(&sh_cpu, 1.0, 1.0, 1.0);
+        let shrc: i32 = gp.shadow_probe(&gpu, &sh_gpu, sg, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+        glass.shadow(sg, &sh_cpu, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+        let shworst: f64 = 0.0;
+        if (shrc != 0) {
+            let sy: i32 = 0;
+            while (sy < h) {
+                let sx: i32 = 0;
+                while (sx < w) {
+                    let a: m.V3 = hdr.fb_get(&sh_cpu, sx, sy);
+                    let b: m.V3 = hdr.fb_get(&sh_gpu, sx, sy);
+                    let d: f64 = m.abs_d(a.x - b.x);
+                    if (d > shworst) { shworst = d; }
+                    sx = sx + 1;
+                }
+                sy = sy + 1;
+            }
+        }
+        _zag_print("shadow_case="); print_i32(pass_s);
+        _zag_print(" shadow_gpu="); print_i32(shrc);
+        _zag_print(" shadow_worst="); _zag_println(_zag_i64_to_str((shworst * 10000.0) as i64));
+        if (shrc == 0) {
+            _zag_println("  FAIL: the GPU shadow did not run");
+            fails = fails + 1;
+        }
+        if (shworst > 0.01) {
+            _zag_println("  FAIL: the GPU shadow differs from the CPU shadow");
+            fails = fails + 1;
+        }
+        // The slab: straight under the casting shape's lower edge, inside the
+        // offset outline, the shadow must be at full strength. The old shadow
+        // left this band unshadowed (white).
+        let probe_y: i32 = 60 + 180 + 6;
+        let probe_x: i32 = 200;
+        if (pass_s == 1) { probe_y = 70 + 60 + 6; probe_x = 130; }
+        let slab: m.V3 = hdr.fb_get(&sh_cpu, probe_x, probe_y);
+        _zag_print("  slab_luma="); _zag_println(_zag_i64_to_str((slab.x * 1000.0) as i64));
+        if (slab.x > 0.62) {
+            _zag_println("  FAIL: unshadowed slab under an offset shadow");
+            fails = fails + 1;
+        }
+        // Merged: the shadow follows the merged outline, so it must differ
+        // clearly from the shadow of the pair's bounding capsule (what the old
+        // code cast).
+        if (pass_s == 1) {
+            let cap: glass.Glass = glass.glass_default(sg.x, sg.y, sg.w, sg.h);
+            cap.radius = m.min_d(sg.w, sg.h) * 0.5;
+            let sh_cap: hdr.Fb = hdr.fb_new(w, h);
+            hdr.fb_clear(&sh_cap, 1.0, 1.0, 1.0);
+            glass.shadow(cap, &sh_cap, 0.0, 26.0, 58.0, 0.50, 14.0, 0.34);
+            let capd: f64 = 0.0;
+            let cy2: i32 = 0;
+            while (cy2 < h) {
+                let cx2: i32 = 0;
+                while (cx2 < w) {
+                    let a2: m.V3 = hdr.fb_get(&sh_cpu, cx2, cy2);
+                    let b2: m.V3 = hdr.fb_get(&sh_cap, cx2, cy2);
+                    let d2: f64 = m.abs_d(a2.x - b2.x);
+                    if (d2 > capd) { capd = d2; }
+                    cx2 = cx2 + 1;
+                }
+                cy2 = cy2 + 1;
+            }
+            hdr.fb_free(&sh_cap);
+            _zag_print("  merged_vs_capsule="); _zag_println(_zag_i64_to_str((capd * 1000.0) as i64));
+            if (capd < 0.10) {
+                _zag_println("  FAIL: merged shadow follows the bounding capsule");
+                fails = fails + 1;
+            }
+        }
+        hdr.fb_free(&sh_gpu);
+        hdr.fb_free(&sh_cpu);
+        pass_s = pass_s + 1;
     }
-    _zag_print("shadow_gpu="); print_i32(shrc);
-    _zag_print(" shadow_worst="); _zag_println(_zag_i64_to_str((shworst * 10000.0) as i64));
-    if (shrc == 0) {
-        _zag_println("  FAIL: the GPU shadow did not run");
-        fails = fails + 1;
-    }
-    if (shworst > 0.01) {
-        _zag_println("  FAIL: the GPU shadow differs from the CPU shadow");
-        fails = fails + 1;
-    }
-    hdr.fb_free(&sh_gpu);
-    hdr.fb_free(&sh_cpu);
 
     // ── the frame encode, GPU against the CPU table ──
     // The encode is the last per-pixel pass of a frame; it must be byte-for-byte

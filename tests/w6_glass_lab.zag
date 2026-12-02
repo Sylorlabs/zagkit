@@ -18,7 +18,8 @@
 // the GPU time per frame and per panel.
 //
 // `style` picks the material: regular | clear | thick | lit (pointer light +
-// press) | before (the pre-W6 look: glass_default with the app's old numbers).
+// press) | legible (white content, legibility 1) | legible0 (same, legibility 0)
+// | light (a white page backdrop) | light0 (same, adaptive edge off) | before (the pre-W6 look: glass_default with the app's old numbers).
 
 @import("std:rt")
 @import("../core/math.zag") as m
@@ -234,6 +235,60 @@ fn backdrop(fb: @borrows_mut *hdr.Fb, w: i32, h: i32, S: f64) void {
     draw.fill_box(fb, 1300.0 * S, 760.0 * S, 80.0 * S, 80.0 * S, 16.0 * S, rgb(0.15, 0.45, 1.0), 1.0);
 }
 
+// A LIGHT backdrop: a white page with grey cards, dark text and a few colour
+// chips. Glass has to hold its edge here with shade, not light.
+fn backdrop_light(fb: @borrows_mut *hdr.Fb, w: i32, h: i32, S: f64) void {
+    let py: i32 = 0;
+    while (py < h) {
+        let px: i32 = 0;
+        let fy: f64 = ((py as f64) + 0.5) / (h as f64);
+        while (px < w) {
+            let fx: f64 = ((px as f64) + 0.5) / (w as f64);
+            let v: f64 = 0.965 - 0.035 * fy + 0.01 * fx;
+            hdr.fb_blend(fb, px, py, rgb(v, v, v * 1.01), 1.0);
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    draw.fill_box(fb, 60.0 * S, 90.0 * S, 680.0 * S, 470.0 * S, 24.0 * S, rgb(1.0, 1.0, 1.0), 1.0);
+    lettering(fb, "LIQUID", 120.0 * S, 170.0 * S, 15.0 * S, rgb(0.08, 0.08, 0.10), 0.96);
+    lettering(fb, "GLASS 26", 120.0 * S, 300.0 * S, 7.0 * S, rgb(0.25, 0.30, 0.95), 0.92);
+    paragraph(fb, 120.0 * S, 380.0 * S, 560.0 * S, 7, S, rgb(0.20, 0.20, 0.24), 0.85);
+    let gx: f64 = 780.0 * S;
+    while (gx < 1400.0 * S) {
+        draw.fill_box(fb, gx, 100.0 * S, 1.0 * S, 360.0 * S, 0.0, rgb(0.0, 0.0, 0.0), 0.10);
+        gx = gx + 28.0 * S;
+    }
+    draw.fill_circle(fb, 860.0 * S, 170.0 * S, 26.0 * S, rgb(0.20, 0.55, 1.0), 1.0);
+    draw.fill_circle(fb, 980.0 * S, 160.0 * S, 18.0 * S, rgb(0.20, 0.80, 0.45), 1.0);
+    draw.fill_box(fb, 1040.0 * S, 300.0 * S, 120.0 * S, 18.0 * S, 9.0 * S, rgb(0.10, 0.10, 0.12), 0.95);
+    lettering(fb, "ZAGKIT", 790.0 * S, 330.0 * S, 6.0 * S, rgb(0.10, 0.10, 0.12), 0.95);
+    draw.fill_box(fb, 770.0 * S, 520.0 * S, 640.0 * S, 350.0 * S, 30.0 * S,
+                  rgb(0.92, 0.93, 0.95), 1.0);
+    lettering(fb, "LIQUID", 800.0 * S, 552.0 * S, 9.0 * S, rgb(0.10, 0.10, 0.14), 0.95);
+    paragraph(fb, 800.0 * S, 640.0 * S, 580.0 * S, 12, S, rgb(0.30, 0.30, 0.36), 0.85);
+    draw.fill_circle(fb, 1250.0 * S, 600.0 * S, 40.0 * S, rgb(1.0, 0.30, 0.25), 1.0);
+    draw.fill_box(fb, 1300.0 * S, 760.0 * S, 80.0 * S, 80.0 * S, 16.0 * S, rgb(0.15, 0.45, 1.0), 1.0);
+    paragraph(fb, 110.0 * S, 620.0 * S, 600.0 * S, 16, S, rgb(0.15, 0.15, 0.18), 0.80);
+}
+
+// White "content" on the glass, for the legibility styles.
+fn content(fb: @borrows_mut *hdr.Fb, S: f64) void {
+    lettering(fb, "GLASS", 140.0 * S, 160.0 * S, 12.0 * S, rgb(1.0, 1.0, 1.0), 1.0);
+    paragraph(fb, 140.0 * S, 290.0 * S, 520.0 * S, 10, S, rgb(1.0, 1.0, 1.0), 0.95);
+    paragraph(fb, 130.0 * S, 800.0 * S, 540.0 * S, 2, S, rgb(1.0, 1.0, 1.0), 0.95);
+    paragraph(fb, 850.0 * S, 625.0 * S, 270.0 * S, 2, S, rgb(1.0, 1.0, 1.0), 0.95);
+    lettering(fb, "ZAG", 845.0 * S, 155.0 * S, 4.0 * S, rgb(1.0, 1.0, 1.0), 1.0);
+}
+
+fn is_text(name: @borrows []u8) bool {
+    return _zag_strcmp(name, "legible") || _zag_strcmp(name, "legible0");
+}
+
+fn is_light(name: @borrows []u8) bool {
+    return _zag_strcmp(name, "light") || _zag_strcmp(name, "light0");
+}
+
 // ── the shapes ─────────────────────────────────────────────────────────────
 
 fn style(g: glass.Glass, name: @borrows []u8, S: f64) glass.Glass {
@@ -257,6 +312,8 @@ fn style(g: glass.Glass, name: @borrows []u8, S: f64) glass.Glass {
         q.x = p.x; q.y = p.y; q.w = p.w; q.h = p.h; q.radius = p.radius;
         p = q;
     }
+    if (_zag_strcmp(name, "legible")) { p.legibility = 1.0; }
+    if (_zag_strcmp(name, "light0")) { p.adapt = 0.0; }
     if (_zag_strcmp(name, "lit")) {
         // The pointer sits over the lower-right of the shape and the shape is
         // half-pressed: the key light swings round to the pointer.
@@ -303,6 +360,7 @@ fn shapes(fb: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8) i32 {
         n = n + 1;
         list = list + 1;
     }
+    if (is_text(name)) { content(fb, S); }
     return n;
 }
 
@@ -361,11 +419,11 @@ fn main() i32 {
 
     let bg: hdr.Fb = hdr.fb_new(w, h);
     hdr.fb_clear(&bg, 0.0, 0.0, 0.0);
-    backdrop(&bg, w, h, S);
+    if (is_light(name)) { backdrop_light(&bg, w, h, S); } else { backdrop(&bg, w, h, S); }
 
     let cpu: hdr.Fb = hdr.fb_new(w, h);
     hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
-    backdrop(&cpu, w, h, S);
+    if (is_light(name)) { backdrop_light(&cpu, w, h, S); } else { backdrop(&cpu, w, h, S); }
     let t0: i64 = _zag_clock_monotonic_ms();
     let do_cpu: bool = S < 1.5;
     if (do_cpu) { let _n: i32 = shapes(&cpu, S, name); }

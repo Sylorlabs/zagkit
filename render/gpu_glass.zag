@@ -156,7 +156,7 @@ pub fn from_f32_bits(bits: i32) f64 {
 // original material, then the W6 terms (tint, vibrancy, adaptation, glow,
 // pointer light, smooth union).
 
-pub fn params_lanes() i32 { return 54; }
+pub fn params_lanes() i32 { return 55; }
 
 // Store one 32-bit lane as four little-endian bytes into a byte buffer.
 // Everything crossing a GPU buffer boundary goes through here (or through the
@@ -238,6 +238,7 @@ pub fn params_fill(dst: @borrows_mut *u8, fb_w: i32, fb_h: i32,
     lane(dst, 51, f32_bits(g.by));
     lane(dst, 52, f32_bits(g.bw));
     lane(dst, 53, f32_bits(g.bh));
+    lane(dst, 54, f32_bits(g.legibility));
 }
 
 // ── shader ─────────────────────────────────────────────────────────────────
@@ -289,25 +290,43 @@ fn copy_shader(src: @borrows []u8, dst: @borrows_mut *u8, cap: i32) i32 {
 
 // Shadow parameters: box (x, y, w, h), shape (cx, cy, hw, hh, expn),
 // then radius and alpha.
+pub fn shadow_lanes() i32 { return 26; }
+
+// `g` is the casting shape in device pixels; (dx, dy) the offset. Mirrors the
+// struct in render/metal/shadow.metal.
 pub fn shadow_params_fill(dst: @borrows_mut *u8, bx: i32, by: i32, bw: i32, bh: i32,
-                          cx: f64, cy: f64, hw: f64, hh: f64, rr: f64,
+                          g: glass.Glass, dx: f64, dy: f64,
                           amb_r: f64, amb_a: f64, con_r: f64, con_a: f64) void {
+    let hw: f64 = g.w * 0.5;
+    let hh: f64 = g.h * 0.5;
     lane(dst, 0, bx);
     lane(dst, 1, by);
     lane(dst, 2, bw);
     lane(dst, 3, bh);
-    lane(dst, 4, f32_bits(cx));
-    lane(dst, 5, f32_bits(cy));
+    lane(dst, 4, f32_bits(g.x + hw));
+    lane(dst, 5, f32_bits(g.y + hh));
     lane(dst, 6, f32_bits(hw));
     lane(dst, 7, f32_bits(hh));
-    lane(dst, 8, f32_bits(rr));
+    lane(dst, 8, f32_bits(glass.shadow_radius(g, hw, hh)));
     lane(dst, 9, f32_bits(amb_r));
     lane(dst, 10, f32_bits(amb_a));
     lane(dst, 11, f32_bits(con_r));
     lane(dst, 12, f32_bits(con_a));
+    lane(dst, 13, f32_bits(dx));
+    lane(dst, 14, f32_bits(dy));
+    lane(dst, 15, f32_bits(g.radius));
+    lane(dst, 16, f32_bits(g.expn));
+    lane(dst, 17, f32_bits(g.uk));
+    lane(dst, 18, f32_bits(g.ax));
+    lane(dst, 19, f32_bits(g.ay));
+    lane(dst, 20, f32_bits(g.aw));
+    lane(dst, 21, f32_bits(g.ah));
+    lane(dst, 22, f32_bits(g.bx));
+    lane(dst, 23, f32_bits(g.by));
+    lane(dst, 24, f32_bits(g.bw));
+    lane(dst, 25, f32_bits(g.bh));
 }
 
-// Blur parameters: w, h, sigma (as f32 bits), direction, radius.
 pub fn blur_params_fill(dst: @borrows_mut *u8, w: i32, h: i32, sigma: f64,
                         dir: i32, radius: i32) void {
     lane(dst, 0, w);

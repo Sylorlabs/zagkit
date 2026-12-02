@@ -400,6 +400,28 @@ kernel void glyph(device float *fb [[buffer(0)]],
 
 // ── frame encode ───────────────────────────────────────────────────────────
 
+// Dither for the final 8-bit encode. Triangular PDF spanning (-0.5, 0.5) code
+// units, hashed from the pixel coordinate and channel with integer arithmetic
+// only, so render/hdr.zag's `enc_dither` reproduces it bit for bit. The span is
+// kept inside half a code on purpose: a value that is exactly representable
+// (flat UI colour, black, white) still rounds to itself, and only the shallow
+// gradients that would otherwise contour into bands get noise.
+static inline float enc_dither(int x, int y, int c) {
+    uint v = uint(x) * 374761393u + uint(y) * 668265263u + uint(c) * 2246822519u + 1013904223u;
+    v = (v ^ (v >> 13)) * 1274126177u;
+    v = v ^ (v >> 16);
+    v = (v ^ (v >> 15)) * 2654435761u;
+    v = v ^ (v >> 13);
+    int a = int(v & 0xFFFFu);
+    int b = int((v >> 16) & 0xFFFFu);
+    return float(a + b - 65535) / 131072.0f;
+}
+
+static inline uchar enc_q(float s, int x, int y, int c) {
+    float q = floor(s * 255.0f + 0.5f + enc_dither(x, y, c));
+    return uchar(uint(clamp(q, 0.0f, 255.0f)));
+}
+
 struct EG {
     float w;
     float h;
@@ -422,9 +444,9 @@ kernel void encode_fbg_rgba(device const float *fb [[buffer(0)]],
     int s = i * 3;
     float3 m = tonemap(float3(fb[s], fb[s + 1], fb[s + 2]));
     int o = i * 4;
-    dst[o] = uchar(uint(clamp(srgb(m.x) * 255.0f + 0.5f, 0.0f, 255.0f)));
-    dst[o + 1] = uchar(uint(clamp(srgb(m.y) * 255.0f + 0.5f, 0.0f, 255.0f)));
-    dst[o + 2] = uchar(uint(clamp(srgb(m.z) * 255.0f + 0.5f, 0.0f, 255.0f)));
+    dst[o] = enc_q(srgb(m.x), x, y, 0);
+    dst[o + 1] = enc_q(srgb(m.y), x, y, 1);
+    dst[o + 2] = enc_q(srgb(m.z), x, y, 2);
     dst[o + 3] = 255u;
 }
 
@@ -439,7 +461,7 @@ kernel void encode_fbg(device const float *fb [[buffer(0)]],
     int s = i * 3;
     float3 m = tonemap(float3(fb[s], fb[s + 1], fb[s + 2]));
     int o = i * 3;
-    dst[o] = uchar(uint(clamp(srgb(m.x) * 255.0f + 0.5f, 0.0f, 255.0f)));
-    dst[o + 1] = uchar(uint(clamp(srgb(m.y) * 255.0f + 0.5f, 0.0f, 255.0f)));
-    dst[o + 2] = uchar(uint(clamp(srgb(m.z) * 255.0f + 0.5f, 0.0f, 255.0f)));
+    dst[o] = enc_q(srgb(m.x), x, y, 0);
+    dst[o + 1] = enc_q(srgb(m.y), x, y, 1);
+    dst[o + 2] = enc_q(srgb(m.z), x, y, 2);
 }
