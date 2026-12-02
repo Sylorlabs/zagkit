@@ -1,0 +1,42 @@
+# W6 tonight: resume log
+
+A new session or a cloud run starts here. The plan is to bring the Control Centre demo up to the quality of the best web UI. Nothing should look like a 1990s UI.
+
+Branch: `zagkit-unify`. After every finished item, commit and run `git push origin zagkit-unify`.
+
+![Latest frame](frame.png)
+
+## Rules
+- **Gate before every commit:** `./tests/run_w4_gpu.sh && ./tests/run_w3_glass.sh && ./kit/tests/run.sh`.
+- **Render a 2x still, look at it, then copy it here.** Use `sips -s format png` to compress it, because our encoder writes stored deflate.
+- **Models:** Sonnet subagents do mechanical and infra work; Opus subagents do design.
+- **Ownership:** each agent owns separate files and never commits. The main session verifies and commits.
+- **Cloud:** cloud runners are Linux with no Metal, so the GPU fixtures print SKIP there. The cloud can do design and CPU-path work; GPU checks need the Mac.
+
+## Build
+```bash
+ZNC=$HOME/Documents/zag/zag-poc/znc-macos-arm64; SDK=$(xcrun --show-sdk-path)
+$ZNC demo/app.zag --target macos-arm64 --dynamic -F $SDK/System/Library/Frameworks -framework Metal -framework Foundation -o out/final/zagapp
+out/final/zagapp still out/final/still_2x.png 0 1 1 2     # run from the repo root (font lookup)
+out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to see clicks
+./tools/build_host.sh && out/zagkit_live 0 2              # live window at 2x
+```
+
+## Checklist
+- [x] 0. Checkpoint: pure-Zag Inter text, 2x device scale, W6 liquid glass, Control Centre redesign
+- [ ] 1. Get rid of the gradient banding: dither in the final encode, identical on CPU and GPU
+- [ ] 2. Layout defects: stray dark box in Now Playing, dark band where the panel overlaps the window edge, contrast of the selected segment, shadow slab
+- [ ] 3. Real typography: Inter Medium and SemiBold atlases, GPOS kerning, font lookup that doesn't depend on the current folder
+- [ ] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
+- [ ] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
+- [ ] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
+- [ ] 7. Design review passes (after 3, 5 and 6)
+- [ ] 8. Kit stack (iPhone galleries) to the same bar
+
+## Known issues
+- Compiler/runtime: `_zag_malloc` with a size that isn't a multiple of 8 corrupts the heap ("corrupt allocator free list"). `*i32` uses an 8-byte stride on this backend.
+- `app.zag` frames mode misses clicks when the frame step is above 1.
+- Live 2x before item 4: 23 fps (41 fps at 1x); the 12.7 MB RGBA copy plus a CGImage every frame.
+
+## Log
+- 2026-12-01: checkpoint pushed (step 0).

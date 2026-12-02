@@ -5,34 +5,29 @@
 // `demo/live.zag` runs it in a real window, which is the point of splitting it —
 // the same UI code drives both, so "it looks right in the frames" and "it works
 // in the window" cannot drift apart.
-
-// demo/app.zag — the control-centre app: a fully interactive UI end to end.
 //
-//   znc demo/app.zag --target macos-arm64 --dynamic -F $SDK/... \
-//     -framework CoreText -framework CoreGraphics -framework CoreFoundation \
-//     -o /tmp/zagapp
-//   /tmp/zagapp still  /tmp/still.png          # one frame, hero framing
-//   /tmp/zagapp frames /tmp/frames 24 200      # frames [24, 200) at 30 fps
+// COMPOSITION
+// -----------
+// Three layers, each on its own plane, none touching another by accident:
 //
-// WHAT THIS PROVES
-// ----------------
-// Everything below is driven by one event stream (pointer + buttons) in the same
-// way a window host would drive it: `app_step` consumes input, `app_draw` paints.
-// Swapping the scripted input for a real window's events is the entire change
-// needed to make this a desktop app — that adapter is the next piece of work and
-// it is where the GPU path lands (see docs/w3/UI-STATUS.md).
+//   wallpaper  an aurora of five soft colour fields — the thing every piece of
+//              glass refracts. Over a flat field a lens has nothing to bend.
+//   window     a translucent app window on the left: header, a Now Playing card
+//              and a grouped device list, all on one 32 pt content column.
+//   floating   the Display panel (liquid glass) hovering 48 pt down from the
+//              window's top and crossing its right edge by 48 pt — only the
+//              window's empty gutter is under it, so the lens bends a real edge
+//              without hiding content — and a glass dock centred below.
 //
-// The layout is a real app: a window with a title bar and a list, and a glass
-// control panel laid across the window's bottom-right corner so it refracts two
-// kinds of content at once — the window's own text and the wallpaper's rings.
+// Everything is in points on a 4 pt grid; the tokens below are the only place a
+// size, gap, radius or text tier is chosen. The retina path scales points to
+// device pixels underneath this file.
 
 @import("std:rt")
 @import("../core/math.zag") as m
 @import("../render/hdr.zag") as hdr
-@import("../render/sdf.zag") as sdf
 @import("../render/draw.zag") as draw
 @import("../render/cmds.zag") as cmds
-@import("../render/glass.zag") as glass
 @import("../render/text.zag") as text
 @import("../ui/anim.zag") as anim
 @import("../ui/kit.zag") as ui
@@ -43,37 +38,120 @@ pub fn lin(c: f64) f64 {
     return m.pow_d(m.saturate(c), 2.2);
 }
 
+fn srgb(r: f64, g: f64, b: f64) m.V3 {
+    return m.v3(lin(r), lin(g), lin(b));
+}
+
 pub fn W() i32 { return 1100; }
 pub fn H() i32 { return 720; }
 
+// ── design tokens ──────────────────────────────────────────────────────────
+//
+// Spacing: a 4 pt grid. Everything below is a multiple of S1.
+pub fn S1() f64 { return 4.0; }
+pub fn S2() f64 { return 8.0; }
+pub fn S3() f64 { return 12.0; }
+pub fn S4() f64 { return 16.0; }
+pub fn S5() f64 { return 20.0; }
+pub fn S6() f64 { return 24.0; }
+pub fn S8() f64 { return 32.0; }
+pub fn S12() f64 { return 48.0; }
+
+// Radii: concentric. An inner radius is its container's minus the inset, so
+// nested corners stay parallel.
+pub fn R_WINDOW() f64 { return 24.0; }
+pub fn R_PANEL() f64 { return 28.0; }
+pub fn R_CARD() f64 { return 16.0; }   // window radius 24 - nothing nests tighter than 8
+pub fn R_GROUP() f64 { return 14.0; }
+pub fn R_ART() f64 { return 10.0; }
+pub fn R_ICON() f64 { return 8.0; }
+
+// Type scale. Three atlases, one role each:
+//   display  26 / semibold   window and panel titles      (a_title)
+//   body     15 / regular    row titles, controls, values (a_body; ui.strong for emphasis)
+//   caption  12 / regular    subtitles, section labels    (a_small)
+// Section labels are sentence case in the caption size at the secondary tier,
+// emphasised — not tiny upper-case at the faint tier, which was illegible.
+//
+// Text tiers (alpha over the palette's text colours):
+pub fn A_PRIMARY() f64 { return 0.96; }
+pub fn A_SECONDARY() f64 { return 0.70; }
+pub fn A_TERTIARY() f64 { return 0.52; }
+
+// Row heights.
+pub fn ROW_LIST() f64 { return 56.0; }
+pub fn ROW_CTRL() f64 { return 48.0; }
+
 // ── layout, in one place so the script can aim at widgets ───────────────────
 
-pub fn card_x() f64 { return 60.0; }
-pub fn card_y() f64 { return 52.0; }
-pub fn card_w() f64 { return 980.0; }
-pub fn card_h() f64 { return 566.0; }
+pub fn win_x() f64 { return 40.0; }
+pub fn win_y() f64 { return 40.0; }
+pub fn win_w() f64 { return 700.0; }
+pub fn win_h() f64 { return 560.0; }
 
-pub fn panel_x() f64 { return 556.0; }
-pub fn panel_y() f64 { return 322.0; }
-pub fn panel_w() f64 { return 508.0; }
-pub fn panel_h() f64 { return 348.0; }
+// The window's content column: 32 pt in from the left, and it stops 24 pt short
+// of the floating panel, so nothing the window says is ever under the glass.
+pub fn col_x() f64 { return win_x() + S8(); }
+pub fn col_r() f64 { return panel_x() - S6(); }
+pub fn col_w() f64 { return col_r() - col_x(); }
 
-pub fn content_x() f64 { return panel_x() + 30.0; }
-pub fn content_w() f64 { return panel_w() - 60.0; }
+// Legacy names the hosts and fixtures know.
+pub fn card_x() f64 { return win_x(); }
+pub fn card_y() f64 { return win_y(); }
+pub fn card_w() f64 { return win_w(); }
+pub fn card_h() f64 { return win_h(); }
 
-pub fn seg_y() f64 { return panel_y() + 108.0; }
-pub fn slider_y() f64 { return panel_y() + 150.0; }
-pub fn toggle1_y() f64 { return panel_y() + 206.0; }
-pub fn toggle2_y() f64 { return panel_y() + 248.0; }
-pub fn apply_btn_y() f64 { return panel_y() + 296.0; }
+pub fn title_base() f64 { return win_y() + 84.0; }
+pub fn subtitle_base() f64 { return win_y() + 108.0; }
 
-pub fn row_x() f64 { return card_x() + 40.0; }
-pub fn row_y(i: i32) f64 { return card_y() + 128.0 + (i as f64) * 84.0; }
-pub fn row_w() f64 { return 460.0; }
-pub fn row_h() f64 { return 76.0; }
+pub fn np_x() f64 { return col_x(); }
+pub fn np_y() f64 { return win_y() + 132.0; }
+pub fn np_w() f64 { return col_w(); }
+pub fn np_h() f64 { return 128.0; }
 
-pub fn dock_x(i: i32) f64 { return 132.0 + (i as f64) * 88.0; }
-pub fn dock_y() f64 { return 640.0; }
+pub fn dev_label_base() f64 { return np_y() + np_h() + S8(); }
+pub fn group_y() f64 { return dev_label_base() + S3(); }
+
+pub fn row_x() f64 { return col_x(); }
+pub fn row_y(i: i32) f64 { return group_y() + (i as f64) * ROW_LIST(); }
+pub fn row_w() f64 { return col_w(); }
+pub fn row_h() f64 { return ROW_LIST(); }
+
+// The floating Display panel.
+pub fn panel_x() f64 { return win_x() + win_w() - S12(); }
+// Its title shares the window title's baseline, so the two headers read as
+// one line across the composition instead of a near miss.
+pub fn panel_y() f64 { return title_base() - 46.0; }
+pub fn panel_w() f64 { return 368.0; }
+pub fn panel_h() f64 { return 436.0; }
+
+pub fn content_x() f64 { return panel_x() + S6(); }
+pub fn content_w() f64 { return panel_w() - S6() * 2.0; }
+
+pub fn ptitle_base() f64 { return panel_y() + 46.0; }
+pub fn psub_base() f64 { return panel_y() + 68.0; }
+pub fn seg_label_base() f64 { return panel_y() + 104.0; }
+pub fn seg_y() f64 { return panel_y() + 116.0; }
+pub fn seg_h() f64 { return 36.0; }
+pub fn slider_y() f64 { return seg_y() + seg_h() + S6(); }
+pub fn slider_h() f64 { return ROW_CTRL(); }
+pub fn tgroup_y() f64 { return slider_y() + slider_h() + S6(); }
+pub fn toggle1_y() f64 { return tgroup_y(); }
+pub fn toggle2_y() f64 { return tgroup_y() + ROW_CTRL(); }
+pub fn apply_btn_y() f64 { return tgroup_y() + ROW_CTRL() * 2.0 + S6(); }
+pub fn apply_btn_h() f64 { return 44.0; }
+
+// The dock: five 52 pt icons, 12 pt apart, 12 pt of glass around them,
+// centred on the canvas and 20 pt below the window.
+pub fn dock_icon() f64 { return 52.0; }
+pub fn dock_pad() f64 { return S3(); }
+pub fn dock_gap() f64 { return S3(); }
+pub fn dock_w() f64 { return dock_icon() * 5.0 + dock_gap() * 4.0 + dock_pad() * 2.0; }
+pub fn dock_h() f64 { return dock_icon() + dock_pad() * 2.0; }
+pub fn dock_x0() f64 { return ((W() as f64) - dock_w()) * 0.5; }
+pub fn dock_top() f64 { return win_y() + win_h() + S5(); }
+pub fn dock_x(i: i32) f64 { return dock_x0() + dock_pad() + (i as f64) * (dock_icon() + dock_gap()); }
+pub fn dock_y() f64 { return dock_top() + dock_pad(); }
 
 // ── persistent app state ───────────────────────────────────────────────────
 
@@ -97,83 +175,28 @@ pub fn app_new() App {
 
 // ── the wallpaper, baked once ──────────────────────────────────────────────
 
-fn rings(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, rmax: f64) void {
-    if (hdr.fb_recording(fb)) {
-        cmds.rings(fb, cx, cy, rmax);
-        return;
-    }
-    let x0: i32 = m.floor_d(cx - rmax) as i32;
-    let x1: i32 = m.ceil_d(cx + rmax) as i32;
-    let y0: i32 = m.floor_d(cy - rmax) as i32;
-    let y1: i32 = m.ceil_d(cy + rmax) as i32;
-    let py: i32 = y0;
-    while (py < y1) {
-        let px: i32 = x0;
-        while (px < x1) {
-            let fx: f64 = (px as f64) + 0.5;
-            let fy: f64 = (py as f64) + 0.5;
-            let d: f64 = m.len2(fx - cx, fy - cy);
-            if (d < rmax) {
-                let band: f64 = m.frac_d(d / 20.0);
-                let on: f64 = m.smoothstep(0.30, 0.36, band) * (1.0 - m.smoothstep(0.80, 0.86, band));
-                let hue: f64 = m.frac_d(d / 240.0);
-                let cr: f64 = lin(0.14) + lin(0.60) * on * (0.4 + 0.6 * hue);
-                let cg: f64 = lin(0.30) + on * lin(0.50) * 0.7;
-                let cb: f64 = lin(0.42) + on * lin(0.58) * (0.8 - 0.4 * hue);
-                let a: f64 = 0.38 + 0.34 * on;
-                let c: m.V3 = m.v3(cr, cg, cb);
-                hdr.fb_blend(fb, px, py, c, a);
-            }
-            px = px + 1;
-        }
-        py = py + 1;
-    }
-}
-
+// An aurora: a deep indigo field with five large, soft colour lights. They are
+// placed so each glass surface has colour to bend — magenta and amber behind the
+// Display panel, teal and violet under the dock — and the window, which is
+// translucent, picks up a faint tint from them.
 pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void {
     let w: f64 = W() as f64;
     let h: f64 = H() as f64;
-    let top: m.V3 = m.v3(lin(0.075), lin(0.090), lin(0.150));
-    let bot: m.V3 = m.v3(lin(0.012), lin(0.014), lin(0.032));
-    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0, top, bot, 1.0, 2.2);
-    let warm: m.V3 = m.v3(lin(1.0), lin(0.60), lin(0.28));
-    draw.glow(fb, 190.0, 60.0, 780.0, warm, 0.20, 2.8);
-    let cool: m.V3 = m.v3(lin(0.18), lin(0.80), lin(0.95));
-    draw.glow(fb, 1180.0, 820.0, 820.0, cool, 0.20, 2.6);
-    rings(fb, 1160.0, 300.0, 210.0);
-    rings(fb, 180.0, 690.0, 170.0);
-    let red: m.V3 = m.v3(lin(1.0), lin(0.44), lin(0.32));
-    draw.fill_circle(fb, 1190.0, 620.0, 74.0, red, 1.0);
-    let yellow: m.V3 = m.v3(lin(1.0), lin(0.88), lin(0.42));
-    draw.fill_circle(fb, 1244.0, 668.0, 48.0, yellow, 0.95);
-    let blue: m.V3 = m.v3(lin(0.38), lin(0.56), lin(1.0));
-    draw.fill_circle(fb, 1112.0, 680.0, 34.0, blue, 0.95);
+    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0, srgb(0.070, 0.060, 0.160), srgb(0.035, 0.030, 0.080), 1.0, 1.0);
+    // Broad fields first, then the brighter cores, so the colours mix like light.
+    draw.glow(fb, 160.0, 40.0, 820.0, srgb(0.36, 0.26, 0.92), 0.55, 1.8);
+    draw.glow(fb, 760.0, -60.0, 560.0, srgb(0.16, 0.44, 1.00), 0.45, 1.9);
+    draw.glow(fb, 1000.0, 300.0, 600.0, srgb(0.95, 0.24, 0.66), 0.62, 1.8);
+    draw.glow(fb, 1080.0, 740.0, 560.0, srgb(1.00, 0.52, 0.20), 0.70, 1.8);
+    draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.10, 0.66, 0.72), 0.50, 1.8);
+    draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.52, 0.30, 0.96), 0.38, 2.0);
+    draw.glow(fb, 920.0, 140.0, 300.0, srgb(1.00, 0.62, 0.86), 0.22, 2.2);
 
-    // soft diagonal bands over everything
+    // Film grain is the one texture kept: it stops the gradient banding.
     if (hdr.fb_recording(fb)) {
-        cmds.bands(fb);
         cmds.grain(fb);
         return;
     }
-    let py: i32 = 0;
-    while (py < H()) {
-        let px: i32 = 0;
-        while (px < W()) {
-            let fx: f64 = (px as f64) + 0.5;
-            let fy: f64 = (py as f64) + 0.5;
-            let t: f64 = (fx * 0.86 + fy * 0.5) / 150.0;
-            let f: f64 = t - m.floor_d(t);
-            let band: f64 = m.smoothstep(0.0, 0.16, f) * (1.0 - m.smoothstep(0.5, 0.66, f));
-            let a: f64 = band * 0.04;
-            if (a > 0.001) {
-                let c: m.V3 = m.v3(lin(0.35), lin(0.55), lin(0.85));
-                hdr.fb_blend(fb, px, py, c, a);
-            }
-            px = px + 1;
-        }
-        py = py + 1;
-    }
-    // grain
     let y: i32 = 0;
     while (y < H()) {
         let x: i32 = 0;
@@ -188,78 +211,216 @@ pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void {
     }
 }
 
-// ── the window, also baked (it does not move) ──────────────────────────────
+// ── icons: plain geometry, one colour, on a 32 pt tile ─────────────────────
+
+fn device_icon(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, k: i32, x: f64, y: f64) void {
+    let s: f64 = 32.0;
+    let top: m.V3 = srgb(0.30, 0.62, 1.00);
+    let bot: m.V3 = srgb(0.04, 0.40, 0.96);
+    if (k == 1) { top = srgb(0.98, 0.50, 0.70); bot = srgb(0.90, 0.24, 0.48); }
+    if (k == 2) { top = srgb(0.62, 0.64, 0.70); bot = srgb(0.40, 0.42, 0.48); }
+    if (k == 3) { top = srgb(0.56, 0.48, 1.00); bot = srgb(0.38, 0.28, 0.92); }
+    draw.vgrad_box(fb, x, y, s, s, R_ICON(), top, bot, 1.0, 1.0);
+    ui.top_sheen(fb, x, y + 1.0, s, R_ICON(), 0.18);
+    let wh: m.V3 = p.*.white;
+    let cx: f64 = x + 16.0;
+    let cy: f64 = y + 16.0;
+    if (k == 0) {
+        // A display: a screen on a short stand.
+        draw.fill_box(fb, cx - 9.0, cy - 7.0, 18.0, 12.0, 2.0, wh, 0.95);
+        draw.fill_box(fb, cx - 2.0, cy + 5.0, 4.0, 3.0, 0.5, wh, 0.95);
+        draw.fill_box(fb, cx - 5.0, cy + 7.5, 10.0, 2.0, 1.0, wh, 0.95);
+    } else if (k == 1) {
+        // Headphones: a band and two cups.
+        draw.capsule(fb, cx - 7.0, cy + 1.0, cx - 7.0, cy - 2.0, 1.4, wh, 0.95);
+        draw.capsule(fb, cx + 7.0, cy + 1.0, cx + 7.0, cy - 2.0, 1.4, wh, 0.95);
+        draw.capsule(fb, cx - 7.0, cy - 2.0, cx - 3.5, cy - 7.0, 1.4, wh, 0.95);
+        draw.capsule(fb, cx + 7.0, cy - 2.0, cx + 3.5, cy - 7.0, 1.4, wh, 0.95);
+        draw.capsule(fb, cx - 3.5, cy - 7.0, cx + 3.5, cy - 7.0, 1.4, wh, 0.95);
+        draw.fill_box(fb, cx - 9.5, cy + 0.0, 5.0, 8.0, 2.0, wh, 0.95);
+        draw.fill_box(fb, cx + 4.5, cy + 0.0, 5.0, 8.0, 2.0, wh, 0.95);
+    } else if (k == 2) {
+        // A keyboard: a slab with two rows of keys punched out.
+        draw.fill_box(fb, cx - 10.0, cy - 6.0, 20.0, 12.0, 2.5, wh, 0.95);
+        let i: i32 = 0;
+        while (i < 5) {
+            let kx: f64 = cx - 8.0 + (i as f64) * 3.5;
+            draw.fill_box(fb, kx, cy - 4.0, 2.4, 2.4, 0.6, bot, 0.9);
+            draw.fill_box(fb, kx, cy - 0.5, 2.4, 2.4, 0.6, bot, 0.9);
+            i = i + 1;
+        }
+        draw.fill_box(fb, cx - 5.0, cy + 3.0, 10.0, 1.6, 0.6, bot, 0.9);
+    } else {
+        // A trackpad: an outlined slab.
+        draw.fill_box(fb, cx - 9.0, cy - 7.0, 18.0, 14.0, 3.0, wh, 0.95);
+        draw.fill_box(fb, cx - 7.2, cy - 5.2, 14.4, 10.4, 1.8, bot, 1.0);
+    }
+}
+
+// ── the window, baked (it does not move) ───────────────────────────────────
 
 pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                  a_title: @borrows *text.Atlas, a_body: @borrows *text.Atlas,
                  a_small: @borrows *text.Atlas) void {
-    ui.card_direct(fb, card_x(), card_y(), card_w(), card_h(), 26.0);
-    // title bar
-    let hx: f64 = card_x();
-    let hy: f64 = card_y();
-    draw.fill_box(fb, hx, hy, card_w(), 62.0, 26.0, m.v3(lin(0.24), lin(0.26), lin(0.34)), 0.60);
-    draw.fill_box(fb, hx, hy + 46.0, card_w(), 16.0, 0.0, m.v3(lin(0.24), lin(0.26), lin(0.34)), 0.60);
-    let dot_r: m.V3 = m.v3(lin(1.0), lin(0.42), lin(0.42));
-    let dot_y: m.V3 = m.v3(lin(1.0), lin(0.80), lin(0.32));
-    let dot_g: m.V3 = m.v3(lin(0.32), lin(0.90), lin(0.50));
-    draw.fill_circle(fb, hx + 26.0, hy + 31.0, 6.0, dot_r, 0.95);
-    draw.fill_circle(fb, hx + 47.0, hy + 31.0, 6.0, dot_y, 0.95);
-    draw.fill_circle(fb, hx + 68.0, hy + 31.0, 6.0, dot_g, 0.95);
-    let _e: f64 = text.draw(fb, a_title, hx + 96.0, hy + 40.0, "Control Centre", p.*.text, 0.95);
-    let _e2: f64 = text.draw(fb, a_body, hx + 96.0, hy + 58.0, "Zagkit - liquid glass interface", p.*.dim, 0.55);
-    // section heading
-    let _e3: f64 = text.draw(fb, a_body, row_x(), row_y(0) - 26.0, "CONNECTED", p.*.faint, 0.65);
+    let wx: f64 = win_x();
+    let wy: f64 = win_y();
+    ui.window_direct(fb, wx, wy, win_w(), win_h(), R_WINDOW(), 0.90);
 
-    // "Now playing" block: the panel's top-left corner crosses its bottom edge,
-    // so the glass refracts live text and a live progress bar — the cheapest
-    // possible proof that it is a lens and not a blur.
-    draw.hgrad_box(fb, 560.0, 96.0, 440.0, 300.0, 22.0,
-                   m.v3(lin(0.62), lin(0.36), lin(0.86)), m.v3(lin(0.20), lin(0.55), lin(0.72)), 0.85);
-    let _m1: f64 = text.draw(fb, a_small, 588.0, 146.0, "NOW PLAYING", p.*.text, 0.55);
-    let _m2: f64 = text.draw(fb, a_title, 588.0, 186.0, "Liquid Motion", p.*.text, 0.95);
-    let _m3: f64 = text.draw(fb, a_body, 588.0, 210.0, "Zagkit Sessions", p.*.text, 0.62);
-    draw.fill_box(fb, 588.0, 266.0, 384.0, 5.0, 2.5, p.*.white, 0.22);
-    draw.fill_box(fb, 588.0, 266.0, 236.0, 5.0, 2.5, p.*.white, 0.85);
-    let _m4: f64 = text.draw(fb, a_small, 588.0, 294.0, "1:42", p.*.text, 0.55);
-    let _m5: f64 = text.draw(fb, a_small, 908.0, 294.0, "4:08", p.*.text, 0.55);
-    draw.fill_circle(fb, 950.0, 352.0, 22.0, p.*.white, 0.85);
-    draw.fill_box(fb, 946.0, 344.0, 8.0, 16.0, 2.0, m.v3(lin(0.10), lin(0.12), lin(0.16)), 0.85);
-    draw.fill_box(fb, 958.0, 344.0, 8.0, 16.0, 2.0, m.v3(lin(0.10), lin(0.12), lin(0.16)), 0.85);
+    // Window controls: the three standard lights, 12 pt, 20 pt apart.
+    draw.fill_circle(fb, wx + 22.0, wy + 22.0, 6.0, srgb(1.00, 0.37, 0.34), 1.0);
+    draw.fill_circle(fb, wx + 42.0, wy + 22.0, 6.0, srgb(1.00, 0.74, 0.18), 1.0);
+    draw.fill_circle(fb, wx + 62.0, wy + 22.0, 6.0, srgb(0.16, 0.78, 0.25), 1.0);
+
+    // Header: display title, caption subtitle, and a sync status on the right.
+    let _e: f64 = text.draw(fb, a_title, col_x(), title_base(), "Control Centre", p.*.text, A_PRIMARY());
+    let _e2: f64 = text.draw(fb, a_body, col_x(), subtitle_base(), "Display, devices and media",
+                             p.*.dim, A_SECONDARY());
+    let st: []u8 = "Synced 2 min ago";
+    let sw: f64 = text.width(a_small, st);
+    let sx: f64 = col_r() - sw;
+    draw.fill_circle(fb, sx - 10.0, title_base() - 13.5, 3.5, srgb(0.20, 0.84, 0.36), 1.0);
+    let _e3: f64 = text.draw(fb, a_small, sx, title_base() - 9.0, st, p.*.dim, A_SECONDARY());
+
+    // ── Now Playing ──
+    // A card tinted by its artwork: the art's violet bleeds into the card's top
+    // left, which is what makes it read as media rather than a grey box.
+    let nx: f64 = np_x();
+    let ny: f64 = np_y();
+    let nw: f64 = np_w();
+    let nh: f64 = np_h();
+    // Elevated surfaces inside the window are white washes, not opaque greys,
+    // so they keep the window's own tint from the wallpaper.
+    draw.fill_box(fb, nx - 1.0, ny - 1.0, nw + 2.0, nh + 2.0, R_CARD() + 1.0, p.*.white, 0.035);
+    draw.hgrad_box(fb, nx, ny, nw, nh, R_CARD(), srgb(0.240, 0.150, 0.360), srgb(0.115, 0.110, 0.160), 0.92);
+    ui.top_sheen(fb, nx, ny + 1.0, nw, R_CARD(), 0.045);
+    let ax: f64 = nx + S5();
+    let ay: f64 = ny + S5();
+    let asz: f64 = nh - S5() * 2.0;
+    ui.soft_shadow(fb, ax, ay, asz, asz, R_ART(), 8.0, 5.0, 0.40);
+    draw.vgrad_box(fb, ax, ay, asz, asz, R_ART(), srgb(0.98, 0.42, 0.62), srgb(0.36, 0.30, 0.96), 1.0, 1.0);
+    // A warm sun and a dark moon, both wholly inside the tile: an additive glow
+    // here would spill past the art's corners.
+    draw.fill_circle(fb, ax + asz * 0.34, ay + asz * 0.32, asz * 0.20, srgb(1.00, 0.80, 0.56), 0.55);
+    draw.fill_circle(fb, ax + asz * 0.64, ay + asz * 0.62, asz * 0.24, srgb(0.10, 0.06, 0.22), 0.30);
+    ui.top_sheen(fb, ax, ay + 1.0, asz, R_ART(), 0.14);
+
+    let tx: f64 = ax + asz + S5();
+    let tr: f64 = nx + nw - S5();
+    let _m1: f64 = text.draw(fb, a_small, tx, ny + 38.0, "Now playing", p.*.dim, A_TERTIARY() + 0.08);
+    let _m2: f64 = ui.strong(fb, a_body, tx, ny + 60.0, "Liquid Motion", p.*.text, A_PRIMARY());
+    let _m3: f64 = text.draw(fb, a_body, tx, ny + 80.0, "Zagkit Sessions", p.*.dim, A_SECONDARY());
+    // Scrubber: elapsed and remaining at either end of one track.
+    let tby: f64 = ny + nh - S5() - 6.0;
+    let t0: []u8 = "1:42";
+    let t1: []u8 = "-2:26";
+    let w0: f64 = text.width(a_small, t0);
+    let w1: f64 = text.width(a_small, t1);
+    let _m4: f64 = text.draw(fb, a_small, tx, tby + 4.5, t0, p.*.dim, A_TERTIARY());
+    text.draw_right(fb, a_small, tx, tr - tx, tby + 4.5, t1, p.*.dim, A_TERTIARY());
+    let bx0: f64 = tx + w0 + S3();
+    let bx1: f64 = tr - w1 - S3();
+    draw.fill_box(fb, bx0, tby - 2.0, bx1 - bx0, 4.0, 2.0, p.*.white, 0.16);
+    draw.fill_box(fb, bx0, tby - 2.0, (bx1 - bx0) * 0.41, 4.0, 2.0, p.*.white, 0.85);
+    // Transport: back, pause, forward, on the title block's vertical centre.
+    // The primary is a disc; the others are bare glyphs at the secondary tier.
+    let pcy: f64 = ny + 54.0;
+    let pcx: f64 = tr - 62.0;
+    draw.fill_circle(fb, pcx, pcy, 22.0, p.*.white, 0.96);
+    let ink: m.V3 = srgb(0.12, 0.10, 0.18);
+    draw.fill_box(fb, pcx - 6.0, pcy - 7.5, 4.0, 15.0, 1.5, ink, 1.0);
+    draw.fill_box(fb, pcx + 2.0, pcy - 7.5, 4.0, 15.0, 1.5, ink, 1.0);
+    let fwd: f64 = tr - 12.0;
+    let bck: f64 = pcx - 50.0;
+    let ga: f64 = 0.78;
+    draw.capsule(fb, fwd - 10.0, pcy - 6.0, fwd - 4.0, pcy, 1.5, p.*.white, ga);
+    draw.capsule(fb, fwd - 4.0, pcy, fwd - 10.0, pcy + 6.0, 1.5, p.*.white, ga);
+    draw.capsule(fb, fwd - 3.0, pcy - 6.0, fwd + 3.0, pcy, 1.5, p.*.white, ga);
+    draw.capsule(fb, fwd + 3.0, pcy, fwd - 3.0, pcy + 6.0, 1.5, p.*.white, ga);
+    draw.capsule(fb, bck + 10.0, pcy - 6.0, bck + 4.0, pcy, 1.5, p.*.white, ga);
+    draw.capsule(fb, bck + 4.0, pcy, bck + 10.0, pcy + 6.0, 1.5, p.*.white, ga);
+    draw.capsule(fb, bck + 3.0, pcy - 6.0, bck - 3.0, pcy, 1.5, p.*.white, ga);
+    draw.capsule(fb, bck - 3.0, pcy, bck + 3.0, pcy + 6.0, 1.5, p.*.white, ga);
+
+    // ── Devices ──
+    let _d0: f64 = ui.strong(fb, a_small, col_x(), dev_label_base(), "Devices", p.*.dim, A_SECONDARY() + 0.10);
+    text.draw_right(fb, a_small, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, A_TERTIARY());
+    let gh: f64 = ROW_LIST() * 4.0;
+    ui.bordered_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(), srgb(0.150, 0.145, 0.190), 0.72, 0.035);
+    ui.top_sheen(fb, col_x(), group_y() + 1.0, col_w(), R_GROUP(), 0.04);
+    // Separators start at the text column (after the icon) and stop short of the
+    // trailing edge — inside the group, never across a corner.
+    let r: i32 = 1;
+    while (r < 4) {
+        draw.fill_box(fb, col_x() + 60.0, row_y(r) - 0.5, col_w() - 60.0, 1.0, 0.0, p.*.white, 0.07);
+        r = r + 1;
+    }
+}
+
+// One liquid-glass surface through the GPU material (CPU fallback inside).
+// The same material settings `gp.panel` uses, but with the shadow centred: the
+// material shadow is drawn outside its offset outline only, so a vertical
+// offset shows an unshadowed slab under the glass.
+fn glass_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
+                 x: f64, y: f64, w: f64, h: f64, radius: f64,
+                 bevel: f64, thickness: f64, blur: f64, shadow_a: f64) i32 {
+    let gl: glass.Glass = glass.glass_default(x, y, w, h);
+    gl.radius = radius;
+    gl.expn = 4.5;
+    gl.bevel = bevel;
+    gl.thickness = thickness;
+    gl.blur = blur;
+    gl.tint = m.v3(0.88, 0.93, 1.0);
+    gl.sheen = 0.003;
+    gl.rim = 0.12;
+    return gp.panel_fx(gpu, fb, gl, 0.0, 0.0, 40.0, shadow_a, 8.0, shadow_a * 0.5);
 }
 
 // ── per-frame drawing ─────────────────────────────────────────────────────
+//
+// Order is depth order: window content first (the glass samples what is under
+// it, so anything drawn after the panel would sit *on top of* the glass — that
+// was the separator lines cutting through the Display title), then the panel
+// and its controls, then the dock.
 
 pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
             gpu: @borrows_mut *gp.Gpu, p: @borrows *ui.Pal,
             app: @borrows_mut *App,
             a_title: @borrows *text.Atlas, a_body: @borrows *text.Atlas,
             a_small: @borrows *text.Atlas, a_small_scratch: @borrows_mut *u8) void {
-    // ── the glass control panel, laid across the window's corner ──
-    //
-    // This is the one surface big enough that the per-pixel material dominates a
-    // frame, so it is the one that goes to the GPU. `gp.panel` renders it on the
-    // GPU when a device is available and falls back to the CPU material
-    // otherwise, and both paths take the same parameters.
-    // The material runs on the GPU when one is available. `gp.panel` owns that
-    // decision (see render/gpu.zag) and falls back to the CPU material.
-    // The material runs on the GPU when one is available; `gp.panel` owns that
-    // decision and falls back to the CPU material.
-    let _used_gpu: i32 = gp.panel(gpu, fb, panel_x(), panel_y(), panel_w(), panel_h(),
-                                  30.0, 34.0, 7.0, 0.0);
+    // ── 1. window content: device rows ──
+    let r: i32 = 0;
+    while (r < 4) {
+        let id: i32 = 30 + r * 3;
+        let sel: i32 = ui.list_row(c, fb, p, id, a_body, a_small, row_x(), row_y(r), row_w(), row_h(),
+                                   60.0, row_title(r), row_sub(r), row_trail(r));
+        device_icon(fb, p, r, row_x() + 14.0, row_y(r) + 12.0);
+        if (sel != 0) { app.*.clicked_row = r + 1; }
+        r = r + 1;
+    }
 
-    let _t1: f64 = text.draw(fb, a_title, content_x(), panel_y() + 50.0,
-                             "Display", p.*.text, 0.96);
-    let _t2: f64 = text.draw(fb, a_small, content_x(), panel_y() + 70.0,
-                             "Appearance, brightness and comfort", p.*.dim, 0.60);
+    // ── 2. the floating Display panel ──
+    // Liquid glass, 28 pt corners. A thin slab with a wide bevel so the lens
+    // bends the window edge and the aurora visibly; a light frost so text on it
+    // stays legible over saturated colour.
+    let _used_gpu: i32 = glass_surface(gpu, fb, panel_x(), panel_y(), panel_w(), panel_h(),
+                                       R_PANEL(), 16.0, 13.0, 16.0, 0.42);
+    // A dimming veil inside the glass: the "regular" material of a dark
+    // appearance. It keeps white text at AA contrast over magenta and amber.
+    draw.fill_box(fb, panel_x() + 1.0, panel_y() + 1.0, panel_w() - 2.0, panel_h() - 2.0,
+                  R_PANEL() - 1.0, srgb(0.04, 0.03, 0.10), 0.30);
 
-    let _l0: f64 = text.draw(fb, a_small, content_x(), seg_y() - 8.0,
-                             "APPEARANCE", p.*.faint, 0.70);
+    let _t1: f64 = text.draw(fb, a_title, content_x(), ptitle_base(), "Display", p.*.text, A_PRIMARY());
+    let _t2: f64 = text.draw(fb, a_small, content_x(), psub_base(),
+                             "Appearance, brightness and comfort", p.*.text, A_SECONDARY());
+
+    let _l0: f64 = ui.strong(fb, a_small, content_x(), seg_label_base(), "Appearance",
+                             p.*.text, A_SECONDARY());
     // Mutable values go through plain locals and are written back: taking the
     // address of a field through a borrowed pointer is a *shared* borrow in
     // edition 2027, and the widget needs to write.
     let appearance: i32 = app.*.appearance;
-    let seg_changed: i32 = ui.segmented3(c, fb, p, 4, a_body, content_x(), seg_y(),
-                                         content_w(), 38.0, "Light", "Dark", "Auto", &appearance);
+    let _seg_changed: i32 = ui.segmented3(c, fb, p, 4, a_body, content_x(), seg_y(),
+                                          content_w(), seg_h(), "Light", "Dark", "Auto", &appearance);
     app.*.appearance = appearance;
 
     // Brightness: the value text is rebuilt from the live number each frame,
@@ -268,69 +429,107 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let plen: i32 = fmt_pct(pv, a_small_scratch);
     let pct: []u8 = a_small_scratch[0..plen];
     let bright: f64 = app.*.brightness;
-    ui.slider_row(c, fb, p, 8, a_body, content_x(), slider_y(), content_w(), 52.0,
+    ui.slider_row(c, fb, p, 8, a_body, content_x(), slider_y(), content_w(), slider_h(),
                   "Brightness", &bright, pct);
     if (bright != app.*.brightness) { app.*.brightness = bright; }
 
-    if (ui.toggle_row(c, fb, p, 12, a_body, content_x(), toggle1_y(), content_w(), 40.0,
+    // Comfort: two switches in one inset group, one separator between them.
+    let gy: f64 = tgroup_y();
+    draw.fill_box(fb, content_x(), gy, content_w(), ROW_CTRL() * 2.0, R_GROUP(), p.*.white, 0.07);
+    draw.fill_box(fb, content_x() + S4(), gy + ROW_CTRL() - 0.5, content_w() - S4(), 1.0, 0.0,
+                  p.*.white, 0.08);
+    if (ui.toggle_row(c, fb, p, 12, a_body, content_x(), toggle1_y(), content_w(), ROW_CTRL(),
                       "Night Shift", app.*.night) != 0) {
         app.*.night = 1 - app.*.night;
     }
-    if (ui.toggle_row(c, fb, p, 16, a_body, content_x(), toggle2_y(), content_w(), 40.0,
+    if (ui.toggle_row(c, fb, p, 16, a_body, content_x(), toggle2_y(), content_w(), ROW_CTRL(),
                       "True Tone", app.*.truetone) != 0) {
         app.*.truetone = 1 - app.*.truetone;
     }
 
+    // The primary action spans the column. While its confirmation is showing,
+    // the button says so itself instead of a stray label beside it.
     let accent: m.V3 = p.*.accent;
-    if (ui.button(c, fb, p, 24, a_body, content_x(), apply_btn_y(), 160.0, 42.0,
-                  "Apply to All", accent) != 0) {
+    let clicked: i32 = 0;
+    if (app.*.apply_flash > 0.0) {
+        clicked = ui.button(c, fb, p, 24, a_body, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
+                            "Applied to all displays", srgb(0.14, 0.70, 0.36));
+        app.*.apply_flash = app.*.apply_flash - c.*.dt * 0.8;
+        if (app.*.apply_flash < 0.0) { app.*.apply_flash = 0.0; }
+    } else {
+        clicked = ui.button(c, fb, p, 24, a_body, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
+                            "Apply to all displays", accent);
+    }
+    if (clicked != 0) {
         app.*.applied = 1;
         app.*.apply_flash = 1.0;
     }
-    if (app.*.apply_flash > 0.0) {
-        let _fl: f64 = text.draw(fb, a_small, content_x() + 176.0, apply_btn_y() + 26.0,
-                                 "Applied", p.*.accent, app.*.apply_flash * 0.9);
-        app.*.apply_flash = app.*.apply_flash - c.*.dt * 1.4;
-        if (app.*.apply_flash < 0.0) { app.*.apply_flash = 0.0; }
-    }
 
-    // ── list rows (drawn under the panel's right edge on purpose) ──
-    let r: i32 = 0;
-    while (r < 4) {
-        let id: i32 = 30 + r * 3;
-        let sel: i32 = ui.list_row(c, fb, p, id, a_body, row_x(), row_y(r), row_w(), row_h(),
-                                   row_title(r), row_sub(r), row_dot(p, r));
-        if (sel != 0) { app.*.clicked_row = r + 1; }
-        r = r + 1;
-    }
-    if (app.*.clicked_row > 0) {
-        let rr: i32 = app.*.clicked_row - 1;
-        let _e: f64 = text.draw(fb, a_small, row_x(), row_y(3) + row_h() + 30.0,
-                                "Selected: connected device", p.*.faint, 0.5);
-        let _e2: i64 = rr as i64;
-    }
-
-    // ── dock ──
+    // ── 3. the dock ──
+    // A glass shelf over the aurora, with five app icons on it. Icons are
+    // coloured tiles with one white mark each: one set, one style.
+    let _dock_gpu: i32 = glass_surface(gpu, fb, dock_x0(), dock_top(), dock_w(), dock_h(),
+                                       24.0, 12.0, 10.0, 14.0, 0.32);
+    draw.fill_box(fb, dock_x0() + 1.0, dock_top() + 1.0, dock_w() - 2.0, dock_h() - 2.0, 23.0,
+                  srgb(0.04, 0.03, 0.10), 0.14);
     let d: i32 = 0;
     while (d < 5) {
         let dx: f64 = dock_x(d);
-        // Dock tiles go through the same GPU material path as the hero panel;
-        // `panel_fx` decides (small panels still take the CPU material).
-        let tg: glass.Glass = glass.glass_default(dx, dock_y(), 72.0, 72.0);
-        tg.expn = 4.2;
-        tg.bevel = 13.0;
-        tg.thickness = 72.0 * 0.42;
-        tg.blur = 2.0;
-        tg.dispersion = 0.03;
-        tg.rim = 0.9;
-        let _tile: i32 = gp.panel_fx(gpu, fb, tg, 0.0, 8.0, 16.0, 0.34, 4.0, 0.24);
-        let hue: f64 = (d as f64) * 0.2;
-        let cr: f64 = m.mix_d(0.95, 0.55, hue);
-        let cg: f64 = m.mix_d(0.55, 0.85, hue);
-        let cb: f64 = m.mix_d(0.35, 0.95, hue);
-        let ic: m.V3 = m.v3(lin(cr), lin(cg), lin(cb));
-        draw.fill_box(fb, dx + 20.0, dock_y() + 20.0, 32.0, 32.0, 10.0, ic, 0.85);
+        let s: f64 = dock_icon();
+        let lift: f64 = ui.app_icon(c, fb, p, 60 + d * 3, dx, dock_y(), s, dock_top_c(d), dock_bot_c(d));
+        let mx: f64 = dx + s * 0.5;
+        let my: f64 = dock_y() + lift + s * 0.5;
+        dock_mark(fb, p, d, mx, my, dock_bot_c(d));
+        // Running apps get a dot under the icon.
+        if (d == 0 || d == 1 || d == 4) {
+            draw.fill_circle(fb, mx, dock_top() + dock_h() - 5.0, 2.0, p.*.white, 0.70);
+        }
         d = d + 1;
+    }
+}
+
+fn dock_top_c(d: i32) m.V3 {
+    if (d == 0) { return srgb(0.36, 0.72, 1.00); }
+    if (d == 1) { return srgb(1.00, 0.42, 0.56); }
+    if (d == 2) { return srgb(1.00, 0.84, 0.36); }
+    if (d == 3) { return srgb(0.62, 0.64, 0.70); }
+    return srgb(0.40, 0.90, 0.52);
+}
+
+fn dock_bot_c(d: i32) m.V3 {
+    if (d == 0) { return srgb(0.04, 0.42, 0.96); }
+    if (d == 1) { return srgb(0.90, 0.14, 0.34); }
+    if (d == 2) { return srgb(0.98, 0.58, 0.10); }
+    if (d == 3) { return srgb(0.30, 0.32, 0.38); }
+    return srgb(0.10, 0.68, 0.30);
+}
+
+fn dock_mark(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, d: i32, mx: f64, my: f64, ink: m.V3) void {
+    let wh: m.V3 = p.*.white;
+    if (d == 0) {
+        // Files: a folder.
+        draw.fill_box(fb, mx - 13.0, my - 10.0, 11.0, 6.0, 2.0, wh, 0.95);
+        draw.fill_box(fb, mx - 13.0, my - 7.0, 26.0, 18.0, 3.0, wh, 0.95);
+    } else if (d == 1) {
+        // Music: a note.
+        draw.fill_circle(fb, mx - 4.0, my + 7.0, 5.0, wh, 0.95);
+        draw.capsule(fb, mx + 0.0, my + 7.0, mx + 0.0, my - 11.0, 1.6, wh, 0.95);
+        draw.capsule(fb, mx + 0.0, my - 11.0, mx + 8.0, my - 7.0, 1.6, wh, 0.95);
+    } else if (d == 2) {
+        // Notes: a sheet with lines.
+        draw.fill_box(fb, mx - 11.0, my - 13.0, 22.0, 26.0, 3.0, wh, 0.96);
+        draw.fill_box(fb, mx - 7.0, my - 6.0, 14.0, 2.0, 1.0, ink, 0.75);
+        draw.fill_box(fb, mx - 7.0, my - 1.0, 14.0, 2.0, 1.0, ink, 0.75);
+        draw.fill_box(fb, mx - 7.0, my + 4.0, 9.0, 2.0, 1.0, ink, 0.75);
+    } else if (d == 3) {
+        // Settings: a ring with a hub.
+        draw.fill_circle(fb, mx, my, 12.0, wh, 0.95);
+        draw.fill_circle(fb, mx, my, 7.5, ink, 1.0);
+        draw.fill_circle(fb, mx, my, 3.5, wh, 0.95);
+    } else {
+        // Messages: a speech bubble.
+        draw.fill_box(fb, mx - 13.0, my - 10.0, 26.0, 18.0, 9.0, wh, 0.96);
+        draw.capsule(fb, mx - 7.0, my + 6.0, mx - 10.0, my + 11.0, 1.8, wh, 0.96);
     }
 }
 
@@ -357,22 +556,27 @@ pub fn fmt_pct(v: i32, buf: @borrows_mut *u8) i32 {
 pub fn row_title(r: i32) []u8 {
     if (r == 0) { return "Studio Display"; }
     if (r == 1) { return "AirPods Max"; }
-    if (r == 2) { return "Keyboard"; }
-    return "Trackpad";
+    if (r == 2) { return "Magic Keyboard"; }
+    return "Magic Trackpad";
 }
 
 pub fn row_sub(r: i32) []u8 {
-    if (r == 0) { return "Connected / 5K / 60 Hz"; }
-    if (r == 1) { return "Connected / 82%"; }
-    if (r == 2) { return "Connected / 100%"; }
-    return "Connected / 74%";
+    if (r == 0) { return "Thunderbolt, 5K at 60 Hz"; }
+    if (r == 1) { return "Bluetooth, noise cancelling"; }
+    if (r == 2) { return "Bluetooth"; }
+    return "Bluetooth";
+}
+
+pub fn row_trail(r: i32) []u8 {
+    if (r == 0) { return "Main"; }
+    if (r == 1) { return "82%"; }
+    if (r == 2) { return "100%"; }
+    return "74%";
 }
 
 pub fn row_dot(p: @borrows *ui.Pal, r: i32) m.V3 {
-    if (r == 0) { return p.*.accent; }
     if (r == 1) { return p.*.warn; }
-    if (r == 2) { return p.*.accent; }
-    return p.*.faint;
+    return p.*.accent;
 }
 
 // ── the scripted pointer ──────────────────────────────────────────────────
@@ -388,20 +592,26 @@ pub fn lerp_at(f: i32, f0: i32, f1: i32, a: f64, b: f64) f64 {
     return m.mix_d(a, b, anim.ease_in_out(t));
 }
 
+// The slider knob's x for a value, matching ui.slider_row's knob placement.
+fn knob_x(v: f64) f64 {
+    return content_x() + 11.0 + (content_w() - 22.0) * v;
+}
+
 pub fn script_x(f: i32) f64 {
-    // idle -> night shift -> brightness knob -> segmented -> apply -> row
-    let p0x: f64 = 300.0;
-    let p1x: f64 = content_x() + content_w() - 60.0;
-    let p2x: f64 = content_x() + content_w() * 0.62;
-    let p3x: f64 = content_x() + content_w() * 0.75;
-    let p4x: f64 = content_x() + 84.0;
-    let p5x: f64 = row_x() + 120.0;
+    // idle -> night shift -> brightness knob -> segmented "Auto" -> apply -> row
+    let p0x: f64 = panel_x() + panel_w() - 48.0;
+    let p1x: f64 = content_x() + content_w() - 35.0;
+    let p2x: f64 = knob_x(0.62);
+    let p2e: f64 = knob_x(0.84);
+    let p3x: f64 = content_x() + content_w() * 5.0 / 6.0;
+    let p4x: f64 = content_x() + content_w() * 0.5;
+    let p5x: f64 = row_x() + 200.0;
     if (f < 18) { return p0x; }
     if (f < 46) { return lerp_at(f, 18, 46, p0x, p1x); }
     if (f < 78) { return p1x; }
     if (f < 96) { return lerp_at(f, 78, 96, p1x, p2x); }
-    if (f < 132) { return lerp_at(f, 96, 132, p2x, content_x() + content_w() * 0.80); }
-    if (f < 150) { return lerp_at(f, 132, 150, content_x() + content_w() * 0.80, p3x); }
+    if (f < 132) { return lerp_at(f, 96, 132, p2x, p2e); }
+    if (f < 150) { return lerp_at(f, 132, 150, p2e, p3x); }
     if (f < 172) { return p3x; }
     if (f < 194) { return lerp_at(f, 172, 194, p3x, p4x); }
     if (f < 212) { return p4x; }
@@ -410,12 +620,12 @@ pub fn script_x(f: i32) f64 {
 }
 
 pub fn script_y(f: i32) f64 {
-    let y0: f64 = 640.0;
-    let y1: f64 = toggle1_y() + 22.0;
-    let y2: f64 = slider_y() + 34.0;
-    let y3: f64 = seg_y() + 19.0;
-    let y4: f64 = apply_btn_y() + 22.0;
-    let y5: f64 = row_y(1) + 38.0;
+    let y0: f64 = dock_top() + 24.0;
+    let y1: f64 = toggle1_y() + ROW_CTRL() * 0.5;
+    let y2: f64 = slider_y() + 35.0;
+    let y3: f64 = seg_y() + seg_h() * 0.5;
+    let y4: f64 = apply_btn_y() + apply_btn_h() * 0.5;
+    let y5: f64 = row_y(1) + row_h() * 0.5;
     if (f < 18) { return y0; }
     if (f < 46) { return lerp_at(f, 18, 46, y0, y1); }
     if (f < 78) { return y1; }
@@ -437,10 +647,16 @@ pub fn script_down(f: i32) i32 {
     return 0;
 }
 
-// "<dir>/f<number>.png", built by hand into a fixed buffer.
+// How many bytes `frame_path` may write: the directory (capped here) plus
+// "/f", up to ten digits and ".png". Callers size their buffer from this.
+pub fn frame_dir_cap() i32 { return 1000; }
+pub fn frame_path_cap() i32 { return frame_dir_cap() + 16; }
+
+// "<dir>/f<number>.png", built by hand into a fixed buffer of at least
+// `frame_path_cap()` bytes.
 pub fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
     let i: i32 = 0;
-    while (i < dir.len && i < 80) {
+    while (i < dir.len && i < frame_dir_cap()) {
         buf[i] = dir[i];
         i = i + 1;
     }
@@ -469,4 +685,3 @@ pub fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
     buf[i] = 103; i = i + 1;     // 'g'
     return i;
 }
-

@@ -41,7 +41,7 @@
 @import("../render/text.zag") as text
 @import("anim.zag") as anim
 
-pub fn max_widgets() i32 { return 48; }
+pub fn max_widgets() i32 { return 96; }
 
 fn lin(c: f64) f64 {
     return m.pow_d(m.saturate(c), 2.2);
@@ -65,13 +65,16 @@ pub struct Pal {
 }
 
 pub fn palette() Pal {
+    // Three text tiers carried by colour *and* alpha at the call site; the
+    // accent is the system blue of a dark appearance (#0A84FF), the one hue
+    // every control shares.
     return Pal{
-        .text = m.v3(lin(0.97), lin(0.98), lin(1.0)),
-        .dim = m.v3(lin(0.64), lin(0.70), lin(0.82)),
-        .faint = m.v3(lin(0.40), lin(0.46), lin(0.58)),
-        .accent = m.v3(lin(0.38), lin(0.92), lin(0.88)),
-        .warn = m.v3(lin(1.0), lin(0.74), lin(0.34)),
-        .danger = m.v3(lin(1.0), lin(0.44), lin(0.42)),
+        .text = m.v3(lin(0.96), lin(0.965), lin(0.98)),
+        .dim = m.v3(lin(0.74), lin(0.76), lin(0.82)),
+        .faint = m.v3(lin(0.56), lin(0.58), lin(0.66)),
+        .accent = m.v3(lin(0.04), lin(0.52), lin(1.0)),
+        .warn = m.v3(lin(1.0), lin(0.74), lin(0.30)),
+        .danger = m.v3(lin(1.0), lin(0.27), lin(0.23)),
         .white = m.v3(1.0, 1.0, 1.0),
         .black = m.v3(0.0, 0.0, 0.0),
     };
@@ -105,6 +108,10 @@ pub struct Ctx {
     drag: i32,
     time: f64,
     dt: f64,
+    // Frames begun so far. On the first one every spring snaps to its target,
+    // so a still (or a window's first paint) shows settled state rather than
+    // every switch and thumb caught mid-flight from zero.
+    frames: i32,
 }
 
 fn put_lane(b: @borrows_mut *u8, index: i32, v: i32) void {
@@ -150,7 +157,7 @@ pub fn ctx_new() Ctx {
         .svel = svel,
         .mx = 0.0, .my = 0.0, .down = 0, .press = 0, .release = 0,
         .hover = 0, .active = 0, .clicked = 0, .drag = 0,
-        .time = 0.0, .dt = 0.0166667,
+        .time = 0.0, .dt = 0.0166667, .frames = 0,
     };
 }
 
@@ -192,6 +199,7 @@ pub fn ctx_begin(c: @borrows_mut *Ctx, mx: f64, my: f64, down: i32,
     c.*.clicked = 0;
     c.*.time = time;
     c.*.dt = dt;
+    c.*.frames = c.*.frames + 1;
 
     let hot: i32 = 0;
     let i: i32 = 1;
@@ -244,6 +252,11 @@ pub fn slot(c: @borrows_mut *Ctx, id: i32, x: f64, y: f64, w: f64, h: f64) i32 {
 // which is why hover, press and selection all animate without extra code.
 pub fn pulse(c: @borrows_mut *Ctx, id: i32, target: f64) f64 {
     if (id <= 0 || id >= max_widgets()) { return target; }
+    if (c.*.frames <= 1) {
+        c.*.sv[id] = target;
+        c.*.svel[id] = 0.0;
+        return target;
+    }
     let s: anim.Spring = anim.Spring{ .v = c.*.sv[id], .vel = c.*.svel[id] };
     let n: anim.Spring = anim.spring_to(s, target, c.*.dt, 240.0, 26.0);
     c.*.sv[id] = n.v;
@@ -252,20 +265,12 @@ pub fn pulse(c: @borrows_mut *Ctx, id: i32, target: f64) f64 {
 }
 
 // ── chrome ────────────────────────────────────────────────────────────────
-
-// Translucent pill: one specular edge on top, a shade on the bottom. The "lit,
-// not refracted" half of the visual language.
-pub fn frost(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, x: f64, y: f64, w: f64, h: f64,
-             radius: f64, tint: m.V3, top: f64, rim: f64) void {
-    let face: m.V3 = m.v3(tint.x * top, tint.y * top, tint.z * top);
-    let hi: m.V3 = m.v3(face.x * 1.5, face.y * 1.5, face.z * 1.5);
-    let ry: f64 = m.min_d(radius, h * 0.5);
-    draw.vgrad_box(fb, x, y, w, h, ry, hi, face, 0.94, 1.0);
-    if (rim > 0.0) {
-        draw.fill_box(fb, x + ry * 0.7, y + 1.0, w - ry * 1.4, 1.0, 0.5, p.*.white, 0.45 * rim);
-        draw.fill_box(fb, x + ry * 0.7, y + h - 2.0, w - ry * 1.4, 1.0, 0.5, p.*.black, 0.20 * rim);
-    }
-}
+//
+// Every edge in this layer follows its shape. A hairline is either the same
+// rounded box one point larger painted *under* the body (a border), or a
+// straight run between the two corner tangents (a top sheen) — never a full-
+// width line laid across a rounded rect, which pokes out past the corners and
+// reads as a stray scratch.
 
 pub fn label(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, y: f64,
              s: @borrows []u8, col: m.V3, alpha: f64) void {
@@ -280,6 +285,49 @@ pub fn label_center(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows 
 pub fn label_right(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, w: f64,
                    y: f64, s: @borrows []u8, col: m.V3, alpha: f64) void {
     text.draw_right(fb, a, x, w, y, s, col, alpha);
+}
+
+// Emphasis from a regular face: the run drawn twice, a fraction of a pixel
+// apart. It stands in for a medium weight until each size has its own atlas.
+pub fn strong(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, y: f64,
+              s: @borrows []u8, col: m.V3, alpha: f64) f64 {
+    let _e: f64 = text.draw(fb, a, x + 0.4, y, s, col, alpha * 0.55);
+    return text.draw(fb, a, x, y, s, col, alpha);
+}
+
+pub fn strong_center(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, w: f64,
+                     y: f64, s: @borrows []u8, col: m.V3, alpha: f64) void {
+    let tw: f64 = text.width(a, s);
+    let _e: f64 = strong(fb, a, x + (w - tw) * 0.5, y, s, col, alpha);
+}
+
+// A soft drop shadow from four stacked rounded boxes, each larger and fainter:
+// a gaussian by hand, cheap enough for a 22 px knob and identical on both paths.
+pub fn soft_shadow(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+                   spread: f64, dy: f64, a: f64) void {
+    let k: m.V3 = m.v3(0.0, 0.0, 0.0);
+    let i: i32 = 0;
+    while (i < 4) {
+        let s: f64 = spread * ((i as f64) + 1.0) * 0.25;
+        draw.fill_box(fb, x - s, y - s + dy, w + s * 2.0, h + s * 2.0, r + s, k, a * 0.28);
+        i = i + 1;
+    }
+}
+
+// A straight sheen along a rounded box's top edge, between the corner tangents.
+pub fn top_sheen(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, r: f64, a: f64) void {
+    let rr: f64 = m.max_d(r, 1.0);
+    if (w > rr * 2.0 + 2.0) {
+        draw.fill_box(fb, x + rr, y, w - rr * 2.0, 1.0, 0.5, m.v3(1.0, 1.0, 1.0), a);
+    }
+}
+
+// A rounded box with a hairline border that follows its corners: the border is
+// the same shape one point larger, painted first.
+pub fn bordered_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+                    body: m.V3, body_a: f64, edge_a: f64) void {
+    draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, m.v3(1.0, 1.0, 1.0), edge_a);
+    draw.fill_box(fb, x, y, w, h, r, body, body_a);
 }
 
 // A soft coloured glow under a control — the coloured counterpart of a shadow.
@@ -334,44 +382,87 @@ pub fn glass_panel(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f6
     glass.paint(g, fb);
 }
 
+// The material's shadow alone, for a surface that paints its own body.
+//
+// The material shadow is painted *outside* its (offset) outline only, so any
+// vertical offset leaves an unshadowed slab between the body and the offset
+// edge. Keep `dy` at 0 for the material shadow and get direction from
+// `soft_shadow` instead.
+pub fn surface_shadow(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64,
+                      dy: f64, amb_r: f64, amb_a: f64) void {
+    let g: glass.Glass = glass.glass_default(x, y, w, h);
+    g.radius = radius;
+    g.expn = 4.5;
+    if (hdr.fb_recording(fb)) {
+        cmds.shadow_cmd(fb, g, 0.0, dy, amb_r, amb_a, 6.0, 0.16);
+    } else {
+        glass.shadow(g, fb, 0.0, dy, amb_r, amb_a, 6.0, 0.16);
+    }
+}
+
 // An opaque card: a window, a list container. The `_direct` form paints into a
 // framebuffer with no interaction context, which is what a cached background
 // needs (a static window should be baked once, not rebuilt every frame).
 pub fn card_direct(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                    radius: f64) void {
-    let g: glass.Glass = glass.glass_default(x, y, w, h);
-    g.expn = 3.4;
-    if (hdr.fb_recording(fb)) {
-        cmds.shadow_cmd(fb, g, 0.0, 30.0, 66.0, 0.55, 16.0, 0.36);
-    } else {
-        glass.shadow(g, fb, 0.0, 30.0, 66.0, 0.55, 16.0, 0.36);
-    }
+    surface_shadow(fb, x, y, w, h, radius, 0.0, 56.0, 0.50);
     draw.vgrad_box(fb, x, y, w, h, radius,
-                   m.v3(lin(0.20), lin(0.22), lin(0.30)),
-                   m.v3(lin(0.11), lin(0.12), lin(0.17)), 1.0, 1.25);
+                   m.v3(lin(0.150), lin(0.162), lin(0.190)),
+                   m.v3(lin(0.108), lin(0.116), lin(0.140)), 1.0, 1.0);
 }
 
 pub fn card(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, radius: f64) void {
     card_direct(fb, x, y, w, h, radius);
 }
 
-// A small true-glass tile: dock icons, badges.
-pub fn glass_tile(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
-                  round: f64, bevel: f64) void {
-    let g: glass.Glass = glass.glass_default(x, y, w, h);
-    g.expn = round;
-    g.bevel = bevel;
-    g.thickness = m.min_d(w, h) * 0.42;
-    g.blur = 2.0;
-    g.dispersion = 0.03;
-    g.rim = 0.9;
-    glass.shadow(g, fb, 0.0, 8.0, 16.0, 0.34, 4.0, 0.24);
-    glass.paint(g, fb);
+// A translucent window: a deep shadow, a hairline border that follows the
+// corners, a near-opaque body that lets the wallpaper tint through, and one
+// sheen along the top edge.
+pub fn window_direct(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                     radius: f64, alpha: f64) void {
+    surface_shadow(fb, x, y, w, h, radius, 0.0, 56.0, 0.42);
+    soft_shadow(fb, x + 8.0, y + 8.0, w - 16.0, h - 8.0, radius, 24.0, 18.0, 0.30);
+    draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, radius + 1.0, m.v3(1.0, 1.0, 1.0), 0.13);
+    draw.vgrad_box(fb, x, y, w, h, radius,
+                   m.v3(lin(0.115), lin(0.112), lin(0.140)),
+                   m.v3(lin(0.078), lin(0.076), lin(0.098)), alpha, 1.0);
+    top_sheen(fb, x, y + 1.0, w, radius, 0.06);
+}
+
+// An app icon: a continuous-corner tile with a vertical gradient, a border and
+// a top sheen, lifted on hover. Returns the lift in points (negative = up) so
+// the caller paints its glyph where the tile actually is.
+pub fn app_icon(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                x: f64, y: f64, s: f64, top: m.V3, bot: m.V3) f64 {
+    let f: i32 = slot(c, id, x, y, s, s);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
+    let prs: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
+    let lift: f64 = 0.0 - hot * 6.0 + prs * 3.0;
+    let yy: f64 = y + lift;
+    let r: f64 = s * 0.2237;
+    soft_shadow(fb, x, yy, s, s, r, 6.0 + hot * 4.0, 4.0 + hot * 3.0, 0.30);
+    draw.fill_box(fb, x - 0.5, yy - 0.5, s + 1.0, s + 1.0, r + 0.5, p.*.white, 0.18);
+    draw.vgrad_box(fb, x, yy, s, s, r, top, bot, 1.0, 1.0);
+    top_sheen(fb, x, yy + 1.0, s, r, 0.22);
+    return lift;
+}
+
+// Kept for older callers: a dock tile is an app icon now.
+pub fn glass_tile(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                  x: f64, y: f64, w: f64, h: f64, round: f64) i32 {
+    let _l: f64 = app_icon(c, fb, p, id, x, y, w,
+                           m.v3(lin(0.30), lin(0.32), lin(0.38)), m.v3(lin(0.18), lin(0.19), lin(0.23)));
+    return 0;
 }
 
 // ── controls ──────────────────────────────────────────────────────────────
+//
+// Sizes follow one grid: rows 48 pt, switch 42x26 with a 22 pt knob, slider
+// track 6 pt with a 22 pt knob, segmented 36 pt with a 7.5 pt-radius thumb,
+// buttons 44 pt. Knobs are opaque white with a two-layer shadow; tracks are
+// translucent white so they take the colour of whatever material they sit on.
 
-// A labelled row with a glass switch. Returns 1 when the row was clicked.
+// A labelled row with a switch. Returns 1 when the row was clicked.
 pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
                   a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
                   title: @borrows []u8, on: i32) i32 {
@@ -381,102 +472,94 @@ pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     let sw_on: f64 = pulse(c, id + 2, on as f64);
 
     if (hot > 0.002) {
-        draw.fill_box(fb, x, y, w, h, 14.0, p.*.white, 0.10 * hot);
+        draw.fill_box(fb, x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.*.white, 0.035 * hot);
     }
-    let ty: f64 = y + h * 0.5 + 5.0;
-    label(c, fb, a, x + 18.0, ty, title, p.*.text, 0.92);
+    label(c, fb, a, x + 16.0, y + h * 0.5 + 5.5, title, p.*.text, 0.96);
 
-    let sw: f64 = 46.0;
-    let sh: f64 = 27.0;
-    let sx: f64 = x + w - sw - 16.0;
+    let sw: f64 = 42.0;
+    let sh: f64 = 26.0;
+    let sx: f64 = x + w - sw - 14.0;
     let sy: f64 = y + (h - sh) * 0.5;
-    let tr: f64 = m.mix_d(lin(0.22), lin(0.20), sw_on);
-    let tg: f64 = m.mix_d(lin(0.24), lin(0.86), sw_on);
-    let tb: f64 = m.mix_d(lin(0.30), lin(0.80), sw_on);
-    let track: m.V3 = m.v3(tr, tg, tb);
-    draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, track, 0.92);
-    draw.fill_box(fb, sx + 1.0, sy + 1.0, sw - 2.0, 1.0, 0.5, p.*.white, 0.22);
+    draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.white, 0.16 + hot * 0.04);
+    if (sw_on > 0.002) {
+        draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.accent, m.saturate(sw_on));
+    }
 
-    let kx: f64 = m.mix_d(sx + 2.0, sx + sw - sh + 2.0, sw_on);
-    let ksz: f64 = sh - 4.0 + pressed * 3.0;
-    let ky: f64 = sy + (sh - ksz) * 0.5;
-    let kg: glass.Glass = glass.glass_default(kx, ky, ksz, ksz);
-    kg.expn = 2.0;
-    kg.bevel = 4.5;
-    kg.thickness = 5.0;
-    kg.blur = 1.0;
-    kg.rim = 0.7;
-    kg.dispersion = 0.02;
-    glass.paint(kg, fb);
-    draw.fill_circle(fb, kx + ksz * 0.5, ky + ksz * 0.5, ksz * 0.28, p.*.white, 0.50);
+    // The knob stretches while pressed, the way a finger-sized switch does.
+    let kd: f64 = 22.0;
+    let kw: f64 = kd + pressed * 5.0;
+    let kx: f64 = m.mix_d(sx + 2.0, sx + sw - 2.0 - kw, sw_on);
+    let ky: f64 = sy + 2.0;
+    soft_shadow(fb, kx, ky, kw, kd, kd * 0.5, 3.0, 1.5, 0.22);
+    draw.fill_box(fb, kx, ky, kw, kd, kd * 0.5, p.*.white, 1.0);
 
     if ((f & 4) != 0) { return 1; }
     return 0;
 }
 
-// Label, track, glass knob. Dragging anywhere in the row sets `val`.
+// Label and value on one baseline, track below. Dragging anywhere in the row
+// sets `val`; the track spans the full width so the row aligns with its column.
 pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
                   a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
                   title: @borrows []u8, val: @borrows_mut *f64, pct: @borrows []u8) void {
-    let f: i32 = slot(c, id, x, y, w, h);
+    let f: i32 = slot(c, id, x - 8.0, y, w + 16.0, h);
     let hot: f64 = pulse(c, id, (f & 1) as f64);
     let act: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
 
-    let ty: f64 = y + 20.0;
-    label(c, fb, a, x + 18.0, ty, title, p.*.text, 0.92);
-    label_right(c, fb, a, x, w - 18.0, ty, pct, p.*.dim, 0.85);
+    let ty: f64 = y + 15.0;
+    label(c, fb, a, x, ty, title, p.*.text, 0.96);
+    label_right(c, fb, a, x, w, ty, pct, p.*.dim, 0.80);
 
-    let tx: f64 = x + 18.0;
-    let tw: f64 = w - 36.0;
+    let kr: f64 = 11.0;
+    let tx: f64 = x;
+    let tw: f64 = w;
     let th: f64 = 6.0;
     let tyy: f64 = y + 32.0;
-    draw.fill_box(fb, tx, tyy, tw, th, th * 0.5, p.*.white, 0.13);
-    let v: f64 = m.saturate(val.*);
-    draw.fill_box(fb, tx, tyy, tw * v, th, th * 0.5, p.*.accent, 0.85);
 
     if (c.*.drag == id && c.*.down != 0) {
         let nv: f64 = m.saturate((c.*.mx - tx) / tw);
         val.* = nv;
     }
+    let v: f64 = m.saturate(val.*);
 
-    let kr: f64 = 11.0 + act * 3.0 + hot * 1.0;
-    let kx: f64 = tx + tw * v - kr;
-    let ky: f64 = tyy + th * 0.5 - kr;
-    let kg: glass.Glass = glass.glass_default(kx, ky, kr * 2.0, kr * 2.0);
-    kg.expn = 2.0;
-    kg.bevel = 6.0;
-    kg.thickness = 6.5;
-    kg.blur = 1.0;
-    kg.rim = 0.85;
-    glass.paint(kg, fb);
+    draw.fill_box(fb, tx, tyy, tw, th, th * 0.5, p.*.white, 0.16 + hot * 0.03);
+    // The fill runs under the knob's centre so its end never shows as a cap.
+    let kx: f64 = kr + (tw - kr * 2.0) * v + tx;
+    draw.fill_box(fb, tx, tyy, kx - tx, th, th * 0.5, p.*.accent, 1.0);
+
+    let ky: f64 = tyy + th * 0.5;
+    let kk: f64 = kr + act * 1.0;
+    soft_shadow(fb, kx - kk, ky - kk, kk * 2.0, kk * 2.0, kk, 3.0, 1.5, 0.24);
+    draw.fill_circle(fb, kx, ky, kk, p.*.white, 1.0);
 }
 
-// Three-way segmented control with a sliding glass selection pill.
+// Three-way segmented control: a translucent track and a raised thumb that
+// slides between segments.
 pub fn segmented3(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
                   a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
                   l0: @borrows []u8, l1: @borrows []u8, l2: @borrows []u8, sel: @borrows_mut *i32) i32 {
     let f: i32 = slot(c, id, x, y, w, h);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
     let cur: f64 = pulse(c, id + 1, sel.* as f64);
-    let base: m.V3 = m.v3(lin(0.30), lin(0.32), lin(0.40));
-    frost(c, fb, p, x, y, w, h, h * 0.5, base, 0.55, 0.30);
+    let r: f64 = 10.0;
+    draw.fill_box(fb, x, y, w, h, r, p.*.white, 0.09 + hot * 0.02);
 
-    let seg: f64 = w / 3.0;
-    let px: f64 = x + seg * cur;
-    let kg: glass.Glass = glass.glass_default(px + 3.0, y + 3.0, seg - 6.0, h - 6.0);
-    kg.expn = 2.4;
-    kg.bevel = 8.0;
-    kg.thickness = 8.0;
-    kg.blur = 2.0;
-    kg.rim = 0.85;
-    kg.dispersion = 0.025;
-    glass.paint(kg, fb);
+    let inset: f64 = 3.0;
+    let seg: f64 = (w - inset * 2.0) / 3.0;
+    let tx: f64 = x + inset + seg * cur;
+    let ty: f64 = y + inset;
+    let th: f64 = h - inset * 2.0;
+    let tr: f64 = r - inset + 0.5;
+    soft_shadow(fb, tx, ty, seg, th, tr, 3.0, 1.0, 0.18);
+    draw.fill_box(fb, tx, ty, seg, th, tr, p.*.white, 0.20);
+    top_sheen(fb, tx, ty + 1.0, seg, tr, 0.10);
 
-    let by: f64 = y + h * 0.5 + 5.0;
+    let by: f64 = y + h * 0.5 + 5.5;
     let i: i32 = 0;
     while (i < 3) {
-        let cx: f64 = x + seg * (i as f64);
-        let d: f64 = m.abs_d((i as f64) - cur);
-        let al: f64 = 0.52 + (1.0 - d) * 0.42;
+        let cx: f64 = x + inset + seg * (i as f64);
+        let d: f64 = m.saturate(m.abs_d((i as f64) - cur));
+        let al: f64 = 0.62 + (1.0 - d) * 0.38;
         // Selecting a segment's string by branching on the call, rather than
         // rebinding a slice variable: rebinding a borrowed slice is a write
         // through a shared borrow in edition 2027.
@@ -492,7 +575,7 @@ pub fn segmented3(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
 
     let changed: i32 = 0;
     if ((f & 4) != 0) {
-        let s: i32 = ((c.*.mx - x) / seg) as i32;
+        let s: i32 = ((c.*.mx - x - inset) / seg) as i32;
         let sc: i32 = s;
         if (sc < 0) { sc = 0; }
         if (sc > 2) { sc = 2; }
@@ -502,42 +585,50 @@ pub fn segmented3(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     return changed;
 }
 
-// A filled action button: lifts on hover, sinks on press.
+// A filled action button: a lit gradient body, brightens on hover, sinks on
+// press. `title` is drawn with emphasis.
 pub fn button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
               a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
               title: @borrows []u8, accent: m.V3) i32 {
     let f: i32 = slot(c, id, x, y, w, h);
     let hot: f64 = pulse(c, id, (f & 1) as f64);
     let prs: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
-    let lift: f64 = hot * 1.5 - prs * 2.0;
-    let yy: f64 = y + lift;
+    let yy: f64 = y + prs * 1.0;
+    let r: f64 = 12.0;
 
-    glow_box(c, fb, x - 4.0, y + 4.0, w + 8.0, h, h * 0.5, accent, 0.10 + hot * 0.10);
-    let tint: m.V3 = m.v3(accent.x * (0.55 + hot * 0.2), accent.y * (0.55 + hot * 0.2),
-                          accent.z * (0.55 + hot * 0.2));
-    frost(c, fb, p, x, yy, w, h, h * 0.5, tint, 0.85 + prs * 0.10, 0.45);
-    label_center(c, fb, a, x, w, yy + h * 0.5 + 5.0, title, p.*.black, 0.92);
+    glow_box(c, fb, x + 8.0, y + 10.0, w - 16.0, h - 8.0, r, accent, 0.05 + hot * 0.05);
+    soft_shadow(fb, x, yy, w, h, r, 6.0, 4.0 - prs * 2.0, 0.22);
+    let k: f64 = 1.0 + hot * 0.12 - prs * 0.16;
+    let top: m.V3 = m.v3(accent.x * 1.25 * k + 0.02, accent.y * 1.18 * k + 0.02, accent.z * k);
+    let bot: m.V3 = m.v3(accent.x * 0.80 * k, accent.y * 0.84 * k, accent.z * 0.90 * k);
+    draw.vgrad_box(fb, x, yy, w, h, r, top, bot, 1.0, 1.0);
+    top_sheen(fb, x, yy + 1.0, w, r, 0.18);
+    strong_center(fb, a, x, w, yy + h * 0.5 + 5.5, title, p.*.white, 1.0);
     if ((f & 4) != 0) { return 1; }
     return 0;
 }
 
-// A list row: hover wash, status dot, title, subtitle, chevron.
+// A grouped-list row: hover wash, title over subtitle, trailing value and a
+// chevron. The leading icon is the caller's (it knows what the row is), and the
+// separators belong to the group, which owns the corners.
 pub fn list_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
-                a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
-                title: @borrows []u8, sub: @borrows []u8, dot: m.V3) i32 {
+                a: @borrows *text.Atlas, a_small: @borrows *text.Atlas,
+                x: f64, y: f64, w: f64, h: f64, lead: f64,
+                title: @borrows []u8, sub: @borrows []u8, trail: @borrows []u8) i32 {
     let f: i32 = slot(c, id, x, y, w, h);
     let hot: f64 = pulse(c, id, (f & 1) as f64);
     let prs: f64 = pulse(c, id + 1, ((f & 2) != 0) as f64);
-    let wash: f64 = 0.05 + hot * 0.10 + prs * 0.06;
-    draw.fill_box(fb, x + 6.0, y, w - 12.0, h, 12.0, p.*.white, wash);
-    draw.fill_circle(fb, x + 26.0, y + h * 0.5, 5.0 + hot * 1.2, dot, 0.9);
-    label(c, fb, a, x + 44.0, y + h * 0.5 - 1.0, title, p.*.text, 0.90);
-    label(c, fb, a, x + 44.0, y + h * 0.5 + 15.0, sub, p.*.dim, 0.52);
-    let cxp: f64 = x + w - 30.0 + hot * 3.0;
-    let cyp: f64 = y + h * 0.5;
-    let ca: f64 = 0.26 + hot * 0.36;
-    draw.fill_box(fb, cxp, cyp - 5.0, 1.6, 4.2, 0.8, p.*.white, ca);
-    draw.fill_box(fb, cxp, cyp + 0.8, 1.6, 4.2, 0.8, p.*.white, ca);
+    let wash: f64 = hot * 0.028 + prs * 0.03;
+    if (wash > 0.002) { draw.fill_box(fb, x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.*.white, wash); }
+    let cy: f64 = y + h * 0.5;
+    label(c, fb, a, x + lead, cy - 3.0, title, p.*.text, 0.96);
+    label(c, fb, a_small, x + lead, cy + 15.0, sub, p.*.dim, 0.70);
+    label_right(c, fb, a, x, w - 36.0, cy + 5.5, trail, p.*.dim, 0.72);
+    // Chevron: two strokes meeting at a point, brighter and nudged on hover.
+    let chx: f64 = x + w - 20.0 + hot * 2.0;
+    let ca: f64 = 0.30 + 0.40 * hot;
+    draw.capsule(fb, chx - 3.0, cy - 4.5, chx + 1.5, cy, 0.9, p.*.white, ca);
+    draw.capsule(fb, chx + 1.5, cy, chx - 3.0, cy + 4.5, 0.9, p.*.white, ca);
     if ((f & 4) != 0) { return 1; }
     return 0;
 }
