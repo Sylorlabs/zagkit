@@ -21,33 +21,25 @@
 @import("../render/cmds.zag") as cmds
 @import("../render/gpu.zag") as gp
 @import("../ui/kit.zag") as ui
+@import("../ui/type.zag") as tp
 @import("../demo/centre.zag") as appui
 
 fn main() i32 {
     let w: i32 = appui.W();
     let h: i32 = appui.H();
     let p: ui.Pal = ui.palette();
-    let a_title: text.Atlas = text.atlas_new("SF Pro Display", 26.0);
-    let a_body: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
-    let a_small: text.Atlas = text.atlas_new("SF Pro Text", 12.0);
-    if (!text.is_ok(&a_title) || !text.is_ok(&a_body) || !text.is_ok(&a_small)) {
+    let ty: tp.Type = tp.type_new(1.0);
+    if (!tp.type_ok(&ty)) {
         _zag_println("W5-BAKE: SKIP (no font)");
-        text.atlas_free(&a_title);
-        text.atlas_free(&a_body);
-        text.atlas_free(&a_small);
+        tp.type_free(&ty);
         return 0;
     }
-    text.set_slot(&a_title, 0);
-    text.set_slot(&a_body, 1);
-    text.set_slot(&a_small, 2);
 
     let gpu: gp.Gpu = gp.open(gp.backend_metal(), 700 * 520, 560 * 400, w * h, w * h);
     if (!gp.is_gpu(&gpu)) {
         _zag_println("W5-BAKE: SKIP (no GPU)");
         gp.close(&gpu);
-        text.atlas_free(&a_title);
-        text.atlas_free(&a_body);
-        text.atlas_free(&a_small);
+        tp.type_free(&ty);
         return 0;
     }
 
@@ -55,7 +47,7 @@ fn main() i32 {
     let cpu: hdr.Fb = hdr.fb_new(w, h);
     hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
     appui.wallpaper(&cpu);
-    appui.window_chrome(&cpu, &p, &a_title, &a_body, &a_small);
+    appui.window_chrome(&cpu, &p, &ty);
 
     // ── the GPU bake ──
     let fails: i32 = 0;
@@ -65,10 +57,7 @@ fn main() i32 {
         _zag_println("  FAIL: no GPU framebuffer");
         fails = fails + 1;
     }
-    let a0: i32 = gp.atlas_upload(&gpu, 0, text.atlas_data(&a_title) as *u8);
-    let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
-    let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
-    if (a0 == 0 || a1 == 0 || a2 == 0) {
+    if (tp.type_upload(&gpu, &ty) == 0) {
         _zag_println("  FAIL: could not upload the text atlases");
         fails = fails + 1;
     }
@@ -76,7 +65,7 @@ fn main() i32 {
     cmds.glyph_reset(&rec);
     hdr.fb_set_record(&rec, 1);
     appui.wallpaper(&rec);
-    appui.window_chrome(&rec, &p, &a_title, &a_body, &a_small);
+    appui.window_chrome(&rec, &p, &ty);
     hdr.fb_set_record(&rec, 0);
     let ncmd: i32 = cmds.count(&rec);
     if (gp.fbg_bake(&gpu, &rec) == 0) {
@@ -142,9 +131,7 @@ fn main() i32 {
     hdr.fb_free(&rec);
     hdr.fb_free(&cpu);
     gp.close(&gpu);
-    text.atlas_free(&a_title);
-    text.atlas_free(&a_body);
-    text.atlas_free(&a_small);
+    tp.type_free(&ty);
     if (fails != 0) {
         _zag_println("W5-BAKE: FAIL");
         return 1;

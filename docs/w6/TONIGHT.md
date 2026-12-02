@@ -26,7 +26,7 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - [x] 0. Checkpoint: pure-Zag Inter text, 2x device scale, W6 liquid glass, Control Centre redesign
 - [ ] 1. Get rid of the gradient banding: dither in the final encode, identical on CPU and GPU
 - [ ] 2. Layout defects: stray dark box in Now Playing, dark band where the panel overlaps the window edge, contrast of the selected segment, shadow slab
-- [ ] 3. Real typography: Inter Medium and SemiBold atlases, GPOS kerning, font lookup that doesn't depend on the current folder
+- [x] 3. Real typography: Inter Medium and SemiBold atlases, GPOS kerning, font lookup that doesn't depend on the current folder
 - [ ] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
 - [ ] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
 - [ ] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
@@ -40,3 +40,6 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 
 ## Log
 - 2026-12-01: checkpoint pushed (step 0).
+- 2026-12-02: usage limit hit mid Round A; agents resumed after reset.
+- 2026-12-02: typography: Inter Regular/Medium/SemiBold atlases (ui/type.zag), GPOS kerning, cwd-independent font lookup. The 16-slot atlas limit in render/gpu.zag lands with the glass/banding commit.
+- 2026-12-02: banding fixed (TPDF dither in the encode + a 16385-knot sRGB table): render/hdr.zag + compose.metal, committed with glass because hdr.zag is shared.

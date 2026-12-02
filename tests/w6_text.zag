@@ -13,6 +13,7 @@
 @import("../render/hdr.zag") as hdr
 @import("../render/draw.zag") as draw
 @import("../render/text.zag") as text
+@import("../render/ttf.zag") as ft
 @import("../render/png.zag") as png
 
 fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
@@ -72,6 +73,49 @@ fn dump_atlas(at: @borrows *text.Atlas, path: @borrows []u8) void {
     _zag_free(img as *i8);
 }
 
+
+// GPOS kerning, in font units, against values read independently from the font
+// files by a separate Python GPOS reader (script: latn default LangSys, 'kern'
+// feature, PairPos formats 1 and 2 through extension lookups).
+fn kern_check(weight: i32, name: @borrows []u8, av: i32, to: i32, ty: i32, wa: i32, yo: i32, ab: i32) i32 {
+    let tt: ft.Ttf = ft.ttf_open_inter(weight);
+    let bad: i32 = 0;
+    if (!ft.ttf_ok(&tt)) { bad = 1; }
+    else {
+        let gA: i32 = ft.ttf_glyph(&tt, 65);
+        let gV: i32 = ft.ttf_glyph(&tt, 86);
+        let gT: i32 = ft.ttf_glyph(&tt, 84);
+        let go: i32 = ft.ttf_glyph(&tt, 111);
+        let gy: i32 = ft.ttf_glyph(&tt, 121);
+        let gW: i32 = ft.ttf_glyph(&tt, 87);
+        let ga: i32 = ft.ttf_glyph(&tt, 97);
+        let gY: i32 = ft.ttf_glyph(&tt, 89);
+        let gb: i32 = ft.ttf_glyph(&tt, 98);
+        if (ft.ttf_kern(&tt, gA, gV) != av) { bad = bad + 1; }
+        if (ft.ttf_kern(&tt, gT, go) != to) { bad = bad + 1; }
+        if (ft.ttf_kern(&tt, gT, gy) != ty) { bad = bad + 1; }
+        if (ft.ttf_kern(&tt, gW, ga) != wa) { bad = bad + 1; }
+        if (ft.ttf_kern(&tt, gY, go) != yo) { bad = bad + 1; }
+        if (ft.ttf_kern(&tt, ga, gb) != ab) { bad = bad + 1; }
+    }
+    ft.ttf_free(&tt);
+    _zag_print("kern "); _zag_print(name); _zag_print(" mismatches=");
+    _zag_println(_zag_i64_to_str(bad as i64));
+    return bad;
+}
+
+fn fabs(v: f64) f64 { if (v < 0.0) { return 0.0 - v; } return v; }
+
+// text.width must include the pair's kerning, in points.
+fn width_check(at: @borrows *text.Atlas) i32 {
+    let k: f64 = text.kern_pts(at, 65, 86);
+    let d: f64 = text.width(at, "AV") - text.width(at, "A") - text.width(at, "V");
+    let bad: i32 = 0;
+    if (k >= 0.0) { bad = bad + 1; }
+    if (fabs(d - k) > 0.000001) { bad = bad + 1; }
+    return bad;
+}
+
 fn main() i32 {
     let sc: f64 = 1.0;
     if (_zag_argc() > 2) { sc = _zag_str_to_i64(_zag_arg(2)) as f64; }
@@ -97,6 +141,11 @@ fn main() i32 {
     _zag_print(_zag_i64_to_str(text.phases(&a_body) as i64)); _zag_print("/");
     _zag_println(_zag_i64_to_str(text.phases(&a_small) as i64));
     if (bad != 0) { fails = fails + 1; }
+    let kb: i32 = kern_check(0, "Regular", 0 - 140, 0 - 160, 0 - 128, 0 - 104, 0 - 157, 0)
+                + kern_check(1, "Medium", 0 - 147, 0 - 160, 0 - 128, 0 - 109, 0 - 179, 0)
+                + kern_check(2, "SemiBold", 0 - 154, 0 - 160, 0 - 128, 0 - 113, 0 - 202, 0)
+                + width_check(&a_title) + width_check(&a_body) + width_check(&a_small);
+    if (kb != 0) { fails = fails + 1; }
     hdr.fb_clear(&fb, lin(0.03), lin(0.05), lin(0.10));
     draw.vgrad_box(&fb, 0.0, 0.0, 560.0, 330.0, 0.0,
                    m.v3(lin(0.05), lin(0.08), lin(0.16)), m.v3(lin(0.02), lin(0.03), lin(0.07)), 1.0, 1.0);

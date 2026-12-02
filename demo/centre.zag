@@ -31,6 +31,7 @@
 @import("../render/text.zag") as text
 @import("../ui/anim.zag") as anim
 @import("../ui/kit.zag") as ui
+@import("../ui/type.zag") as tp
 @import("../render/gpu.zag") as gp
 @import("../render/glass.zag") as glass
 
@@ -66,12 +67,16 @@ pub fn R_GROUP() f64 { return 14.0; }
 pub fn R_ART() f64 { return 10.0; }
 pub fn R_ICON() f64 { return 8.0; }
 
-// Type scale. Three atlases, one role each:
-//   display  26 / semibold   window and panel titles      (a_title)
-//   body     15 / regular    row titles, controls, values (a_body; ui.strong for emphasis)
-//   caption  12 / regular    subtitles, section labels    (a_small)
-// Section labels are sentence case in the caption size at the secondary tier,
-// emphasised — not tiny upper-case at the faint tier, which was illegible.
+// Type scale (ui/type.zag bakes one atlas per role from the real Inter masters):
+//   title    26 / semibold   window and panel titles
+//   head     17 / semibold   card headings
+//   body_med 15 / medium     row titles, control labels, buttons
+//   body     15 / regular    subtitles, values
+//   label    13 / semibold   section labels
+//   caption  13 / regular    subtitles under titles, secondary lines
+//   small    12 / regular    timestamps
+// Section labels are sentence case at the secondary tier — not tiny upper-case
+// at the faint tier, which was illegible.
 //
 // Text tiers (alpha over the palette's text colours):
 pub fn A_PRIMARY() f64 { return 0.96; }
@@ -260,8 +265,7 @@ fn device_icon(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, k: i32, x: f64, y:
 // ── the window, baked (it does not move) ───────────────────────────────────
 
 pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
-                 a_title: @borrows *text.Atlas, a_body: @borrows *text.Atlas,
-                 a_small: @borrows *text.Atlas) void {
+                 ty: @borrows *tp.Type) void {
     let wx: f64 = win_x();
     let wy: f64 = win_y();
     ui.window_direct(fb, wx, wy, win_w(), win_h(), R_WINDOW(), 0.90);
@@ -272,14 +276,14 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     draw.fill_circle(fb, wx + 62.0, wy + 22.0, 6.0, srgb(0.16, 0.78, 0.25), 1.0);
 
     // Header: display title, caption subtitle, and a sync status on the right.
-    let _e: f64 = text.draw(fb, a_title, col_x(), title_base(), "Control Centre", p.*.text, A_PRIMARY());
-    let _e2: f64 = text.draw(fb, a_body, col_x(), subtitle_base(), "Display, devices and media",
+    let _e: f64 = text.draw(fb, &ty.*.title, col_x(), title_base(), "Control Centre", p.*.text, A_PRIMARY());
+    let _e2: f64 = text.draw(fb, &ty.*.body, col_x(), subtitle_base(), "Display, devices and media",
                              p.*.dim, A_SECONDARY());
     let st: []u8 = "Synced 2 min ago";
-    let sw: f64 = text.width(a_small, st);
+    let sw: f64 = text.width(&ty.*.caption, st);
     let sx: f64 = col_r() - sw;
     draw.fill_circle(fb, sx - 10.0, title_base() - 13.5, 3.5, srgb(0.20, 0.84, 0.36), 1.0);
-    let _e3: f64 = text.draw(fb, a_small, sx, title_base() - 9.0, st, p.*.dim, A_SECONDARY());
+    let _e3: f64 = text.draw(fb, &ty.*.caption, sx, title_base() - 9.0, st, p.*.dim, A_SECONDARY());
 
     // ── Now Playing ──
     // A card tinted by its artwork: the art's violet bleeds into the card's top
@@ -306,17 +310,17 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
 
     let tx: f64 = ax + asz + S5();
     let tr: f64 = nx + nw - S5();
-    let _m1: f64 = text.draw(fb, a_small, tx, ny + 38.0, "Now playing", p.*.dim, A_TERTIARY() + 0.08);
-    let _m2: f64 = ui.strong(fb, a_body, tx, ny + 60.0, "Liquid Motion", p.*.text, A_PRIMARY());
-    let _m3: f64 = text.draw(fb, a_body, tx, ny + 80.0, "Zagkit Sessions", p.*.dim, A_SECONDARY());
+    let _m1: f64 = text.draw(fb, &ty.*.label, tx, ny + 38.0, "Now playing", p.*.dim, A_TERTIARY() + 0.08);
+    let _m2: f64 = text.draw(fb, &ty.*.head, tx, ny + 60.0, "Liquid Motion", p.*.text, A_PRIMARY());
+    let _m3: f64 = text.draw(fb, &ty.*.body, tx, ny + 80.0, "Zagkit Sessions", p.*.dim, A_SECONDARY());
     // Scrubber: elapsed and remaining at either end of one track.
     let tby: f64 = ny + nh - S5() - 6.0;
     let t0: []u8 = "1:42";
     let t1: []u8 = "-2:26";
-    let w0: f64 = text.width(a_small, t0);
-    let w1: f64 = text.width(a_small, t1);
-    let _m4: f64 = text.draw(fb, a_small, tx, tby + 4.5, t0, p.*.dim, A_TERTIARY());
-    text.draw_right(fb, a_small, tx, tr - tx, tby + 4.5, t1, p.*.dim, A_TERTIARY());
+    let w0: f64 = text.width(&ty.*.small, t0);
+    let w1: f64 = text.width(&ty.*.small, t1);
+    let _m4: f64 = text.draw(fb, &ty.*.small, tx, tby + 4.5, t0, p.*.dim, A_TERTIARY());
+    text.draw_right(fb, &ty.*.small, tx, tr - tx, tby + 4.5, t1, p.*.dim, A_TERTIARY());
     let bx0: f64 = tx + w0 + S3();
     let bx1: f64 = tr - w1 - S3();
     draw.fill_box(fb, bx0, tby - 2.0, bx1 - bx0, 4.0, 2.0, p.*.white, 0.16);
@@ -342,8 +346,8 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     draw.capsule(fb, bck - 3.0, pcy, bck + 3.0, pcy + 6.0, 1.5, p.*.white, ga);
 
     // ── Devices ──
-    let _d0: f64 = ui.strong(fb, a_small, col_x(), dev_label_base(), "Devices", p.*.dim, A_SECONDARY() + 0.10);
-    text.draw_right(fb, a_small, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, A_TERTIARY());
+    let _d0: f64 = text.draw(fb, &ty.*.label, col_x(), dev_label_base(), "Devices", p.*.dim, A_SECONDARY() + 0.10);
+    text.draw_right(fb, &ty.*.caption, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, A_TERTIARY());
     let gh: f64 = ROW_LIST() * 4.0;
     ui.bordered_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(), srgb(0.150, 0.145, 0.190), 0.72, 0.035);
     ui.top_sheen(fb, col_x(), group_y() + 1.0, col_w(), R_GROUP(), 0.04);
@@ -385,13 +389,12 @@ fn glass_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
 pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
             gpu: @borrows_mut *gp.Gpu, p: @borrows *ui.Pal,
             app: @borrows_mut *App,
-            a_title: @borrows *text.Atlas, a_body: @borrows *text.Atlas,
-            a_small: @borrows *text.Atlas, a_small_scratch: @borrows_mut *u8) void {
+            ty: @borrows *tp.Type, a_small_scratch: @borrows_mut *u8) void {
     // ── 1. window content: device rows ──
     let r: i32 = 0;
     while (r < 4) {
         let id: i32 = 30 + r * 3;
-        let sel: i32 = ui.list_row(c, fb, p, id, a_body, a_small, row_x(), row_y(r), row_w(), row_h(),
+        let sel: i32 = ui.list_row(c, fb, p, id, &ty.*.body_med, &ty.*.caption, &ty.*.body, row_x(), row_y(r), row_w(), row_h(),
                                    60.0, row_title(r), row_sub(r), row_trail(r));
         device_icon(fb, p, r, row_x() + 14.0, row_y(r) + 12.0);
         if (sel != 0) { app.*.clicked_row = r + 1; }
@@ -409,17 +412,17 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     draw.fill_box(fb, panel_x() + 1.0, panel_y() + 1.0, panel_w() - 2.0, panel_h() - 2.0,
                   R_PANEL() - 1.0, srgb(0.04, 0.03, 0.10), 0.30);
 
-    let _t1: f64 = text.draw(fb, a_title, content_x(), ptitle_base(), "Display", p.*.text, A_PRIMARY());
-    let _t2: f64 = text.draw(fb, a_small, content_x(), psub_base(),
+    let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", p.*.text, A_PRIMARY());
+    let _t2: f64 = text.draw(fb, &ty.*.caption, content_x(), psub_base(),
                              "Appearance, brightness and comfort", p.*.text, A_SECONDARY());
 
-    let _l0: f64 = ui.strong(fb, a_small, content_x(), seg_label_base(), "Appearance",
+    let _l0: f64 = text.draw(fb, &ty.*.label, content_x(), seg_label_base(), "Appearance",
                              p.*.text, A_SECONDARY());
     // Mutable values go through plain locals and are written back: taking the
     // address of a field through a borrowed pointer is a *shared* borrow in
     // edition 2027, and the widget needs to write.
     let appearance: i32 = app.*.appearance;
-    let _seg_changed: i32 = ui.segmented3(c, fb, p, 4, a_body, content_x(), seg_y(),
+    let _seg_changed: i32 = ui.segmented3(c, fb, p, 4, &ty.*.body_med, content_x(), seg_y(),
                                           content_w(), seg_h(), "Light", "Dark", "Auto", &appearance);
     app.*.appearance = appearance;
 
@@ -429,7 +432,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let plen: i32 = fmt_pct(pv, a_small_scratch);
     let pct: []u8 = a_small_scratch[0..plen];
     let bright: f64 = app.*.brightness;
-    ui.slider_row(c, fb, p, 8, a_body, content_x(), slider_y(), content_w(), slider_h(),
+    ui.slider_row(c, fb, p, 8, &ty.*.body, content_x(), slider_y(), content_w(), slider_h(),
                   "Brightness", &bright, pct);
     if (bright != app.*.brightness) { app.*.brightness = bright; }
 
@@ -438,11 +441,11 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     draw.fill_box(fb, content_x(), gy, content_w(), ROW_CTRL() * 2.0, R_GROUP(), p.*.white, 0.07);
     draw.fill_box(fb, content_x() + S4(), gy + ROW_CTRL() - 0.5, content_w() - S4(), 1.0, 0.0,
                   p.*.white, 0.08);
-    if (ui.toggle_row(c, fb, p, 12, a_body, content_x(), toggle1_y(), content_w(), ROW_CTRL(),
+    if (ui.toggle_row(c, fb, p, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), ROW_CTRL(),
                       "Night Shift", app.*.night) != 0) {
         app.*.night = 1 - app.*.night;
     }
-    if (ui.toggle_row(c, fb, p, 16, a_body, content_x(), toggle2_y(), content_w(), ROW_CTRL(),
+    if (ui.toggle_row(c, fb, p, 16, &ty.*.body, content_x(), toggle2_y(), content_w(), ROW_CTRL(),
                       "True Tone", app.*.truetone) != 0) {
         app.*.truetone = 1 - app.*.truetone;
     }
@@ -452,12 +455,12 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let accent: m.V3 = p.*.accent;
     let clicked: i32 = 0;
     if (app.*.apply_flash > 0.0) {
-        clicked = ui.button(c, fb, p, 24, a_body, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
+        clicked = ui.button(c, fb, p, 24, &ty.*.body_med, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
                             "Applied to all displays", srgb(0.14, 0.70, 0.36));
         app.*.apply_flash = app.*.apply_flash - c.*.dt * 0.8;
         if (app.*.apply_flash < 0.0) { app.*.apply_flash = 0.0; }
     } else {
-        clicked = ui.button(c, fb, p, 24, a_body, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
+        clicked = ui.button(c, fb, p, 24, &ty.*.body_med, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
                             "Apply to all displays", accent);
     }
     if (clicked != 0) {

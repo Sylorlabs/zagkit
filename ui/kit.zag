@@ -287,20 +287,6 @@ pub fn label_right(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, a: @borrows *
     text.draw_right(fb, a, x, w, y, s, col, alpha);
 }
 
-// Emphasis from a regular face: the run drawn twice, a fraction of a pixel
-// apart. It stands in for a medium weight until each size has its own atlas.
-pub fn strong(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, y: f64,
-              s: @borrows []u8, col: m.V3, alpha: f64) f64 {
-    let _e: f64 = text.draw(fb, a, x + 0.4, y, s, col, alpha * 0.55);
-    return text.draw(fb, a, x, y, s, col, alpha);
-}
-
-pub fn strong_center(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, x: f64, w: f64,
-                     y: f64, s: @borrows []u8, col: m.V3, alpha: f64) void {
-    let tw: f64 = text.width(a, s);
-    let _e: f64 = strong(fb, a, x + (w - tw) * 0.5, y, s, col, alpha);
-}
-
 // A soft drop shadow from four stacked rounded boxes, each larger and fainter:
 // a gaussian by hand, cheap enough for a 22 px knob and identical on both paths.
 pub fn soft_shadow(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
@@ -603,7 +589,7 @@ pub fn button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, 
     let bot: m.V3 = m.v3(accent.x * 0.80 * k, accent.y * 0.84 * k, accent.z * 0.90 * k);
     draw.vgrad_box(fb, x, yy, w, h, r, top, bot, 1.0, 1.0);
     top_sheen(fb, x, yy + 1.0, w, r, 0.18);
-    strong_center(fb, a, x, w, yy + h * 0.5 + 5.5, title, p.*.white, 1.0);
+    text.draw_centered(fb, a, x, w, yy + h * 0.5 + 5.5, title, p.*.white, 1.0);
     if ((f & 4) != 0) { return 1; }
     return 0;
 }
@@ -612,7 +598,7 @@ pub fn button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, 
 // chevron. The leading icon is the caller's (it knows what the row is), and the
 // separators belong to the group, which owns the corners.
 pub fn list_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
-                a: @borrows *text.Atlas, a_small: @borrows *text.Atlas,
+                a: @borrows *text.Atlas, a_small: @borrows *text.Atlas, a_trail: @borrows *text.Atlas,
                 x: f64, y: f64, w: f64, h: f64, lead: f64,
                 title: @borrows []u8, sub: @borrows []u8, trail: @borrows []u8) i32 {
     let f: i32 = slot(c, id, x, y, w, h);
@@ -623,7 +609,7 @@ pub fn list_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal
     let cy: f64 = y + h * 0.5;
     label(c, fb, a, x + lead, cy - 3.0, title, p.*.text, 0.96);
     label(c, fb, a_small, x + lead, cy + 15.0, sub, p.*.dim, 0.70);
-    label_right(c, fb, a, x, w - 36.0, cy + 5.5, trail, p.*.dim, 0.72);
+    label_right(c, fb, a_trail, x, w - 36.0, cy + 5.5, trail, p.*.dim, 0.72);
     // Chevron: two strokes meeting at a point, brighter and nudged on hover.
     let chx: f64 = x + w - 20.0 + hot * 2.0;
     let ca: f64 = 0.30 + 0.40 * hot;

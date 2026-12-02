@@ -1,0 +1,89 @@
+// ui/type.zag — the type scale, as one bundle of real-weight atlases.
+//
+// Every role gets its own atlas baked from the matching Inter file, so emphasis
+// is a true Medium or SemiBold master, never a regular face drawn twice.
+//
+//   role     size  weight    use
+//   title     26   SemiBold  window and panel titles
+//   head      17   SemiBold  card headings (track name)
+//   body      15   Regular   subtitles, values, trailing text
+//   body_med  15   Medium    row titles, control labels, buttons
+//   label     13   SemiBold  section labels
+//   caption   13   Regular   subtitles under titles, status
+//   small     12   Regular   timestamps, secondary detail
+//
+// One call each way, shared by the offline renderer and the live window:
+//
+//   let ty: tp.Type = tp.type_new(sc);          // sc = device scale
+//   tp.type_upload(&gpu, &ty);                  // assigns GPU slots 0..6 (1 = ok)
+//   ... pass &ty to centre.app_draw / window_chrome ...
+//   tp.type_free(&ty);
+
+@import("std:rt")
+@import("../render/text.zag") as text
+@import("../render/gpu.zag") as gp
+
+@resource
+pub struct Type {
+    // The checker wants one owned field per resource struct; this 8-byte guard
+    // is it (the atlases own their own memory).
+    guard: @owned(_zag_free) *u8,
+    title: text.Atlas,
+    head: text.Atlas,
+    body: text.Atlas,
+    body_med: text.Atlas,
+    label: text.Atlas,
+    caption: text.Atlas,
+    small: text.Atlas,
+}
+
+pub fn type_new(scale: f64) Type {
+    let t: Type = Type{
+        .guard = _zag_malloc(8) as *u8,
+        .title = text.atlas_new_scaled("Inter SemiBold", 26.0, scale),
+        .head = text.atlas_new_scaled("Inter SemiBold", 17.0, scale),
+        .body = text.atlas_new_scaled("Inter", 15.0, scale),
+        .body_med = text.atlas_new_scaled("Inter Medium", 15.0, scale),
+        .label = text.atlas_new_scaled("Inter SemiBold", 13.0, scale),
+        .caption = text.atlas_new_scaled("Inter", 13.0, scale),
+        .small = text.atlas_new_scaled("Inter", 12.0, scale),
+    };
+    text.set_slot(&t.title, 0);
+    text.set_slot(&t.head, 1);
+    text.set_slot(&t.body, 2);
+    text.set_slot(&t.body_med, 3);
+    text.set_slot(&t.label, 4);
+    text.set_slot(&t.caption, 5);
+    text.set_slot(&t.small, 6);
+    return t;
+}
+
+pub fn type_ok(t: @borrows *Type) bool {
+    return text.is_ok(&t.*.title) && text.is_ok(&t.*.head) && text.is_ok(&t.*.body) &&
+           text.is_ok(&t.*.body_med) && text.is_ok(&t.*.label) && text.is_ok(&t.*.caption) &&
+           text.is_ok(&t.*.small);
+}
+
+// Upload every atlas to its GPU slot. Returns 1 when all seven went up.
+pub fn type_upload(g: @borrows_mut *gp.Gpu, t: @borrows *Type) i32 {
+    let ok: i32 = 1;
+    if (gp.atlas_upload(g, 0, text.atlas_data(&t.*.title) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 1, text.atlas_data(&t.*.head) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 2, text.atlas_data(&t.*.body) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 3, text.atlas_data(&t.*.body_med) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 4, text.atlas_data(&t.*.label) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 5, text.atlas_data(&t.*.caption) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 6, text.atlas_data(&t.*.small) as *u8) != 1) { ok = 0; }
+    return ok;
+}
+
+pub fn type_free(t: @consumes *Type) void {
+    _zag_free(t.*.guard as *i8);
+    text.atlas_free(&t.*.title);
+    text.atlas_free(&t.*.head);
+    text.atlas_free(&t.*.body);
+    text.atlas_free(&t.*.body_med);
+    text.atlas_free(&t.*.label);
+    text.atlas_free(&t.*.caption);
+    text.atlas_free(&t.*.small);
+}

@@ -5,6 +5,12 @@
 // `Ttf`). It reads exactly what Inter needs and what gfx/font.zag reads: head,
 // hhea, maxp, hmtx, cmap (formats 4 and 12), loca and glyf (simple and
 // composite). Hinting instructions are ignored — glyphs are scaled outlines.
+// It also reads GPOS pair kerning ('kern' feature of the latn script, lookup
+// type 2 formats 1 and 2, reached directly or through extension lookups type 9).
+//
+// ALLOCATION RULE: `_zag_malloc` sizes must be multiples of 8 (a `*i32` has an
+// 8-byte stride on this backend, and an odd size corrupts the allocator's free
+// list). Every buffer here is a power-of-two or a count * 8.
 //
 // An outline is a flat list of line segments, x0 y0 x1 y1 per edge, in device
 // pixels with y pointing DOWN and the baseline at y = 0. Quadratic curves are
@@ -39,6 +45,12 @@ pub struct Ttf {
     t_glyf: i32,
     cmap_sub: i32,
     cmap_fmt: i32,
+    // GPOS pair kerning: the absolute offset of the lookup list and up to four
+    // 'kern' lookup indices packed 16 bits apiece, ascending.
+    t_gpos: i32,
+    kn: i32,
+    kpack: i64,
+    klist: i32,
     // scratch, allocated once
     flags: @owned(_zag_free) *u8,
     pxs: @owned(_zag_free) *f64,
@@ -108,38 +120,81 @@ fn cmap_select(t: @borrows_mut *Ttf) void {
     }
 }
 
-// Which candidate directory holds the bundled Inter files (relative to the
-// working directory, as kit/kit.zag does it). -1 when none does.
-pub fn ttf_find_dir() i32 {
-    if (_zag_file_exists("gfx/fonts/Inter-Regular.ttf") != 0) { return 0; }
-    if (_zag_file_exists("zagkit/gfx/fonts/Inter-Regular.ttf") != 0) { return 1; }
-    if (_zag_file_exists("../gfx/fonts/Inter-Regular.ttf") != 0) { return 2; }
-    if (_zag_file_exists("../zagkit/gfx/fonts/Inter-Regular.ttf") != 0) { return 3; }
-    if (_zag_file_exists("fonts/Inter-Regular.ttf") != 0) { return 4; }
+// ── locating the font files ───────────────────────────────────────────────
+//
+// Candidate font folders, tried in order (each is a prefix ending in "/"):
+//   0..6  next to the executable: <exe dir>/ then up to six ancestors, each
+//         with gfx/fonts/ appended (so a binary under out/... still finds them)
+//   7     $ZAGKIT_ROOT/gfx/fonts/
+//   8..12 the current folder and its neighbours (the old behaviour)
+// The path strings are built by nested calls and handed straight on, the way
+// kit/kit.zag does it: the ownership checker rejects an owned local for them,
+// so they are not freed (a few hundred bytes per font open, once per atlas).
+
+fn cat(a: []u8, b: []u8) []u8 { return _zag_str_concat(a, b); }
+
+fn ups(i: i32) []u8 {
+    if (i == 0) { return ""; }
+    if (i == 1) { return "../"; }
+    if (i == 2) { return "../../"; }
+    if (i == 3) { return "../../../"; }
+    if (i == 4) { return "../../../../"; }
+    if (i == 5) { return "../../../../../"; }
+    return "../../../../../../";
+}
+
+// Length of the directory part of `path` (index of its last slash); 0 if none.
+fn dir_len(path: @borrows []u8) i32 {
+    let i: i32 = path.len - 1;
+    while (i >= 0) {
+        if ((path[i] as i32) == 47) { return i; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn cand(i: i32) []u8 {
+    if (i < 7) {
+        let dl: i32 = dir_len(_zag_arg(0));
+        if (dl == 0) { return cat("", ""); }
+        return cat(cat(cat(_zag_arg(0)[0..dl], "/"), ups(i)), "gfx/fonts/");
+    }
+    if (i == 7) {
+        if (_zag_getenv("ZAGKIT_ROOT").len <= 0) { return cat("", ""); }
+        return cat(_zag_getenv("ZAGKIT_ROOT"), "/gfx/fonts/");
+    }
+    if (i == 8) { return cat("", "gfx/fonts/"); }
+    if (i == 9) { return cat("", "zagkit/gfx/fonts/"); }
+    if (i == 10) { return cat("", "../gfx/fonts/"); }
+    if (i == 11) { return cat("", "../zagkit/gfx/fonts/"); }
+    if (i == 12) { return cat("", "fonts/"); }
+    return cat("", "");
+}
+
+fn cand_ok(i: i32) bool {
+    if (cand(i).len <= 0) { return false; }
+    return _zag_file_exists(cat(cand(i), "Inter-Regular.ttf")) != 0;
+}
+
+// Index of the first candidate folder that holds the fonts, or -1.
+fn font_dir() i32 {
+    let i: i32 = 0;
+    while (i < 13) {
+        if (cand_ok(i)) { return i; }
+        i = i + 1;
+    }
     return 0 - 1;
 }
 
-// Read candidate file `sel` (dir * 3 + weight) into `out`; returns the byte
-// count, or 0 when it cannot be read. The path is spelled out as literals so the
-// read has no borrowed path to alias.
-fn slurp(sel: i32, out: @borrows_mut *u8, cap: i32) i32 {
-    let raw: []u8 = "";
-    if (sel < 0) { return 0; }
-    if (sel == 0) { raw = _zag_read_file("gfx/fonts/Inter-Regular.ttf"); }
-    else if (sel == 1) { raw = _zag_read_file("gfx/fonts/Inter-Medium.ttf"); }
-    else if (sel == 2) { raw = _zag_read_file("gfx/fonts/Inter-SemiBold.ttf"); }
-    else if (sel == 3) { raw = _zag_read_file("zagkit/gfx/fonts/Inter-Regular.ttf"); }
-    else if (sel == 4) { raw = _zag_read_file("zagkit/gfx/fonts/Inter-Medium.ttf"); }
-    else if (sel == 5) { raw = _zag_read_file("zagkit/gfx/fonts/Inter-SemiBold.ttf"); }
-    else if (sel == 6) { raw = _zag_read_file("../gfx/fonts/Inter-Regular.ttf"); }
-    else if (sel == 7) { raw = _zag_read_file("../gfx/fonts/Inter-Medium.ttf"); }
-    else if (sel == 8) { raw = _zag_read_file("../gfx/fonts/Inter-SemiBold.ttf"); }
-    else if (sel == 9) { raw = _zag_read_file("../zagkit/gfx/fonts/Inter-Regular.ttf"); }
-    else if (sel == 10) { raw = _zag_read_file("../zagkit/gfx/fonts/Inter-Medium.ttf"); }
-    else if (sel == 11) { raw = _zag_read_file("../zagkit/gfx/fonts/Inter-SemiBold.ttf"); }
-    else if (sel == 12) { raw = _zag_read_file("fonts/Inter-Regular.ttf"); }
-    else if (sel == 13) { raw = _zag_read_file("fonts/Inter-Medium.ttf"); }
-    else if (sel == 14) { raw = _zag_read_file("fonts/Inter-SemiBold.ttf"); }
+// Read the font file for `weight` (0 Regular, 1 Medium, 2 SemiBold) into `out`;
+// returns the byte count, or 0 when it cannot be read.
+fn slurp(weight: i32, out: @borrows_mut *u8, cap: i32) i32 {
+    let di: i32 = font_dir();
+    if (di < 0) { return 0; }
+    let name: []u8 = "Inter-Regular.ttf";
+    if (weight == 1) { name = "Inter-Medium.ttf"; }
+    if (weight == 2) { name = "Inter-SemiBold.ttf"; }
+    let raw: []u8 = _zag_read_file(cat(cand(di), name));
     let n: i32 = raw.len;
     if (n > cap) { n = 0; }
     let i: i32 = 0;
@@ -149,22 +204,22 @@ fn slurp(sel: i32, out: @borrows_mut *u8, cap: i32) i32 {
     return n;
 }
 
-// Open Inter in `weight` (0 Regular, 1 Medium, 2 SemiBold) from candidate
-// directory `dir` (see ttf_find_dir).
-pub fn ttf_open_inter(dir: i32, weight: i32) Ttf {
+// Open Inter in `weight` (0 Regular, 1 Medium, 2 SemiBold).
+pub fn ttf_open_inter(weight: i32) Ttf {
     let tt: Ttf = Ttf{
         .data = _zag_malloc(font_cap()) as *u8, .dlen = 0, .ok = 1, .upem = 2048,
         .loca_long = 1, .num_glyphs = 0,
         .n_hmetrics = 0, .ascender = 0, .descender = 0, .line_gap = 0,
         .t_hhea = 0 - 1, .t_hmtx = 0 - 1, .t_cmap = 0 - 1, .t_loca = 0 - 1,
         .t_glyf = 0 - 1, .cmap_sub = 0 - 1, .cmap_fmt = 0,
+        .t_gpos = 0 - 1, .kn = 0, .kpack = 0, .klist = 0,
         .flags = _zag_malloc(pts_cap()) as *u8,
         .pxs = _zag_malloc(pts_cap() * 8) as *f64,
         .pys = _zag_malloc(pts_cap() * 8) as *f64,
         .ov = _zag_malloc(edge_cap() * 8) as *f64,
         .on = 0,
     };
-    tt.dlen = slurp(dir * 3 + weight, tt.data, font_cap());
+    tt.dlen = slurp(weight, tt.data, font_cap());
     let ok: i32 = 1;
     if (tt.dlen < 12) { ok = 0; }
     tt.ok = ok;
@@ -197,6 +252,7 @@ pub fn ttf_open_inter(dir: i32, weight: i32) Ttf {
         }
     }
     cmap_select(&tt);
+    kern_setup(&tt);
     if (tt.t_glyf < 0 || tt.t_loca < 0 || tt.t_cmap < 0 || tt.num_glyphs <= 0) { tt.ok = 0; }
     return tt;
 }
@@ -503,3 +559,244 @@ pub fn ttf_outline(t: @borrows_mut *Ttf, gid: i32, scale: f64) i32 {
 
 pub fn ttf_lanes(t: @borrows *Ttf) i32 { return t.*.on; }
 pub fn ttf_lane(t: @borrows *Ttf, i: i32) f64 { return t.*.ov[i]; }
+
+// ── GPOS pair kerning ─────────────────────────────────────────────────────
+//
+// Resolution at open: GPOS -> ScriptList ('latn', else 'DFLT') -> default
+// LangSys -> every feature tagged 'kern' -> its lookup indices, kept ascending
+// and de-duplicated (lookups run in index order). Per pair: each lookup adds the
+// xAdvance of the first value record of the first subtable that covers the
+// pair (PairPos format 1 by glyph pair, format 2 by class pair). Extension
+// lookups (type 9) are followed to their real subtable.
+
+fn pow16(i: i32) i64 {
+    let r: i64 = 1;
+    let k: i32 = 0;
+    while (k < i) { r = r * 65536; k = k + 1; }
+    return r;
+}
+
+fn kern_get(t: @borrows *Ttf, i: i32) i32 {
+    return ((t.*.kpack / pow16(i)) % 65536) as i32;
+}
+
+// Insert lookup index `v` keeping the list ascending; ignores duplicates and
+// anything past four.
+fn kern_add(t: @borrows_mut *Ttf, v: i32) void {
+    let n: i32 = t.*.kn;
+    let i: i32 = 0;
+    while (i < n) {
+        if (kern_get(t, i) == v) { return; }
+        i = i + 1;
+    }
+    if (n >= 4) { return; }
+    // Position of the first element greater than v.
+    let pos: i32 = 0;
+    while (pos < n && kern_get(t, pos) < v) { pos = pos + 1; }
+    let packed: i64 = 0;
+    let j: i32 = 0;
+    while (j < n + 1) {
+        let val: i32 = v;
+        if (j < pos) { val = kern_get(t, j); }
+        else if (j > pos) { val = kern_get(t, j - 1); }
+        packed = packed + (val as i64) * pow16(j);
+        j = j + 1;
+    }
+    t.*.kpack = packed;
+    t.*.kn = n + 1;
+}
+
+fn kern_setup(t: @borrows_mut *Ttf) void {
+    let g: i32 = find_table(t, tag4(71, 80, 79, 83));      // GPOS
+    if (g < 0) { return; }
+    t.*.t_gpos = g;
+    let sl: i32 = g + u16at(t, g + 4);
+    let fl: i32 = g + u16at(t, g + 6);
+    t.*.klist = g + u16at(t, g + 8);
+    // Script table: latn, else DFLT.
+    let ns: i32 = u16at(t, sl);
+    let so: i32 = 0 - 1;
+    let dflt: i32 = 0 - 1;
+    let i: i32 = 0;
+    while (i < ns) {
+        let rec: i32 = sl + 2 + i * 6;
+        let tg: i32 = u32at(t, rec);
+        if (tg == tag4(108, 97, 116, 110)) { so = sl + u16at(t, rec + 4); }
+        if (tg == tag4(68, 70, 76, 84)) { dflt = sl + u16at(t, rec + 4); }
+        i = i + 1;
+    }
+    if (so < 0) { so = dflt; }
+    if (so < 0) { return; }
+    let dl: i32 = u16at(t, so);
+    if (dl == 0) { return; }
+    let ls: i32 = so + dl;
+    let nfeat: i32 = u16at(t, ls + 4);
+    let nf: i32 = u16at(t, fl);
+    let k: i32 = 0;
+    while (k < nfeat) {
+        let fi: i32 = u16at(t, ls + 6 + k * 2);
+        if (fi < nf) {
+            let frec: i32 = fl + 2 + fi * 6;
+            if (u32at(t, frec) == tag4(107, 101, 114, 110)) {      // kern
+                let fo: i32 = fl + u16at(t, frec + 4);
+                let nl: i32 = u16at(t, fo + 2);
+                let q: i32 = 0;
+                while (q < nl) {
+                    kern_add(t, u16at(t, fo + 4 + q * 2));
+                    q = q + 1;
+                }
+            }
+        }
+        k = k + 1;
+    }
+}
+
+// Index of glyph `gid` in a Coverage table at `cov`, or -1.
+fn coverage_index(t: @borrows *Ttf, cov: i32, gid: i32) i32 {
+    let fmt: i32 = u16at(t, cov);
+    let n: i32 = u16at(t, cov + 2);
+    let lo: i32 = 0;
+    let hi: i32 = n - 1;
+    if (fmt == 1) {
+        while (lo <= hi) {
+            let mid: i32 = (lo + hi) / 2;
+            let v: i32 = u16at(t, cov + 4 + mid * 2);
+            if (v == gid) { return mid; }
+            if (v < gid) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return 0 - 1;
+    }
+    if (fmt == 2) {
+        while (lo <= hi) {
+            let mid: i32 = (lo + hi) / 2;
+            let r: i32 = cov + 4 + mid * 6;
+            let s0: i32 = u16at(t, r);
+            let e0: i32 = u16at(t, r + 2);
+            if (gid < s0) { hi = mid - 1; }
+            else if (gid > e0) { lo = mid + 1; }
+            else { return u16at(t, r + 4) + (gid - s0); }
+        }
+    }
+    return 0 - 1;
+}
+
+fn class_of(t: @borrows *Ttf, cd: i32, gid: i32) i32 {
+    let fmt: i32 = u16at(t, cd);
+    if (fmt == 1) {
+        let start: i32 = u16at(t, cd + 2);
+        let n: i32 = u16at(t, cd + 4);
+        if (gid >= start && gid < start + n) { return u16at(t, cd + 6 + (gid - start) * 2); }
+        return 0;
+    }
+    if (fmt == 2) {
+        let n: i32 = u16at(t, cd + 2);
+        let lo: i32 = 0;
+        let hi: i32 = n - 1;
+        while (lo <= hi) {
+            let mid: i32 = (lo + hi) / 2;
+            let r: i32 = cd + 4 + mid * 6;
+            let s0: i32 = u16at(t, r);
+            let e0: i32 = u16at(t, r + 2);
+            if (gid < s0) { hi = mid - 1; }
+            else if (gid > e0) { lo = mid + 1; }
+            else { return u16at(t, r + 4); }
+        }
+    }
+    return 0;
+}
+
+fn popcount16(v: i32) i32 {
+    let n: i32 = 0;
+    let b: i32 = 0;
+    while (b < 16) {
+        if (((v / pow2(b)) % 2) != 0) { n = n + 1; }
+        b = b + 1;
+    }
+    return n;
+}
+
+fn pow2(b: i32) i32 {
+    let r: i32 = 1;
+    let k: i32 = 0;
+    while (k < b) { r = r * 2; k = k + 1; }
+    return r;
+}
+
+// The xAdvance in the first value record (format `vf`) at `o`, 0 if the format
+// has none.
+fn value_xadv(t: @borrows *Ttf, o: i32, vf: i32) i32 {
+    if ((vf & 4) == 0) { return 0; }
+    let idx: i32 = popcount16(vf & 3);
+    return i16at(t, o + idx * 2);
+}
+
+// One PairPos subtable. Returns 1 when it applies (value in `out_kern` lane via
+// the packed result: value + 32768 + 65536, or 0 when it does not apply).
+fn pairpos_apply(t: @borrows *Ttf, s: i32, g1: i32, g2: i32) i32 {
+    let fmt: i32 = u16at(t, s);
+    let cov: i32 = s + u16at(t, s + 2);
+    let ci: i32 = coverage_index(t, cov, g1);
+    if (ci < 0) { return 0; }
+    let vf1: i32 = u16at(t, s + 4);
+    let vf2: i32 = u16at(t, s + 6);
+    let s1: i32 = popcount16(vf1) * 2;
+    let s2: i32 = popcount16(vf2) * 2;
+    if (fmt == 1) {
+        let ps: i32 = s + u16at(t, s + 10 + ci * 2);
+        let n: i32 = u16at(t, ps);
+        let rec: i32 = 2 + s1 + s2;
+        let lo: i32 = 0;
+        let hi: i32 = n - 1;
+        while (lo <= hi) {
+            let mid: i32 = (lo + hi) / 2;
+            let ro: i32 = ps + 2 + mid * rec;
+            let sec: i32 = u16at(t, ro);
+            if (sec == g2) { return 65536 + 32768 + value_xadv(t, ro + 2, vf1); }
+            if (sec < g2) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return 0;
+    }
+    if (fmt == 2) {
+        let cd1: i32 = s + u16at(t, s + 8);
+        let cd2: i32 = s + u16at(t, s + 10);
+        let n2: i32 = u16at(t, s + 14);
+        let c1: i32 = class_of(t, cd1, g1);
+        let c2: i32 = class_of(t, cd2, g2);
+        let ro: i32 = s + 16 + (c1 * n2 + c2) * (s1 + s2);
+        return 65536 + 32768 + value_xadv(t, ro, vf1);
+    }
+    return 0;
+}
+
+fn lookup_kern(t: @borrows *Ttf, li: i32, g1: i32, g2: i32) i32 {
+    let lo: i32 = t.*.klist + u16at(t, t.*.klist + 2 + li * 2);
+    let lt: i32 = u16at(t, lo);
+    let n: i32 = u16at(t, lo + 4);
+    let k: i32 = 0;
+    while (k < n) {
+        let s: i32 = lo + u16at(t, lo + 6 + k * 2);
+        let ty: i32 = lt;
+        if (lt == 9) {
+            ty = u16at(t, s + 2);
+            s = s + u32at(t, s + 4);
+        }
+        if (ty == 2) {
+            let r: i32 = pairpos_apply(t, s, g1, g2);
+            if (r != 0) { return r - 65536 - 32768; }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Kerning between glyph ids `g1` then `g2`, in font units (negative = closer).
+pub fn ttf_kern(t: @borrows *Ttf, g1: i32, g2: i32) i32 {
+    if (t.*.t_gpos < 0 || t.*.kn == 0 || g1 <= 0 || g2 <= 0) { return 0; }
+    let sum: i32 = 0;
+    let i: i32 = 0;
+    while (i < t.*.kn) {
+        sum = sum + lookup_kern(t, kern_get(t, i), g1, g2);
+        i = i + 1;
+    }
+    return sum;
+}

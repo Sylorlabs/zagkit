@@ -44,6 +44,8 @@ fn max_phases() i32 { return 4; }
 pub struct Atlas {
     data: @owned(_zag_free) *u8,
     met: @owned(_zag_free) *f64,
+    // count x count pair kerning in device px (GPOS 'kern'), row = left glyph.
+    kern: @owned(_zag_free) *f64,
     first: i32,
     count: i32,
     size: f64,        // logical px size as requested
@@ -74,6 +76,13 @@ pub fn scale(a: @borrows *Atlas) f64 { return a.*.scale; }
 // Subpixel phases baked per glyph (1, 2 or 4).
 pub fn phases(a: @borrows *Atlas) i32 { return a.*.nph; }
 pub fn is_ok(a: @borrows *Atlas) bool { return a.*.ok != 0; }
+// Kerning between two ASCII bytes in points (0 outside the atlas).
+pub fn kern_pts(a: @borrows *Atlas, c1: i32, c2: i32) f64 {
+    let g1: i32 = glyph_index(a, c1);
+    let g2: i32 = glyph_index(a, c2);
+    if (g1 < 0 || g2 < 0) { return 0.0; }
+    return a.*.kern[g1 * a.*.count + g2] / a.*.scale;
+}
 
 // The atlas bitmap, so the GPU executor can upload it once and blit from it.
 pub fn atlas_data(a: @borrows *Atlas) i64 { return a.*.data as i64; }
@@ -86,6 +95,7 @@ pub fn metric_lanes() i32 { return metric_stride(); }
 
 pub fn atlas_free(a: @consumes *Atlas) void {
     _zag_free(a.*.met as *i8);
+    _zag_free(a.*.kern as *i8);
     _zag_free(a.*.data as *i8);
 }
 
@@ -294,7 +304,7 @@ fn bake_cell(tt: @borrows_mut *ft.Ttf, nl: i32, ox: f64, px0: f64, py0: f64,
 
 // Measure, pack and rasterize every glyph; returns the phase count used.
 fn bake(tt: @borrows_mut *ft.Ttf, fs: f64, track: f64, first: i32, count: i32,
-        met: @borrows_mut *f64, data: @borrows_mut *u8) i32 {
+        met: @borrows_mut *f64, data: @borrows_mut *u8, kern: @borrows_mut *f64) i32 {
     let bb: *f64 = _zag_malloc(count * 4 * 8) as *f64;
     let gids: *i32 = _zag_malloc(count * 8) as *i32;
     let acc: *f64 = _zag_malloc((atlas_w() + 3) * atlas_h() * 8) as *f64;
@@ -327,6 +337,18 @@ fn bake(tt: @borrows_mut *ft.Ttf, fs: f64, track: f64, first: i32, count: i32,
         let adv: f64 = (ft.ttf_advance(tt, gid) as f64) * fs + track;
         met[gi * metric_stride()] = adv;
         gi = gi + 1;
+    }
+    // Pair kerning from GPOS, font units -> device px.
+    let ka: i32 = 0;
+    while (ka < count) {
+        let kb: i32 = 0;
+        while (kb < count) {
+            let g1: i32 = gids[ka];
+            let g2: i32 = gids[kb];
+            kern[ka * count + kb] = (ft.ttf_kern(tt, g1, g2) as f64) * fs;
+            kb = kb + 1;
+        }
+        ka = ka + 1;
     }
     // Choose the richest phase count that fits.
     let nph: i32 = 4;
@@ -376,6 +398,10 @@ pub fn atlas_new_scaled(family: @borrows []u8, px_size: f64, scale: f64) Atlas {
     let met: *f64 = _zag_malloc(nlanes * 8) as *f64;
     let i: i32 = 0;
     while (i < nlanes) { met[i] = 0.0; i = i + 1; }
+    // count*count f64 lanes: a multiple of 8 bytes, as the allocator needs.
+    let kern: *f64 = _zag_malloc(count * count * 8) as *f64;
+    i = 0;
+    while (i < count * count) { kern[i] = 0.0; i = i + 1; }
     let nbytes: i32 = atlas_w() * atlas_h();
     let data: *u8 = _zag_malloc(nbytes) as *u8;
     i = 0;
@@ -387,7 +413,7 @@ pub fn atlas_new_scaled(family: @borrows []u8, px_size: f64, scale: f64) Atlas {
     let descent_v: f64 = 0.0;
     let leading_v: f64 = 0.0;
 
-    let tt: ft.Ttf = ft.ttf_open_inter(ft.ttf_find_dir(), weight_for(family));
+    let tt: ft.Ttf = ft.ttf_open_inter(weight_for(family));
     if (ft.ttf_ok(&tt)) {
         ok = 1;
         let fs: f64 = dev / (ft.ttf_upem(&tt) as f64);
@@ -396,13 +422,14 @@ pub fn atlas_new_scaled(family: @borrows []u8, px_size: f64, scale: f64) Atlas {
         leading_v = (ft.ttf_line_gap(&tt) as f64) * fs;
         let track: f64 = tracking_for(dev) * dev;
 
-        nph = bake(&tt, fs, track, first, count, met, data);
+        nph = bake(&tt, fs, track, first, count, met, data, kern);
     }
     ft.ttf_free(&tt);
 
     return Atlas{
         .data = data,
         .met = met,
+        .kern = kern,
         .first = first,
         .count = count,
         .size = px_size,
@@ -422,14 +449,17 @@ pub fn atlas_new_scaled(family: @borrows []u8, px_size: f64, scale: f64) Atlas {
 // of the em, which keeps a stray byte from collapsing a line.
 pub fn width(a: @borrows *Atlas, s: @borrows []u8) f64 {
     let w: f64 = 0.0;
+    let prev: i32 = 0 - 1;
     let i: i32 = 0;
     while (i < s.len) {
         let gi: i32 = glyph_index(a, s[i] as i32);
         if (gi < 0) {
             w = w + a.*.size * a.*.scale * 0.33;
         } else {
+            if (prev >= 0) { w = w + a.*.kern[prev * a.*.count + gi]; }
             w = w + a.*.met[gi * metric_stride()];
         }
+        prev = gi;
         i = i + 1;
     }
     return w / a.*.scale;
@@ -453,10 +483,12 @@ pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
     let abase: i32 = a.*.slot * atlas_bytes_per_atlas();
     if (recording) { first = cmds.glyph_count(fb); }
     let pen: f64 = x * fs;
+    let prev: i32 = 0 - 1;
     let i: i32 = 0;
     while (i < s.len) {
         let gi: i32 = glyph_index(a, s[i] as i32);
         if (gi >= 0) {
+            if (prev >= 0) { pen = pen + a.*.kern[prev * a.*.count + gi]; }
             let ip: i32 = m.floor_d(pen) as i32;
             let ph: i32 = ((pen - (ip as f64)) * (nph as f64) + 0.5) as i32;
             if (ph >= nph) { ph = 0; ip = ip + 1; }
@@ -496,6 +528,7 @@ pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
         } else {
             pen = pen + a.*.size * a.*.scale * 0.33;
         }
+        prev = gi;
         i = i + 1;
     }
     if (recording) {
