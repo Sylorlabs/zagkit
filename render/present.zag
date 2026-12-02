@@ -1,0 +1,171 @@
+// render/present.zag — the GPU frame straight to a window, no readback.
+//
+// `gp.fbg_resolve_encode_rgba` resolves a frame on the GPU, encodes it into a
+// shared buffer, waits for the GPU, and the host then copies 12.7 MB (at 2x) and
+// builds a CGImage from it. This is its sibling for a window whose view carries
+// a CAMetalLayer (host/macos.zag `attach_metal`): the same recorded commands, then
+// one more kernel (render/metal/present.metal) that writes the layer's drawable,
+// `presentDrawable:` and commit — all in ONE command buffer, and nothing waited
+// on. The pixels never reach the CPU.
+//
+// PACING AND HAZARDS
+// ------------------
+// `nextDrawable` blocks until the display has released a drawable (the layer
+// has three, displaySync on), so a frame blocks on vsync and the loop runs at
+// the display's rate with no sleep. Because the commit is not waited on, the
+// GPU may still be running frame N while the host records N+1; the host buffers
+// the commands read (glyph list, parameter arena) are shared, so each frame
+// first waits for the previous command buffer. The frame-in-flight depth is one:
+// the CPU builds N+1 while the GPU draws N, and the drawable queue absorbs the
+// rest.
+
+@import("std:rt")
+@import("../host/metal.zag") as mtl
+@import("../render/hdr.zag") as hdr
+@import("../render/gpu.zag") as gp
+@import("../render/gpu_glass.zag") as gg
+@import("../render/metal/shader_src.zag") as ss
+
+pub struct Present {
+    pipe: mtl.Pipeline,
+    // (width, height) as two f32, bound as the kernel's `EG`.
+    par: mtl.Buffer,
+    layer: i64,
+    // The previous frame's command buffer, retained until it has completed.
+    prev: i64,
+    ok: i32,
+    presented: i32,
+    // Frames where no drawable arrived (window hidden, display asleep).
+    no_drawable: i32,
+}
+
+fn nil() *u8 { return null as *u8; }
+
+fn lib_obj(l: mtl.Lib) *u8 { return l.obj; }
+
+pub fn nil_present() Present {
+    return Present{ .pipe = mtl.Pipeline{ .obj = nil(), .ok = 0, .err = 0, .stage = 0 },
+                    .par = mtl.Buffer{ .obj = nil(), .data = nil(), .len = 0, .ok = 0 },
+                    .layer = 0, .prev = 0, .ok = 0, .presented = 0,
+                    .no_drawable = 0 };
+}
+
+// Compile the present kernel (compose.metal + present.metal as one source, so the
+// two share `tonemap`, `srgb`, `EG` and the dither) and size its parameters for
+// the GPU's current frame. `layer` is the window's CAMetalLayer. `ok` is 0 in the
+// result if anything failed; the caller then keeps the readback path.
+pub fn present_new(g: @borrows *gp.Gpu, layer: i64) Present {
+    if (layer == 0 || !gp.fbg_ready(g)) { return nil_present(); }
+    let dev: *u8 = g.*.dev.dev;
+    let cap: i32 = 98304;
+    let src: *u8 = _zag_malloc(cap) as *u8;
+    let n: i32 = 0;
+    let a: []u8 = ss.compose_msl();
+    let i: i32 = 0;
+    while (i < a.len) { src[n] = a[i]; n = n + 1; i = i + 1; }
+    src[n] = 10;
+    n = n + 1;
+    let b: []u8 = ss.present_msl();
+    i = 0;
+    while (i < b.len) { src[n] = b[i]; n = n + 1; i = i + 1; }
+    src[n] = 0;
+    n = n + 1;
+    let lib: mtl.Lib = mtl.lib_new_h(dev, src[0..n]);
+    _zag_free(src as *i8);
+    let pipe: mtl.Pipeline = mtl.Pipeline{ .obj = nil(), .ok = 0, .err = 0, .stage = 0 };
+    let nb: *u8 = _zag_malloc(32) as *u8;
+    if (mtl.lib_ok(&lib)) {
+        let nm: []u8 = "present_fbg";
+        let k: i32 = 0;
+        while (k < nm.len) { nb[k] = nm[k]; k = k + 1; }
+        nb[k] = 0;
+        let lo: *u8 = lib_obj(lib);
+        pipe = mtl.pipe_from_obj(dev, lo, nb[0..k + 1]);
+        mtl.lib_free(&lib);
+    }
+    _zag_free(nb as *i8);
+    if (!mtl.pipeline_ok(&pipe)) {
+        _zag_println("present: kernel did not compile");
+        return nil_present();
+    }
+    let par: mtl.Buffer = mtl.buffer_new_h(dev, 16);
+    if (!mtl.buffer_ok(&par)) {
+        mtl.pipeline_free(&pipe);
+        return nil_present();
+    }
+    let tmp: *u8 = _zag_malloc(16) as *u8;
+    gg.geo_params(tmp, gp.fbg_width(g), gp.fbg_height(g));
+    mtl.buffer_write_bytes(&par, tmp, 8);
+    _zag_free(tmp as *i8);
+    return Present{ .pipe = mtl.Pipeline{ .obj = pipe.obj, .ok = pipe.ok, .err = pipe.err, .stage = pipe.stage },
+                    .par = mtl.Buffer{ .obj = par.obj, .data = par.data, .len = par.len, .ok = par.ok },
+                    .layer = layer, .prev = 0, .ok = 1, .presented = 0,
+                    .no_drawable = 0 };
+}
+
+pub fn present_ok(p: @borrows *Present) bool { return p.*.ok != 0; }
+
+// Wait for the frame in flight, if any. Needed before the host rewrites a buffer
+// the GPU reads, and before teardown.
+pub fn present_idle(p: @borrows_mut *Present) void {
+    if (p.*.prev != 0) {
+        let _w: i32 = mtl.cmd_wait(p.*.prev);
+        mtl.cmd_release(p.*.prev);
+        p.*.prev = 0;
+    }
+}
+
+pub fn present_free(p: @borrows_mut *Present) void {
+    present_idle(p);
+    if (p.*.ok != 0) {
+        mtl.pipeline_free(&p.*.pipe);
+        mtl.buffer_free(&p.*.par);
+        p.*.ok = 0;
+    }
+}
+
+// Resolve the recorded frame and present it. Returns the command count on
+// success, 0 if the GPU cannot do it (the caller renders the frame another way),
+// and -1 if no drawable was available this time (nothing was presented).
+pub fn fbg_resolve_present(g: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
+                           p: @borrows_mut *Present) i32 {
+    if (p.*.ok == 0 || !gp.fbg_ready(g)) { return 0; }
+    // The previous frame must be done before its shared buffers are rewritten.
+    present_idle(p);
+    let sess: mtl.Session = mtl.session_begin(g.*.dev.queue);
+    if (!mtl.session_ok(&sess)) { return 0; }
+    // Blocks on the display: this is the frame pacing.
+    let drawable: *u8 = mtl.layer_next_drawable(p.*.layer as *u8);
+    let tex: *u8 = mtl.drawable_texture(drawable);
+    if (drawable == nil() || tex == nil()) {
+        mtl.session_abort(&sess);
+        p.*.no_drawable = p.*.no_drawable + 1;
+        return 0 - 1;
+    }
+    let n: i32 = gp.fbg_record(g, fb, &sess);
+    if (n <= 0) {
+        mtl.session_abort(&sess);
+        return 0;
+    }
+    let brc: i32 = mtl.session_bind_texture(&sess, tex, 0);
+    let rc: i32 = 1;
+    if (brc == 0) {
+        rc = mtl.session_dispatch_off(&sess, p.*.pipe.obj,
+                                      mtl.buffer_object(&g.*.fbg), 0,
+                                      mtl.buffer_object(&p.*.par), 0,
+                                      mtl.buffer_object(&p.*.par), 0,
+                                      0, 0, 3,
+                                      (gp.fbg_width(g) + 7) / 8,
+                                      (gp.fbg_height(g) + 7) / 8, 8, 8);
+    }
+    if (rc != 0) {
+        mtl.session_abort(&sess);
+        return 0;
+    }
+    p.*.prev = mtl.session_end_present(&sess, drawable);
+    p.*.presented = p.*.presented + 1;
+    return n;
+}
+
+pub fn presented(p: @borrows *Present) i32 { return p.*.presented; }
+pub fn no_drawable(p: @borrows *Present) i32 { return p.*.no_drawable; }

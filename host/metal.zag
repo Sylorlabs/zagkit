@@ -724,6 +724,76 @@ pub fn session_end(s: @borrows_mut *Session) i32 {
     return ok();
 }
 
+// ── presenting to a CAMetalLayer ───────────────────────────────────────────
+//
+// The last pass of a frame writes a drawable's texture instead of a buffer, and
+// the command buffer presents it. Nothing is waited on here: the caller keeps the
+// returned command buffer and waits for it before touching any buffer the GPU
+// may still be reading (see render/present.zag).
+
+// Next drawable of a CAMetalLayer. Blocks until the display has released one
+// (up to 1 s), which is what paces a frame. nil if none arrived.
+pub fn layer_next_drawable(layer: @borrows *u8) *u8 {
+    if (layer == nil()) { return nil(); }
+    return msg0(layer, sel("nextDrawable"));
+}
+
+pub fn drawable_texture(d: @borrows *u8) *u8 {
+    if (d == nil()) { return nil(); }
+    return msg0(d, sel("texture"));
+}
+
+// Bind a texture at `index` for the following dispatches.
+pub fn session_bind_texture(s: @borrows_mut *Session, tex: @borrows *u8, index: i32) i32 {
+    if (s.*.ok == 0 || tex == nil()) { return err_unavailable(); }
+    let _t: *u8 = send(s.*.enc, sel("setTexture:atIndex:"), tex,
+                       (index as i64) as *u8, nil(), nil(), nil(), nil());
+    return ok();
+}
+
+// Close the encoder, schedule the drawable's presentation and commit, without
+// waiting. Returns the command buffer handle, retained (release with
+// `cmd_release`), or 0.
+pub fn session_end_present(s: @borrows_mut *Session, drawable: @borrows *u8) i64 {
+    if (s.*.ok == 0) { return 0; }
+    let cmd: *u8 = s.*.cmd;
+    let _e: *u8 = msg0(s.*.enc, sel("endEncoding"));
+    if (drawable != nil()) {
+        let _p: *u8 = msg1(cmd, sel("presentDrawable:"), drawable);
+    }
+    let _r: *u8 = msg0(cmd, sel("retain"));
+    let _c: *u8 = msg0(cmd, sel("commit"));
+    pool_close(s.*.pool);
+    s.*.enc = nil();
+    s.*.cmd = nil();
+    s.*.pool = nil();
+    s.*.ok = 0;
+    return cmd as i64;
+}
+
+// Wait for a committed command buffer. Returns 0 if it completed normally.
+pub fn cmd_wait(h: i64) i32 {
+    if (h == 0) { return ok(); }
+    let cmd: *u8 = h as *u8;
+    let _w: *u8 = msg0(cmd, sel("waitUntilCompleted"));
+    let status: i64 = msg0(cmd, sel("status")) as i64;
+    if (status != 4) { return err_execution(); }
+    return ok();
+}
+
+pub fn cmd_release(h: i64) void { release(h as *u8); }
+
+// Abandon an open session without committing (the drawable never presents).
+pub fn session_abort(s: @borrows_mut *Session) void {
+    if (s.*.ok == 0) { return; }
+    let _e: *u8 = msg0(s.*.enc, sel("endEncoding"));
+    pool_close(s.*.pool);
+    s.*.enc = nil();
+    s.*.cmd = nil();
+    s.*.pool = nil();
+    s.*.ok = 0;
+}
+
 fn run_dispatch(queue: @borrows *u8, pipe: @borrows *u8,
                 b0: i64, b1: i64, b2: i64, b3: i64, bind_count: i32,
                 gx: i32, gy: i32, tx: i32, ty: i32) i32 {

@@ -48,6 +48,9 @@ extern fn objc_msgSend_f64x2(r: @borrows *u8, s: @borrows *u8,
                              a: f64, b: f64) *u8 @cabi;
 extern fn objc_msgSend_f64x4(r: @borrows *u8, s: @borrows *u8,
                              a: f64, b: f64, c: f64, d: f64) *u8 @cabi;
+extern fn objc_msgSend_f64(r: @borrows *u8, s: @borrows *u8, a: f64) *u8 @cabi;
+extern fn objc_msgSend_f32x3(r: @borrows *u8, s: @borrows *u8,
+                             a: f32, b: f32, c: f32) *u8 @cabi;
 extern fn CGColorSpaceCreateDeviceRGB() *u8 @cabi;
 extern fn CGBitmapContextCreate(data: *u8, w: i64, h: i64, bpc: i64, bpr: i64,
                                 cs: @borrows *u8, flags: u32) *u8 @cabi;
@@ -100,6 +103,9 @@ pub struct Window {
     win: *u8,
     view: *u8,
     layer: *u8,
+    // The CAMetalLayer when `attach_metal` succeeded, else nil. Frames then go
+    // straight from the GPU into its drawables and `ctx`/`px` are unused.
+    mlayer: *u8,
     ctx: *u8,
     px: *u8,
     w: i32,
@@ -331,7 +337,7 @@ pub fn open_scaled(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64,
     _zag_free(scratch as *i8);
     return Window{
         .names = names, .used = used, .app = app, .win = win, .view = view,
-        .layer = layer, .ctx = ctx, .px = px, .w = cw, .h = ch,
+        .layer = layer, .mlayer = nil(), .ctx = ctx, .px = px, .w = cw, .h = ch,
         .ox = sx, .oy = sy, .scale = 1, .sc = sc, .pw = pw, .ph = ph, .mx = 0.0, .my = 0.0,
         .down = 0, .prev_down = 0, .press = 0, .release = 0, .ok = okv,
     };
@@ -348,6 +354,75 @@ pub fn close(w: @consumes *Window) void {
         let _r: *u8 = msg0(w.*.ctx, sel_slot(w, 2, "release"));
     }
     _zag_free(w.*.names as *i8);
+}
+
+// ── direct GPU presentation ────────────────────────────────────────────────
+
+// Replace the bitmap path with a CAMetalLayer on the same MTLDevice the renderer
+// uses. The layer is a sublayer of the view's own layer, sized to the window in
+// points with `contentsScale` = the device scale, and a drawable of exactly
+// `pw` x `ph` pixels, so one framebuffer pixel is one device pixel.
+//
+//   pixelFormat      BGRA8Unorm (80): the kernel writes sRGB-encoded bytes
+//   framebufferOnly  NO: a compute kernel writes the texture
+//   maximumDrawableCount 3, displaySyncEnabled YES: `nextDrawable` blocks on the
+//                    display, which is the frame pacing
+//
+// Returns 0 on success; nonzero leaves the window on the bitmap path.
+pub fn attach_metal(w: @borrows_mut *Window, device: @borrows *u8) i32 {
+    if (w.*.ok != 0 || device == nil() || w.*.layer == nil()) { return 1; }
+    let mc: *u8 = cls("CAMetalLayer", w.*.names + 12288);
+    if (mc == nil()) { return 2; }
+    let ml: *u8 = msg0(mc, sel_slot(w, 40, "layer"));
+    if (ml == nil()) { return 3; }
+    let _d: *u8 = msg1(ml, sel_slot(w, 41, "setDevice:"), device);
+    let _pf: *u8 = msg1(ml, sel_slot(w, 42, "setPixelFormat:"), 80 as *u8);
+    let _fo: *u8 = msg1(ml, sel_slot(w, 43, "setFramebufferOnly:"), nil());
+    let _op: *u8 = msg1(ml, sel_slot(w, 44, "setOpaque:"), 1 as *u8);
+    let _dc: *u8 = msg1(ml, sel_slot(w, 45, "setMaximumDrawableCount:"), 3 as *u8);
+    let _ds: *u8 = msg1(ml, sel_slot(w, 46, "setDisplaySyncEnabled:"), 1 as *u8);
+    unsafe {
+        let _cs: *u8 = objc_msgSend_f64x2(ml, sel_slot(w, 47, "setContentsScale:"), w.*.sc, 0.0);
+        let _sz: *u8 = objc_msgSend_f64x2(ml, sel_slot(w, 48, "setDrawableSize:"),
+                                          w.*.pw as f64, w.*.ph as f64);
+        let _fr: *u8 = objc_msgSend_f64x4(ml, sel_slot(w, 49, "setFrame:"),
+                                          0.0, 0.0, w.*.w as f64, w.*.h as f64);
+    }
+    // ProMotion: ask for up to 120 Hz where the layer supports a frame rate
+    // range (a no-op on layers that do not).
+    let can: *u8 = msg1(ml, sel_slot(w, 50, "respondsToSelector:"),
+                        sel_slot(w, 51, "setPreferredFrameRateRange:"));
+    if ((can as i64 & 255) != 0) {
+        unsafe {
+            let _fr2: *u8 = objc_msgSend_f32x3(ml, sel_slot(w, 51, "setPreferredFrameRateRange:"),
+                                               60.0 as f32, 120.0 as f32, 120.0 as f32);
+        }
+        _zag_println("metal layer: preferredFrameRateRange 60-120 requested");
+    }
+    let _sub: *u8 = msg1(w.*.layer, sel_slot(w, 52, "addSublayer:"), ml);
+    w.*.mlayer = ml;
+    return 0;
+}
+
+// Take the CAMetalLayer off again (a later failure): the bitmap path shows through.
+pub fn detach_metal(w: @borrows_mut *Window) void {
+    if (w.*.mlayer == nil()) { return; }
+    let _r: *u8 = msg0(w.*.mlayer, sel_slot(w, 54, "removeFromSuperlayer"));
+    w.*.mlayer = nil();
+}
+
+pub fn metal_layer(w: @borrows *Window) i64 { return w.*.mlayer as i64; }
+pub fn metal_active(w: @borrows *Window) bool { return w.*.mlayer != nil(); }
+
+// Sleep without spinning a core: `+[NSThread sleepForTimeInterval:]`. Used when
+// there is nothing to draw, so an idle window costs almost no CPU.
+pub fn idle_ms(w: @borrows_mut *Window, ms: i32) void {
+    let c: *u8 = cls("NSThread", w.*.names + 12288);
+    if (c == nil()) { sleep_ms(ms); return; }
+    unsafe {
+        let _s: *u8 = objc_msgSend_f64(c, sel_slot(w, 53, "sleepForTimeInterval:"),
+                                       (ms as f64) * 0.001);
+    }
 }
 
 // ── presentation ───────────────────────────────────────────────────────────
@@ -468,9 +543,10 @@ pub fn verify(w: @borrows_mut *Window) i32 {
     let num: i64 = msg0(w.*.win, s_num) as i64;
     _zag_print("  isVisible="); print_i32(vis as i32);
     _zag_print(" windowNumber="); print_i32(num as i32);
-    _zag_print(" layerHasImage="); print_i32((contents != nil) as i32);
+    let has: bool = contents != nil || w.*.mlayer != nil();
+    _zag_print(" layerHasImage="); print_i32(has as i32);
     _zag_println("");
-    if (vis != 0 && contents != nil) { return 1; }
+    if (vis != 0 && has) { return 1; }
     return 0;
 }
 

@@ -21,8 +21,10 @@
 @import("../core/math.zag") as m
 @import("../render/hdr.zag") as hdr
 @import("../render/text.zag") as text
+@import("../ui/type.zag") as tp
 @import("../ui/kit.zag") as ui
 @import("../render/gpu.zag") as gp
+@import("../render/present.zag") as pres
 @import("../render/cmds.zag") as cmds
 @import("../render/draw.zag") as draw
 @import("../host/macos.zag") as host
@@ -60,9 +62,7 @@ fn main() i32 {
     let win: host.Window = host.open_scaled("Zagkit - Control Centre", w, h, 60.0, 60.0, want);
     let sc: f64 = host.scale(&win);
     // Atlases are baked at device pixels, so they need the scale.
-    let a_title: text.Atlas = text.atlas_new_scaled("SF Pro Display", 26.0, sc);
-    let a_body: text.Atlas = text.atlas_new_scaled("SF Pro Text", 15.0, sc);
-    let a_small: text.Atlas = text.atlas_new_scaled("SF Pro Text", 12.0, sc);
+    let ty: tp.Type = tp.type_new(sc);
     let pw: i32 = host.pixel_w(&win);
     let ph: i32 = host.pixel_h(&win);
 
@@ -93,19 +93,13 @@ fn main() i32 {
     // needs it, because the GPU path starts every frame from `bg_g`.
     let baked_cpu: i32 = 0;
     if (gpu_frame != 0) {
-        text.set_slot(&a_title, 0);
-        text.set_slot(&a_body, 1);
-        text.set_slot(&a_small, 2);
-        let a0: i32 = gp.atlas_upload(&gpu, 0, text.atlas_data(&a_title) as *u8);
-        let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
-        let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
-        if (a0 == 1 && a1 == 1 && a2 == 1) { atlases_ok = 1; }
+        atlases_ok = tp.type_upload(&gpu, &ty);
         if (atlases_ok == 1) {
             cmds.reset(&bg);
             cmds.glyph_reset(&bg);
             hdr.fb_set_record(&bg, 1);
             appui.wallpaper(&bg);
-            appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+            appui.window_chrome(&bg, &p, &ty);
             hdr.fb_set_record(&bg, 0);
             if (gp.fbg_bake(&gpu, &bg) == 0) { atlases_ok = 0; }
         }
@@ -118,9 +112,37 @@ fn main() i32 {
     if (gpu_frame == 0 || atlases_ok == 0) { _zag_print(" WARNING: CPU fallback"); }
     _zag_println("");
     _zag_print("window status="); print_i32(host.status(&win)); _zag_println("");
+
+    // Presentation path. argv[3] = 1 forces the old readback path (to compare);
+    // argv[4] = 1 redraws every iteration even when nothing changed (benchmark).
+    let force_rb: i32 = 0;
+    if (_zag_argc() > 3) { force_rb = _zag_str_to_i64(_zag_arg(3)) as i32; }
+    let always: i32 = 0;
+    if (_zag_argc() > 4) { always = _zag_str_to_i64(_zag_arg(4)) as i32; }
+    let pr: pres.Present = pres.nil_present();
+    let use_metal: i32 = 0;
+    if (gpu_frame == 1 && atlases_ok == 1 && force_rb == 0 && host.status(&win) == 0) {
+        if (host.attach_metal(&win, gpu.dev.dev) == 0) {
+            pr = pres.present_new(&gpu, host.metal_layer(&win));
+            if (pres.present_ok(&pr)) { use_metal = 1; } else { host.detach_metal(&win); }
+        }
+    }
+    if (use_metal == 1) {
+        _zag_println("present path: CAMetalLayer (GPU direct, no readback)");
+    } else {
+        _zag_println("present path: readback + CGImage (fallback)");
+    }
     let t_start: i64 = _zag_clock_monotonic_ms();
+    let t_last: i64 = t_start;
+    let t_change: i64 = t_start;
+    let max_dt: i32 = 0;
+    let iters: i32 = 0;
+    let skipped: i32 = 0;
+    let lmx: f64 = 0.0 - 1.0;
+    let lmy: f64 = 0.0 - 1.0;
+    let ldown: i32 = 0;
     let cpu_frames: i32 = 0;
-    let f: i32 = 0;
+    let nf: i32 = 0;
     let keep: i32 = 1;
     if (host.status(&win) != 0) {
         _zag_println("could not open a window");
@@ -128,40 +150,86 @@ fn main() i32 {
     }
     while (keep != 0) {
         keep = host.poll(&win);
+        iters = iters + 1;
+        let now: i64 = _zag_clock_monotonic_ms();
+        let idle: i32 = 0;
 
+        // Nothing to draw unless the pointer moved or a button changed, or a
+        // spring/flash set off by one is still settling (1.5 s after the last
+        // change). Otherwise idle without spinning and look again shortly.
+        let moved: i32 = 0;
+        if (host.mouse_x(&win) != lmx || host.mouse_y(&win) != lmy ||
+            host.mouse_down(&win) != ldown || host.mouse_press(&win) != 0 ||
+            host.mouse_release(&win) != 0) { moved = 1; }
+        if (moved == 1) { t_change = now; }
+        lmx = host.mouse_x(&win);
+        lmy = host.mouse_y(&win);
+        ldown = host.mouse_down(&win);
+        if (always == 0 && nf > 0 && moved == 0 && (now - t_change) > 1500) {
+            skipped = skipped + 1;
+            host.idle_ms(&win, 4);
+            if (frames > 0 && (now - t_start) > 12000) { keep = 0; }
+            idle = 1;
+        }
+        if (idle == 0) {
+
+        // Real elapsed time drives the springs, so motion is the same speed at
+        // 60 and 120 Hz.
+        let dtm: i64 = now - t_last;
+        if (dtm > max_dt as i64 && nf > 1) { max_dt = dtm as i32; }
+        let dts: f64 = (dtm as f64) * 0.001;
+        if (dts < 0.001) { dts = 0.001; }
+        if (dts > 0.05) { dts = 0.05; }
+        if (nf == 0) { dts = 0.0166667; }
+        t_last = now;
         ui.ctx_begin(&ctx, host.mouse_x(&win), host.mouse_y(&win),
                      host.mouse_down(&win), host.mouse_press(&win),
                      host.mouse_release(&win),
-                     (f as f64) * 0.0166667, 0.0166667);
+                     ((now - t_start) as f64) * 0.001, dts);
         let mx: f64 = host.mouse_x(&win);
         let my: f64 = host.mouse_y(&win);
         let on_gpu: i32 = 0;
+        let via_metal: i32 = 0;
         if (gpu_frame == 1 && atlases_ok == 1) {
             cmds.reset(&fb);
             cmds.glyph_reset(&fb);
             cmds.copy_bg(&fb);
             hdr.fb_set_record(&fb, 1);
-            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
             // The pointer is drawn where the host reports it, which is the same
             // place the widget layer just hit-tested against.
             if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
                 draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
             }
             hdr.fb_set_record(&fb, 0);
-            // Resolve and encode in one command buffer: one round trip to the
-            // GPU for the whole frame, and the encode writes the RGBA the layer
-            // takes, so nothing per-pixel happens on the host.
-            if (gp.fbg_resolve_encode_rgba(&gpu, &fb, rgba) > 0) { on_gpu = 1; }
+            if (use_metal == 1) {
+                // Resolve and present in one command buffer: the last kernel
+                // writes the layer's drawable, nothing is read back and nothing
+                // waits. The call blocks in nextDrawable, i.e. on vsync.
+                let rc: i32 = pres.fbg_resolve_present(&gpu, &fb, &pr);
+                if (rc != 0) { on_gpu = 1; via_metal = 1; }
+                if (rc == 0) {
+                    // The GPU path failed at run time: drop to the readback path.
+                    pres.present_free(&pr);
+                    host.detach_metal(&win);
+                    use_metal = 0;
+                    _zag_println("present path: CAMetalLayer failed, falling back to readback");
+                }
+            }
+            if (use_metal == 0 && via_metal == 0) {
+                // Resolve and encode in one command buffer, then copy out.
+                if (gp.fbg_resolve_encode_rgba(&gpu, &fb, rgba) > 0) { on_gpu = 1; }
+            }
         }
         if (on_gpu == 0) {
             cpu_frames = cpu_frames + 1;
             if (baked_cpu == 0) {
                 appui.wallpaper(&bg);
-                appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+                appui.window_chrome(&bg, &p, &ty);
                 baked_cpu = 1;
             }
             hdr.fb_copy(&fb, &bg);
-            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
             if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
                 draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
             }
@@ -170,28 +238,42 @@ fn main() i32 {
                 hdr.fb_to_rgb8_lut(&fb, buf, lut);
             }
         }
-        if (on_gpu != 0) {
+        if (on_gpu != 0 && via_metal == 1) {
+            // Already on screen (or queued for the next vsync).
+        } else if (on_gpu != 0) {
             host.present_rgba(&win, rgba);
         } else {
             host.present(&win, buf);
         }
 
-        // ~60 Hz. A real compositor would block on the display link.
-        host.sleep_ms(16);
+        // No sleep: on the CAMetalLayer path nextDrawable paces the loop to the
+        // display. The readback fallback has no such wait, so it keeps ~60 Hz.
+        if (use_metal == 0) { host.sleep_ms(16); }
 
-        f = f + 1;
-        if (frames > 0 && f >= frames) { keep = 0; }
+        nf = nf + 1;
+        if (frames > 0 && nf >= frames) { keep = 0; }
+        }
     }
+    if (use_metal == 1) { pres.present_idle(&pr); }
     let shown: i32 = host.verify(&win);
     let t_end: i64 = _zag_clock_monotonic_ms();
     let span: i32 = (t_end - t_start) as i32;
     _zag_print("presented="); print_i32(shown);
-    _zag_print(" frames="); print_i32(f);
+    _zag_print(" frames="); print_i32(nf);
     _zag_print(" ms="); print_i32(span);
     _zag_print(" cpu_frames="); print_i32(cpu_frames);
     _zag_print(" fps=");
-    if (span > 0) { print_i32((f * 1000) / span); } else { print_i32(0); }
+    if (span > 0) { print_i32((nf * 1000) / span); } else { print_i32(0); }
+    _zag_print(" ms_per_frame=");
+    if (nf > 0) { print_i32(span / nf); } else { print_i32(0); }
+    _zag_print(" (x1000/f: "); print_i32((span * 1000) / (nf + 1)); _zag_print(")");
+    _zag_print(" worst_ms="); print_i32(max_dt);
+    _zag_print(" skipped_idle="); print_i32(skipped);
+    _zag_print(" path=");
+    if (use_metal == 1) { _zag_print("metal"); } else { _zag_print("readback"); }
+    _zag_println("");
 
+    if (use_metal == 1) { pres.present_free(&pr); }
     host.close(&win);
     gp.close(&gpu);
     ui.ctx_free(&ctx);
@@ -201,8 +283,6 @@ fn main() i32 {
     _zag_free(lut as *i8);
     hdr.fb_free(&fb);
     hdr.fb_free(&bg);
-    text.atlas_free(&a_title);
-    text.atlas_free(&a_body);
-    text.atlas_free(&a_small);
+    tp.type_free(&ty);
     return 0;
 }

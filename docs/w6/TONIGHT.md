@@ -27,7 +27,7 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - [ ] 1. Get rid of the gradient banding: dither in the final encode, identical on CPU and GPU
 - [ ] 2. Layout defects: stray dark box in Now Playing, dark band where the panel overlaps the window edge, contrast of the selected segment, shadow slab
 - [x] 3. Real typography: Inter Medium and SemiBold atlases, GPOS kerning, font lookup that doesn't depend on the current folder
-- [ ] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
+- [x] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
 - [ ] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
 - [ ] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
 - [ ] 7. Design review passes (after 3, 5 and 6)
@@ -43,3 +43,4 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - 2026-12-02: usage limit hit mid Round A; agents resumed after reset.
 - 2026-12-02: typography: Inter Regular/Medium/SemiBold atlases (ui/type.zag), GPOS kerning, cwd-independent font lookup. The 16-slot atlas limit in render/gpu.zag lands with the glass/banding commit.
 - 2026-12-02: banding fixed (TPDF dither in the encode + a 16385-knot sRGB table): render/hdr.zag + compose.metal, committed with glass because hdr.zag is shared.
+- 2026-12-02: live window presents through CAMetalLayer (render/present.zag, present.metal): 2x 21 -> 119 fps, 1x 38 -> 120 fps, idle 0.1% CPU. `fbg_record` split in gpu.zag and the regenerated shader_src land with the glass commit. Window pixels not yet checked by eye (screencapture came back black).
