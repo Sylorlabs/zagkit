@@ -1,6 +1,7 @@
 @import("../std/rt.zag")
 @import("hex.zag")
 @import("raster.zag")
+@import("../core/alloc.zag") as al
 
 // ============================================================================
 //  font.zag — TrueType reader + text rasterizer (native, no FreeType).
@@ -233,8 +234,8 @@ struct Outline {
 }
 
 fn outline_new(cap: i32) *Outline {
-    let o: *Outline = (_zag_malloc(@sizeOf[Outline]()) as *Outline);
-    o.v = (_zag_malloc(cap * 8 + 64) as *f64);
+    let o: *Outline = (_zag_malloc(al.round8(@sizeOf[Outline]())) as *Outline);
+    o.v = (_zag_malloc(al.round8(cap * 8 + 64)) as *f64);
     o.n = 0;
     o.cap = cap;
     return o;
@@ -271,9 +272,9 @@ fn simple_glyph(f: *Face, g: i32, nc: i32, scale: f64, o: *Outline) void {
     if (npts > f.dcap) {
         _zag_free(f.dfx as *i8); _zag_free(f.dxs as *i8); _zag_free(f.dys as *i8);
         f.dcap = npts + 64;
-        f.dfx = (_zag_malloc(f.dcap) as *u8);
-        f.dxs = (_zag_malloc(f.dcap * 8 + 8) as *f64);
-        f.dys = (_zag_malloc(f.dcap * 8 + 8) as *f64);
+        f.dfx = (_zag_malloc(al.round8(f.dcap)) as *u8);
+        f.dxs = (_zag_malloc(al.round8(f.dcap * 8 + 8)) as *f64);
+        f.dys = (_zag_malloc(al.round8(f.dcap * 8 + 8)) as *f64);
     }
     let fx: *u8 = f.dfx;
     let p: i32 = flags_at;
@@ -503,11 +504,11 @@ struct GlyphScratch {
 }
 
 fn scratch_new(w: i32, edges: i32) *GlyphScratch {
-    let g: *GlyphScratch = (_zag_malloc(@sizeOf[GlyphScratch]()) as *GlyphScratch);
+    let g: *GlyphScratch = (_zag_malloc(al.round8(@sizeOf[GlyphScratch]())) as *GlyphScratch);
     g.cap = w;
-    g.xs = (_zag_malloc(edges * 8 + 64) as *f64);
-    g.ds = (_zag_malloc(edges * @sizeOf[i32]() + 64) as *i32);
-    g.acc = (_zag_malloc(w * @sizeOf[i32]() + 64) as *i32);
+    g.xs = (_zag_malloc(al.round8(edges * 8 + 64)) as *f64);
+    g.ds = (_zag_malloc(al.round8(edges * @sizeOf[i32]() + 64)) as *i32);
+    g.acc = (_zag_malloc(al.round8(w * @sizeOf[i32]() + 64)) as *i32);
     return g;
 }
 
@@ -801,16 +802,16 @@ struct GlyphCache {
 
 fn glyph_cache_new() *GlyphCache {
     let gc: *GlyphCache = (_zag_malloc(256) as *GlyphCache);
-    gc.slot = (_zag_malloc(GC_SLOTS * @sizeOf[i32]()) as *i32);
-    gc.gid = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.size = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.phase = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.mw = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.mh = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.mx0 = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.my0 = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.moff = (_zag_malloc(GC_ENTS * @sizeOf[i32]()) as *i32);
-    gc.arena = (_zag_malloc(GC_ARENA) as *u8);
+    gc.slot = (_zag_malloc(al.round8(GC_SLOTS * @sizeOf[i32]())) as *i32);
+    gc.gid = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.size = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.phase = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.mw = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.mh = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.mx0 = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.my0 = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.moff = (_zag_malloc(al.round8(GC_ENTS * @sizeOf[i32]())) as *i32);
+    gc.arena = (_zag_malloc(al.round8(GC_ARENA)) as *u8);
     gc.hits = 0;
     gc.misses = 0;
     gc.flushes = 0;

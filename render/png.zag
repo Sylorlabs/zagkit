@@ -16,6 +16,7 @@
 // opaque output.
 
 @import("std:rt")
+@import("../core/alloc.zag") as al
 
 // std:rt declares `_zag_write_file` with no parameter lifetime contract, which
 // edition 2027 rejects the moment a buffer reaches it. Re-declaring the same
@@ -142,7 +143,7 @@ pub fn write_rgb8(path: @borrows []u8, w: i32, h: i32, rgb: @borrows *u8) i32 {
     let raw_len: i32 = h * (1 + stride);
     let z_len: i32 = zlib_stored_len(raw_len);
     let total: i32 = 57 + z_len;
-    let mem: *u8 = _zag_malloc(total + raw_len) as *u8;
+    let mem: *u8 = _zag_malloc(al.round8(total + raw_len)) as *u8;
     let n: i32 = encode_rgb8(mem, w, h, rgb);
     let rc: i32 = 0 - 1;
     if (n > 0) { rc = _zag_write_file(path, mem[0..n]); }

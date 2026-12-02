@@ -21,6 +21,7 @@ extern fn _zag_str_free(s: []u8) void;
 @import("luts.zag")
 @import("hex.zag")
 @import("arena.zag")
+@import("../core/alloc.zag") as al
 
 struct Surface {
     px: *u8,          // RGB24
@@ -73,6 +74,13 @@ struct Surface {
     shT_cap: i32,
     shT_ok: i32,
     shT_r: i32, shT_b: i32, shT_a: i32,   // key: radius, blur, alpha_max
+    // second slot of a two-entry LRU: a two-layer shadow (ambient + key) asks for
+    // two different tables per box, which one slot rebuilt every time. The
+    // active table is always shT; a hit on shU swaps the two.
+    shU: *i32,
+    shU_cap: i32,
+    shU_ok: i32,
+    shU_r: i32, shU_b: i32, shU_a: i32,
     shD: *i32         // 16: Bayer dither values for the shadow
 }
 
@@ -85,14 +93,14 @@ fn surf_scratch(s: *Surface, which: i32, bytes: i32) *u8 {
         if (bytes > s.pcap) {
             if (s.pcap > 0) { _zag_free(s.pbuf as *i8); }
             s.pcap = bytes + bytes / 2;
-            s.pbuf = (_zag_malloc(s.pcap) as *u8);
+            s.pbuf = (_zag_malloc(al.round8(s.pcap)) as *u8);
         }
         return s.pbuf;
     }
     if (bytes > s.ccap) {
         if (s.ccap > 0) { _zag_free(s.cbuf as *i8); }
         s.ccap = bytes + bytes / 2;
-        s.cbuf = (_zag_malloc(s.ccap) as *u8);
+        s.cbuf = (_zag_malloc(al.round8(s.ccap)) as *u8);
     }
     return s.cbuf;
 }
@@ -181,7 +189,7 @@ fn raster_init(s: *Surface) void {
     // so 256 decode entries need 256*@sizeOf[i32]() bytes, not 256*4.
     // Under-allocating made the decode table alias the encode table, which
     // corrupted srgb[] above index 128 and overflowed the i32 blend math.
-    s.srgb = (_zag_malloc(256 * @sizeOf[i32]()) as *i32);
+    s.srgb = (_zag_malloc(al.round8(256 * @sizeOf[i32]())) as *i32);
     s.enc = (_zag_malloc(4096) as *u8);
     s.pcap = 0;
     s.ccap = 0;
@@ -192,7 +200,11 @@ fn raster_init(s: *Surface) void {
     s.shT = (_zag_malloc(8) as *i32);
     s.shT_cap = 1;
     s.shT_ok = 0;
-    s.shD = (_zag_malloc(16 * @sizeOf[i32]()) as *i32);
+    s.shU = (_zag_malloc(8) as *i32);
+    s.shU_cap = 1;
+    s.shU_ok = 0;
+    s.shU_r = 0; s.shU_b = 0; s.shU_a = 0;
+    s.shD = (_zag_malloc(al.round8(16 * @sizeOf[i32]())) as *i32);
     arena_init(&s.ar);
     s.pc_on = 0;
     s.pc_blend = 0; s.pc_blend_opaque = 0; s.pc_blend_alpha = 0;
@@ -543,7 +555,7 @@ const SH_KMAX: i32 = 262144;
 fn sh_table_build(s: *Surface, r: i32, blur: i32, alpha_max: i32, kcut: i32) void {
     if (s.shT_cap < kcut) {
         _zag_free(s.shT as *i8);
-        s.shT = (_zag_malloc(kcut * @sizeOf[i32]()) as *i32);
+        s.shT = (_zag_malloc(al.round8(kcut * @sizeOf[i32]())) as *i32);
         s.shT_cap = kcut;
     }
     let rad: f64 = r as f64;
@@ -567,6 +579,16 @@ fn sh_table_build(s: *Surface, r: i32, blur: i32, alpha_max: i32, kcut: i32) voi
     }
     s.shT_r = r; s.shT_b = blur; s.shT_a = alpha_max;
     s.shT_ok = 1;
+}
+
+// Exchange the active table (shT) with the spare (shU).
+fn sh_swap(s: *Surface) void {
+    let tp: *i32 = s.shT; s.shT = s.shU; s.shU = tp;
+    let tc: i32 = s.shT_cap; s.shT_cap = s.shU_cap; s.shU_cap = tc;
+    let to: i32 = s.shT_ok; s.shT_ok = s.shU_ok; s.shU_ok = to;
+    let tr: i32 = s.shT_r; s.shT_r = s.shU_r; s.shU_r = tr;
+    let tb: i32 = s.shT_b; s.shT_b = s.shU_b; s.shU_b = tb;
+    let ta: i32 = s.shT_a; s.shT_a = s.shU_a; s.shU_a = ta;
 }
 
 fn sh_blk_build(s: *Surface) void {
@@ -599,7 +621,14 @@ fn shadow_round_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32,
         return;
     }
     if (s.shT_ok == 0 || s.shT_r != r || s.shT_b != blur || s.shT_a != alpha_max) {
-        sh_table_build(s, r, blur, alpha_max, kcut);
+        if (s.shU_ok != 0 && s.shU_r == r && s.shU_b == blur && s.shU_a == alpha_max) {
+            sh_swap(s);
+        } else {
+            // miss in both: the active table becomes the spare (the old spare is
+            // the one evicted) and the new one is built into the active slot
+            sh_swap(s);
+            sh_table_build(s, r, blur, alpha_max, kcut);
+        }
     }
     if (s.shblk_ok == 0) { sh_blk_build(s); }
     let q: i32 = 0;
@@ -710,7 +739,7 @@ struct PathBuf {
 fn path_make(cap: i32) PathBuf {
     // one block for all four arrays: repeated same-size allocations can alias
     let plane: i32 = (cap + 8) * 8;
-    let mem: *u8 = (_zag_malloc(plane * 4 + 32) as *u8);
+    let mem: *u8 = (_zag_malloc(al.round8(plane * 4 + 32)) as *u8);
     let b: PathBuf = PathBuf{
         .ex0 = (mem as *f64),
         .ey0 = ((mem + plane) as *f64),

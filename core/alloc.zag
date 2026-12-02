@@ -1,0 +1,27 @@
+// core/alloc.zag — allocation that is safe on this backend.
+//
+// Use the `_zag_malloc(al.round8(n))` form (`@import("../core/alloc.zag") as al`):
+// it keeps `_zag_malloc` visible to the ownership checker, which a wrapper
+// (`zmalloc`) hides (an `@owned` resource field must be initialised from a
+// direct `_zag_malloc` call).
+//
+// KNOWN RUNTIME BUG: `_zag_malloc` with a size that is not a multiple of 8
+// corrupts the allocator's free list ("corrupt allocator free list"). Call
+// `zmalloc` wherever the size is computed (a length + 1, w * h * 3, ...): it
+// rounds up to a multiple of 8 (minimum 8) and is otherwise the same call, so
+// it is a drop-in for `_zag_malloc(n)`. Free the result with `_zag_free` as usual.
+//
+// It declares its own extern so both stacks (render/ui through std:rt, and
+// gfx/kit which declare externs by hand) can import it without pulling anything
+// else in.
+
+extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+
+pub fn round8(n: i32) i32 {
+    if (n < 8) { return 8; }
+    return ((n + 7) / 8) * 8;
+}
+
+pub fn zmalloc(n: i32) *i8 {
+    return _zag_malloc(round8(n));
+}

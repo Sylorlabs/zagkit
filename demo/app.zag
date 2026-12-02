@@ -24,6 +24,8 @@
 @import("../render/cmds.zag") as cmds
 @import("../render/png_gpu.zag") as gpng
 @import("centre.zag") as appui
+@import("../core/alloc.zag") as al
+@import("../core/alloc.zag") as al
 
 fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                 mx: f64, my: f64, down: i32) void {
@@ -125,9 +127,9 @@ fn main() i32 {
     _zag_free(capbuf as *i8);
     let ctx: ui.Ctx = ui.ctx_new();
     let pctbuf: *u8 = _zag_malloc(8) as *u8;
-    let buf: *u8 = _zag_malloc(pw * ph * 3) as *u8;
+    let buf: *u8 = _zag_malloc(al.round8(pw * ph * 3)) as *u8;
     let lut: *f64 = hdr.srgb_lut_new();
-    let pathbuf: *u8 = _zag_malloc(path_cap()) as *u8;
+    let pathbuf: *u8 = _zag_malloc(al.round8(path_cap())) as *u8;
     // The PNG encoder runs on the GPU too: the frame's RGB8 goes up once and the
     // whole stored-deflate stream, chunk framing and checksums are built there.
     let pngd: gpng.PngGpu = gpng.png_gpu_new(gpu.dev.dev, gpu.dev.queue, pw, ph);
@@ -172,9 +174,19 @@ fn main() i32 {
     let write_fail: i32 = 0;
     let cpu_frames: i32 = 0;
 
-    let f: i32 = f0;
+    // Every frame from the start of the script is simulated (input, springs, the
+    // theme morph, app state) with the same dt, so a sampled frame is identical
+    // whatever `step` is. Only the sampled frames (f0, f0+step, ...) are
+    // resolved, encoded and written. `frames` always starts at frame 0 so the
+    // springs are warm at f0.
+    let sim0: i32 = f0;
+    if (is_frames != 0) { sim0 = 0; }
+    let f: i32 = sim0;
     let n: i32 = f1;
+    let nsampled: i32 = 0;
     while (f < n) {
+        let sampled: i32 = 0;
+        if (f >= f0 && (f - f0) - ((f - f0) / step) * step == 0) { sampled = 1; }
         let prev_down: i32 = appui.script_down(f - 1);
         let now_down: i32 = appui.script_down(f);
         let press: i32 = 0;
@@ -183,13 +195,13 @@ fn main() i32 {
         if (now_down == 0 && prev_down == 1) { release = 1; }
         let mx: f64 = appui.script_x(f);
         let my: f64 = appui.script_y(f);
-        let dt: f64 = 0.0333 * (step as f64);
+        let dt: f64 = 0.0333;
         ui.ctx_begin(&ctx, mx, my, now_down, press, release, (f as f64) * dt, dt);
         // The appearance morph: step the theme, and when it moved re-bake the
         // static layer at the new value before this frame records over it.
         let tt: f64 = appui.theme_step(&ctx, &app);
         p = appui.pal_at(tt);
-        if (gpu_frame == 1 && atlases_ok == 1 && tt != baked_t) {
+        if (sampled == 1 && gpu_frame == 1 && atlases_ok == 1 && tt != baked_t) {
             cmds.reset(&bg);
             cmds.glyph_reset(&bg);
             hdr.fb_set_record(&bg, 1);
@@ -213,14 +225,25 @@ fn main() i32 {
             let t_rec1: i64 = _zag_clock_monotonic_ms();
             // Resolve and encode in one command buffer: one round trip to the
             // GPU for the whole frame.
-            let ncmd: i32 = gp.fbg_resolve_encode(&gpu, &fb, buf);
+            let ncmd: i32 = 1;
+            if (sampled == 1) { ncmd = gp.fbg_resolve_encode(&gpu, &fb, buf); }
             let t_res1: i64 = _zag_clock_monotonic_ms();
             rec_ms = rec_ms + (t_rec1 - t_rec0) as i32;
             res_ms = res_ms + (t_res1 - t_rec1) as i32;
             ncmds = ncmds + ncmd;
             if (ncmd > 0) { on_gpu = 1; }
         }
-        if (on_gpu == 0) {
+        if (on_gpu == 0 && sampled == 0) {
+            // Unsampled frame on the CPU path: advance the state only.
+            if (baked_cpu == 0 || baked_cpu_t != app.theme) {
+                appui.bake(&bg, app.theme, &ty);
+                baked_cpu = 1;
+                baked_cpu_t = app.theme;
+            }
+            hdr.fb_copy(&fb, &bg);
+            appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
+        }
+        if (on_gpu == 0 && sampled == 1) {
             // CPU fallback: the same draws, rasterized as before. The background
             // is baked here on first use if the GPU did not bake it.
             if (baked_cpu == 0 || baked_cpu_t != app.theme) {
@@ -236,6 +259,8 @@ fn main() i32 {
                 hdr.fb_to_rgb8_lut(&fb, buf, lut);
             }
         }
+        if (sampled == 1) {
+        nsampled = nsampled + 1;
         let wrote: i32 = 0 - 1;
         let t_png0: i64 = _zag_clock_monotonic_ms();
         if (gpng.png_gpu_ok(&pngd)) { png_ok = png_ok + 1; }
@@ -258,7 +283,8 @@ fn main() i32 {
         }
         if (on_gpu == 0) { cpu_frames = cpu_frames + 1; }
         png_ms = png_ms + (_zag_clock_monotonic_ms() - t_png0) as i32;
-        f = f + step;
+        }
+        f = f + 1;
     }
     let t1: i64 = _zag_clock_monotonic_ms();
     _zag_print("scale=");
@@ -276,7 +302,7 @@ fn main() i32 {
     _zag_print(" write_fail=");
     print_i32(write_fail);
     _zag_print(" frames=");
-    print_i32((n - f0 + step - 1) / step);
+    print_i32(nsampled);
     _zag_print(" ms=");
     print_i32((t1 - t0) as i32);
     // Where a frame's time goes, since it is all off the CPU now: recording the

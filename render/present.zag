@@ -25,6 +25,7 @@
 @import("../render/gpu.zag") as gp
 @import("../render/gpu_glass.zag") as gg
 @import("../render/metal/shader_src.zag") as ss
+@import("../core/alloc.zag") as al
 
 pub struct Present {
     pipe: mtl.Pipeline,
@@ -37,6 +38,10 @@ pub struct Present {
     presented: i32,
     // Frames where no drawable arrived (window hidden, display asleep).
     no_drawable: i32,
+    // Self-check: when `keep` is 1 the latest drawable is retained so its pixels
+    // can be read back after the frame completes (`present_snapshot_rgb`).
+    keep: i32,
+    kept: i64,
 }
 
 fn nil() *u8 { return null as *u8; }
@@ -47,7 +52,7 @@ pub fn nil_present() Present {
     return Present{ .pipe = mtl.Pipeline{ .obj = nil(), .ok = 0, .err = 0, .stage = 0 },
                     .par = mtl.Buffer{ .obj = nil(), .data = nil(), .len = 0, .ok = 0 },
                     .layer = 0, .prev = 0, .ok = 0, .presented = 0,
-                    .no_drawable = 0 };
+                    .no_drawable = 0, .keep = 0, .kept = 0 };
 }
 
 // Compile the present kernel (compose.metal + present.metal as one source, so the
@@ -58,7 +63,7 @@ pub fn present_new(g: @borrows *gp.Gpu, layer: i64) Present {
     if (layer == 0 || !gp.fbg_ready(g)) { return nil_present(); }
     let dev: *u8 = g.*.dev.dev;
     let cap: i32 = 98304;
-    let src: *u8 = _zag_malloc(cap) as *u8;
+    let src: *u8 = _zag_malloc(al.round8(cap)) as *u8;
     let n: i32 = 0;
     let a: []u8 = ss.compose_msl();
     let i: i32 = 0;
@@ -100,7 +105,7 @@ pub fn present_new(g: @borrows *gp.Gpu, layer: i64) Present {
     return Present{ .pipe = mtl.Pipeline{ .obj = pipe.obj, .ok = pipe.ok, .err = pipe.err, .stage = pipe.stage },
                     .par = mtl.Buffer{ .obj = par.obj, .data = par.data, .len = par.len, .ok = par.ok },
                     .layer = layer, .prev = 0, .ok = 1, .presented = 0,
-                    .no_drawable = 0 };
+                    .no_drawable = 0, .keep = 0, .kept = 0 };
 }
 
 pub fn present_ok(p: @borrows *Present) bool { return p.*.ok != 0; }
@@ -115,8 +120,36 @@ pub fn present_idle(p: @borrows_mut *Present) void {
     }
 }
 
+// Retain each presented drawable (releasing the previous one) so the last frame
+// can be read back. Off by default: it costs nothing but is only for self-checks.
+pub fn present_keep(p: @borrows_mut *Present, on: i32) void { p.*.keep = on; }
+
+// Read the last presented frame back as RGB8 (`rgb`, w*h*3) through `tmp`
+// (w*h*4 scratch). Waits for the frame first. Returns 0 on success.
+pub fn present_snapshot_rgb(p: @borrows_mut *Present, tmp: @borrows_mut *u8,
+                            rgb: @borrows_mut *u8, w: i32, h: i32) i32 {
+    present_idle(p);
+    if (p.*.kept == 0) { return 1; }
+    let tex: *u8 = mtl.drawable_texture(p.*.kept as *u8);
+    if (tex == nil()) { return 2; }
+    if (mtl.texture_read_bgra(tex, tmp, w, h) != 0) { return 3; }
+    let n: i32 = w * h;
+    let i: i32 = 0;
+    while (i < n) {
+        rgb[i * 3] = tmp[i * 4 + 2];
+        rgb[i * 3 + 1] = tmp[i * 4 + 1];
+        rgb[i * 3 + 2] = tmp[i * 4];
+        i = i + 1;
+    }
+    return 0;
+}
+
 pub fn present_free(p: @borrows_mut *Present) void {
     present_idle(p);
+    if (p.*.kept != 0) {
+        mtl.obj_release(p.*.kept as *u8);
+        p.*.kept = 0;
+    }
     if (p.*.ok != 0) {
         mtl.pipeline_free(&p.*.pipe);
         mtl.buffer_free(&p.*.par);
@@ -161,6 +194,11 @@ pub fn fbg_resolve_present(g: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
     if (rc != 0) {
         mtl.session_abort(&sess);
         return 0;
+    }
+    if (p.*.keep != 0) {
+        mtl.obj_retain(drawable);
+        if (p.*.kept != 0) { mtl.obj_release(p.*.kept as *u8); }
+        p.*.kept = drawable as i64;
     }
     p.*.prev = mtl.session_end_present(&sess, drawable);
     p.*.presented = p.*.presented + 1;

@@ -89,7 +89,14 @@ fn st_chip(ui: *Ui) Style {
 
 fn st_accent(ui: *Ui) Style {
     let kp: i32 = accent_keep(ui.th.accent, ui.th.accent_hover, ui.th.on_accent);
-    let s: Style = st_grad_v(accent_deep(ui.th.accent_hover, kp), accent_deep(ui.th.accent, kp), R_LG);
+    // The gradient's lightest point is the one `accent_keep` verified at 4.6:1
+    // (45% of the way from hover to base). The top edge used to start at the
+    // pure hover colour, lighter than that: its first row measured ~3.6:1
+    // against the label. Start the gradient at the verified point instead.
+    // (Dark labels, e.g. on gold, only gain from a lighter top, so those keep it.)
+    let hi: i32 = accent_deep(ui.th.accent_hover, kp);
+    if (lum1000(ui.th.on_accent) >= 500) { hi = mix(hi, accent_deep(ui.th.accent, kp), 450); }
+    let s: Style = st_grad_v(hi, accent_deep(ui.th.accent, kp), R_LG);
     s.shadow = ELEV_1;
     return s;
 }

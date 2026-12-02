@@ -8,6 +8,11 @@
 //     -framework CoreGraphics -framework CoreFoundation -framework QuartzCore \
 //     -o /tmp/zagkit_live
 //   /tmp/zagkit_live            # run it, from a terminal
+//   /tmp/zagkit_live 30 2 0 0 --snap /tmp/live.png
+//       # self-check: render 30 frames (every iteration, no pointer), read the
+//       # last presented drawable back (or the readback buffer) into a PNG, exit.
+//       # Compare it with `zagapp still` for the same scale. Window size is
+//       # fixed (the UI is a fixed-size layout), so there is no resize path.
 //
 // This is the frontend end to end: a real window, real typography, the real
 // widget kit, real mouse input, and the real glass material — every frame
@@ -27,8 +32,10 @@
 @import("../render/present.zag") as pres
 @import("../render/cmds.zag") as cmds
 @import("../render/draw.zag") as draw
+@import("../render/png.zag") as png
 @import("../host/macos.zag") as host
 @import("centre.zag") as appui
+@import("../core/alloc.zag") as al
 
 fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                 mx: f64, my: f64, down: i32) void {
@@ -80,10 +87,10 @@ fn main() i32 {
     _zag_free(capbuf as *i8);
     let ctx: ui.Ctx = ui.ctx_new();
     let pctbuf: *u8 = _zag_malloc(8) as *u8;
-    let buf: *u8 = _zag_malloc(pw * ph * 3) as *u8;
+    let buf: *u8 = _zag_malloc(al.round8(pw * ph * 3)) as *u8;
     // The GPU encodes RGBA8 straight into this, which is the bitmap context's own
     // layout, so presenting is a copy rather than a per-pixel expansion.
-    let rgba: *u8 = _zag_malloc(pw * ph * 4) as *u8;
+    let rgba: *u8 = _zag_malloc(al.round8(pw * ph * 4)) as *u8;
     let lut: *f64 = hdr.srgb_lut_new();
 
     // The GPU frame path: the framebuffer, its draw list and the text atlases
@@ -122,11 +129,23 @@ fn main() i32 {
     if (_zag_argc() > 3) { force_rb = _zag_str_to_i64(_zag_arg(3)) as i32; }
     let always: i32 = 0;
     if (_zag_argc() > 4) { always = _zag_str_to_i64(_zag_arg(4)) as i32; }
+    // --snap <png>: after the frame limit, save what was presented.
+    let snap_i: i32 = 0 - 1;
+    let ai: i32 = 1;
+    while (ai + 1 < _zag_argc()) {
+        if (_zag_strcmp(_zag_arg(ai), "--snap")) { snap_i = ai + 1; }
+        ai = ai + 1;
+    }
+    if (snap_i > 0) {
+        always = 1;
+        if (frames < 1) { frames = 30; }
+    }
     let pr: pres.Present = pres.nil_present();
     let use_metal: i32 = 0;
     if (gpu_frame == 1 && atlases_ok == 1 && force_rb == 0 && host.status(&win) == 0) {
         if (host.attach_metal(&win, gpu.dev.dev) == 0) {
             pr = pres.present_new(&gpu, host.metal_layer(&win));
+            if (snap_i > 0) { pres.present_keep(&pr, 1); }
             if (pres.present_ok(&pr)) { use_metal = 1; } else { host.detach_metal(&win); }
         }
     }
@@ -145,6 +164,7 @@ fn main() i32 {
     let lmy: f64 = 0.0 - 1.0;
     let ldown: i32 = 0;
     let cpu_frames: i32 = 0;
+    let last_rgba: i32 = 0;
     let nf: i32 = 0;
     let keep: i32 = 1;
     if (host.status(&win) != 0) {
@@ -216,7 +236,7 @@ fn main() i32 {
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
             // The pointer is drawn where the host reports it, which is the same
             // place the widget layer just hit-tested against.
-            if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+            if (snap_i < 0 && mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
                 draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
             }
             hdr.fb_set_record(&fb, 0);
@@ -236,7 +256,7 @@ fn main() i32 {
             }
             if (use_metal == 0 && via_metal == 0) {
                 // Resolve and encode in one command buffer, then copy out.
-                if (gp.fbg_resolve_encode_rgba(&gpu, &fb, rgba) > 0) { on_gpu = 1; }
+                if (gp.fbg_resolve_encode_rgba(&gpu, &fb, rgba) > 0) { on_gpu = 1; last_rgba = 1; }
             }
         }
         if (on_gpu == 0) {
@@ -248,7 +268,7 @@ fn main() i32 {
             }
             hdr.fb_copy(&fb, &bg);
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
-            if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+            if (snap_i < 0 && mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
                 draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
             }
             let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
@@ -273,6 +293,29 @@ fn main() i32 {
         }
     }
     if (use_metal == 1) { pres.present_idle(&pr); }
+    if (snap_i > 0) {
+        let got: i32 = 1;
+        if (use_metal == 1) {
+            got = pres.present_snapshot_rgb(&pr, rgba, buf, pw, ph);
+            if (got != 0) { _zag_print("snap: drawable readback failed rc="); print_i32(got); _zag_println(""); }
+        } else if (last_rgba == 1) {
+            // Readback path: the last frame is RGBA8 in `rgba`.
+            let npx: i32 = pw * ph;
+            let q: i32 = 0;
+            while (q < npx) {
+                buf[q * 3] = rgba[q * 4];
+                buf[q * 3 + 1] = rgba[q * 4 + 1];
+                buf[q * 3 + 2] = rgba[q * 4 + 2];
+                q = q + 1;
+            }
+            got = 0;
+        } else { got = 0; }
+        if (got == 0) {
+            let wr: i32 = png.write_rgb8(_zag_arg(snap_i), pw, ph, buf);
+            _zag_print("snap: wrote "); print_i32(pw); _zag_print("x"); print_i32(ph);
+            _zag_print(" rc="); print_i32(wr); _zag_println("");
+        }
+    }
     let shown: i32 = host.verify(&win);
     let t_end: i64 = _zag_clock_monotonic_ms();
     let span: i32 = (t_end - t_start) as i32;

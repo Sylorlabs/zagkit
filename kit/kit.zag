@@ -123,7 +123,7 @@ struct Ui {
 }
 
 fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
-    let ui: *Ui = (_zag_malloc(@sizeOf[Ui]() + 64) as *Ui);
+    let ui: *Ui = (_zag_malloc(al.round8(@sizeOf[Ui]() + 64)) as *Ui);
     ui.dev = dev;
     if (dev == DEV_SMALL) {
         ui.w = 320; ui.h = 568; ui.sc = 2;
@@ -143,28 +143,28 @@ fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
     ui.brand = -1; ui.brand_mono = "Z"; ui.sys_chrome = 0;
     ui.tab_n = 0;
     ui.tab_glass = 1;
-    ui.tab_lp = (_zag_malloc(8 * 8 + 64) as *i64);
-    ui.tab_ll = (_zag_malloc(4 * 8 + 64) as *i32);
-    ui.tab_ic = (_zag_malloc(4 * 8 + 64) as *i32);
-    ui.tab_png = (_zag_malloc(4 * 8 + 64) as *i32);
-    ui.tab_arg = (_zag_malloc(4 * 8 + 64) as *i32);
+    ui.tab_lp = (_zag_malloc(al.round8(8 * 8 + 64)) as *i64);
+    ui.tab_ll = (_zag_malloc(al.round8(4 * 8 + 64)) as *i32);
+    ui.tab_ic = (_zag_malloc(al.round8(4 * 8 + 64)) as *i32);
+    ui.tab_png = (_zag_malloc(al.round8(4 * 8 + 64)) as *i32);
+    ui.tab_arg = (_zag_malloc(al.round8(4 * 8 + 64)) as *i32);
     ui.bp = bp_class(ui.w - ui.safe_l - ui.safe_r, 100);
     ui.rail = uses_rail(ui.w, ui.h);
-    let s: *Surface = (_zag_malloc(@sizeOf[Surface]() + 64) as *Surface);
+    let s: *Surface = (_zag_malloc(al.round8(@sizeOf[Surface]() + 64)) as *Surface);
     s.w = ui.w * ui.sc; s.h = ui.h * ui.sc;
-    s.px = (_zag_malloc(s.w * s.h * 3 + 64) as *u8);
+    s.px = (_zag_malloc(al.round8(s.w * s.h * 3 + 64)) as *u8);
     raster_init(s);
     ui.s = s;
     ui.hcap = 256;
-    ui.hits = (_zag_malloc(@sizeOf[Hit]() * ui.hcap + 64) as *Hit);
+    ui.hits = (_zag_malloc(al.round8(@sizeOf[Hit]() * ui.hcap + 64)) as *Hit);
     ui.nhit = 0; ui.rec = 1; ui.hdrop = 0;
     ui.ox = 0; ui.kb = 0; ui.embed = 0; ui.audit = 1; ui.ov = 0;
     ui.pressed_id = -1;
     ui.ic_cs = 1.0; ui.ic_sn = 0.0; ui.ic_a = 255;
     ui.t = 0.0; ui.anim = 0;
-    ui.pt = (_zag_malloc(8 * 512 + 64) as *f64); ui.npt = 0;
-    ui.ln = (_zag_malloc(@sizeOf[i32]() * 1024 + 64) as *i32); ui.nln = 0;
-    ui.svx = (_zag_malloc(@sizeOf[i32]() * 16 * 5 + 64) as *i32);
+    ui.pt = (_zag_malloc(al.round8(8 * 512 + 64)) as *f64); ui.npt = 0;
+    ui.ln = (_zag_malloc(al.round8(@sizeOf[i32]() * 1024 + 64)) as *i32); ui.nln = 0;
+    ui.svx = (_zag_malloc(al.round8(@sizeOf[i32]() * 16 * 5 + 64)) as *i32);
     ui.svy = ui.svx + 16; ui.svw = ui.svx + 32; ui.svh = ui.svx + 48; ui.svk = ui.svx + 64;
     ui.nsv = 0; ui.v_on = 0; ui.vy0 = -100000; ui.vy1 = 100000;
     ui.vitems = 0; ui.vdrawn = 0; ui.vskip = 0;
@@ -620,7 +620,7 @@ fn wrap_maxw(ui: *Ui, f: *Face, str: []u8, size: i32) f64 {
 }
 
 fn upper(str: []u8) []u8 {
-    let p: *u8 = (_zag_malloc(str.len + 8) as *u8);
+    let p: *u8 = (_zag_malloc(al.round8(str.len + 8)) as *u8);
     let i: i32 = 0;
     while (i < str.len) {
         let c: i32 = str[i] as i32;
@@ -1058,7 +1058,7 @@ fn k_tabbar(ui: *Ui, sel: i32, badge_tab: i32) i32 {
         while (i < ui.tab_n) {
             if (ui.tab_arg[i] == sel) {
                 let px: i32 = x0 + i * iw + 2;
-                k_backdrop(ui, px, cy0 + 4, iw - 4, ch - 8, (ch - 8) / 2, ui.th.text1, 34);
+                k_backdrop_ex(ui, px, cy0 + 4, iw - 4, ch - 8, (ch - 8) / 2, ui.th.text1, 34, 0);
             }
             i = i + 1;
         }
@@ -1300,7 +1300,7 @@ fn row_new(title: []u8, sub: []u8, id: i32, act: i32, arg: i32) Row {
     return r;
 }
 
-fn rows_new(n: i32) *Row { return (_zag_malloc(@sizeOf[Row]() * n + 64) as *Row); }
+fn rows_new(n: i32) *Row { return (_zag_malloc(al.round8(@sizeOf[Row]() * n + 64)) as *Row); }
 
 fn row_h(r: *Row) i32 {
     let h: i32 = 48;
@@ -1717,7 +1717,7 @@ fn k_composer_ids(ui: *Ui, x: i32, y: i32, w: i32, value: []u8, placeholder: []u
 // ============================================================== fonts ==
 struct Faces { r: Face, m: Face, b: Face, mono: Face, has_mono: i32 }
 
-fn faces_new() *Faces { return (_zag_malloc(@sizeOf[Faces]() + 64) as *Faces); }
+fn faces_new() *Faces { return (_zag_malloc(al.round8(@sizeOf[Faces]() + 64)) as *Faces); }
 
 // Inter lives in zagnative/fonts; accept running from mobile/, mobile/tests
 // (via ../), zagnative/ or the repo root. Returns 0 when not found.
@@ -1770,6 +1770,7 @@ fn try_mono(fc: *Faces, path: []u8) i32 {
 fn ui_for(fc: *Faces, dev: i32) *Ui { return ui_new(dev, theme_graphite(), fc); }
 
 @import("style.zag")
+@import("../core/alloc.zag") as al
 
 // segmented control whose segments send `act` with arg = segment index
 // (k_segmented sends ACT_SEGMENT and leaves routing to the id range)

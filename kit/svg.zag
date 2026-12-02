@@ -108,6 +108,7 @@ struct SvCtx {
 }
 
 // ------------------------------------------------------------------ math --
+@import("../core/alloc.zag") as al
 fn sv_absf(v: f64) f64 { if (v < 0.0) { return -v; } return v; }
 fn sv_minf(a: f64, b: f64) f64 { if (a < b) { return a; } return b; }
 fn sv_maxf(a: f64, b: f64) f64 { if (a > b) { return a; } return b; }
@@ -167,11 +168,11 @@ fn sv_mmul(p: SvM, q: SvM) SvM {
 }
 
 // ------------------------------------------------------------- context --
-fn sv_ai(n: i32) *i32 { return (_zag_malloc(n * @sizeOf[i32]() + 64) as *i32); }
-fn sv_af(n: i32) *f64 { return (_zag_malloc(n * @sizeOf[f64]() + 64) as *f64); }
+fn sv_ai(n: i32) *i32 { return (_zag_malloc(al.round8(n * @sizeOf[i32]() + 64)) as *i32); }
+fn sv_af(n: i32) *f64 { return (_zag_malloc(al.round8(n * @sizeOf[f64]() + 64)) as *f64); }
 
 fn sv_new(bytes: []u8) *SvCtx {
-    let c: *SvCtx = (_zag_malloc(@sizeOf[SvCtx]() + 64) as *SvCtx);
+    let c: *SvCtx = (_zag_malloc(al.round8(@sizeOf[SvCtx]() + 64)) as *SvCtx);
     c.src = bytes; c.n = bytes.len;
     c.w = 0; c.h = 0;
     c.vbx = 0.0; c.vby = 0.0; c.vbw = 0.0; c.vbh = 0.0;
@@ -179,9 +180,9 @@ fn sv_new(bytes: []u8) *SvCtx {
     c.acc = 0 as *f64;
     c.na = 0;
     c.ans = sv_ai(SV_MAXA); c.ane = sv_ai(SV_MAXA); c.avs = sv_ai(SV_MAXA); c.ave = sv_ai(SV_MAXA);
-    c.st = (_zag_malloc(@sizeOf[SvSt]() * (SV_MAXD + 2) + 64) as *SvSt);
+    c.st = (_zag_malloc(al.round8(@sizeOf[SvSt]() * (SV_MAXD + 2) + 64)) as *SvSt);
     c.d = 0;
-    c.gr = (_zag_malloc(@sizeOf[SvGr]() * SV_MAXG + 64) as *SvGr);
+    c.gr = (_zag_malloc(al.round8(@sizeOf[SvGr]() * SV_MAXG + 64)) as *SvGr);
     c.ng = 0; c.cur_g = -1; c.gdep = -1;
     c.so = sv_af(SV_MAXS); c.sr = sv_af(SV_MAXS); c.sgc = sv_af(SV_MAXS);
     c.sb = sv_af(SV_MAXS); c.sa = sv_af(SV_MAXS); c.nst = 0;
@@ -1490,7 +1491,7 @@ fn svg_decode(bytes: []u8, size_px: i32) PngImg {
     c.cov = sv_af(c.w + 4);
     sv_walk(c, 2, size_px);
     if (c.err != 0) { let m2: []u8 = c.msg; let e2: i32 = c.err; sv_free(c); return svg_fail(e2, m2); }
-    let px: *u8 = (_zag_malloc(np * 4 + 64) as *u8);
+    let px: *u8 = (_zag_malloc(al.round8(np * 4 + 64)) as *u8);
     k = 0;
     while (k < np) {
         let o: i32 = k * 4;

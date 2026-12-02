@@ -21,6 +21,7 @@
 // ============================================================================
 
 // ---------------------------------------------------------------- clock ----
+@import("../core/alloc.zag") as al
 fn fx_frac(v: f64) f64 {
     let i: i64 = v as i64;
     let f: f64 = v - (i as f64);
@@ -399,7 +400,7 @@ fn k_dots(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32) void {
 // region), the same kernel shape as render/hdr.zag fb_blur. Weights are
 // normalised so a flat area stays exactly flat.
 fn fx_gauss_w(sigma: f64, r: i32) *f64 {
-    let wt: *f64 = _zag_malloc((r + 1) * 8) as *f64;
+    let wt: *f64 = _zag_malloc(al.round8((r + 1) * 8)) as *f64;
     let a: f64 = fx_exp_neg(0.5 / (sigma * sigma));
     let w: f64 = 1.0;
     let g: f64 = a;
@@ -512,6 +513,14 @@ fn fx_samp(b: *u8, sw: i32, x0: i32, y0: i32, x1: i32, y1: i32, fx: f64, fy: f64
 }
 
 fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, alpha: i32) void {
+    k_backdrop_ex(ui, x, y, w, h, radius, tint, alpha, 1);
+}
+
+// `shadow` 0 omits the drop shadow: glass that sits on other glass (the tab
+// bar's selected pill on its capsule) must not cast onto it, where the shadow
+// shows as a smudge on the capsule.
+fn k_backdrop_ex(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, alpha: i32,
+                 shadow: i32) void {
     let s: *Surface = ui.s;
     let x0: i32 = imax(imax(0, s.clx0), dx(ui, x)); let x1: i32 = imin(imin(s.w, s.clx1), dx(ui, x + w));
     let y0: i32 = imax(imax(0, s.cly0), dv(ui, y)); let y1: i32 = imin(imin(s.h, s.cly1), dv(ui, y + h));
@@ -548,8 +557,10 @@ fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, a
     // a soft, wide shadow lifts the sheet off the content (drawn after the
     // blur was taken, so the glass itself never shows its own shadow)
     let srr: i32 = imin(radius, imin(w, h) / 2);
-    k_shadow(ui, x + 4, y + 6, w - 8, h - 8, imax(0, srr - 4), 18, 8, imin(255, (ui.th.shadow_a * 3) / 4));
-    k_shadow(ui, x, y, w, h, srr, 2, 1, imin(255, ui.th.shadow_a / 2));
+    if (shadow != 0) {
+        k_shadow(ui, x + 4, y + 6, w - 8, h - 8, imax(0, srr - 4), 18, 8, imin(255, (ui.th.shadow_a * 3) / 4));
+        k_shadow(ui, x, y, w, h, srr, 2, 1, imin(255, ui.th.shadow_a / 2));
+    }
 
     // Shape, in device pixels.
     let fx0: f64 = dxf(ui, x as f64);

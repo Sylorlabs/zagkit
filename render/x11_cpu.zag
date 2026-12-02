@@ -26,6 +26,7 @@
 // all bulk storage is a malloc'd `*T` plus a length.
 
 @import("rt.zag")
+@import("../core/alloc.zag") as al
 
 // ── color ────────────────────────────────────────────────────────────────────
 // Packed straight-alpha RGBA8: 0xRRGGBBAA. The canvas itself is opaque; every
@@ -164,10 +165,10 @@ fn canvas_new(w: i32, h: i32) Canvas {
     let hi: i32 = h;
     if (wi < 1) { wi = 1; }
     if (hi < 1) { hi = 1; }
-    let px: *i8 = _zag_malloc(wi * hi * 4);
-    let ll: *i8 = _zag_malloc(256 * 2);
+    let px: *i8 = _zag_malloc(al.round8(wi * hi * 4));
+    let ll: *i8 = _zag_malloc(al.round8(256 * 2));
     let le: *i8 = _zag_malloc(65536);
-    let cl: *i8 = _zag_malloc(CLIP_MAX * 4 * 4);
+    let cl: *i8 = _zag_malloc(al.round8(CLIP_MAX * 4 * 4));
     let cv: Canvas = Canvas{
         .px = px as *u8,
         .lut_lin = ll as *u16,
@@ -429,10 +430,10 @@ fn atlas_new(aw: i32, ah: i32, cap: i32) GlyphAtlas {
     let c: i32 = cap;
     if (c < 1) { c = 1; }
     let a: GlyphAtlas = GlyphAtlas{
-        .cov = _zag_malloc(aw * ah) as *u8,
+        .cov = _zag_malloc(al.round8(aw * ah)) as *u8,
         .aw = aw,
         .ah = ah,
-        .gl = _zag_malloc(c * @sizeOf[Glyph]()) as *Glyph,
+        .gl = _zag_malloc(al.round8(c * @sizeOf[Glyph]())) as *Glyph,
         .n = 0,
         .cap = c,
     };
@@ -528,7 +529,7 @@ struct CmdList {
 fn cmdlist_new(cap: i32) CmdList {
     let c: i32 = cap;
     if (c < 1) { c = 1; }
-    return CmdList{ .cmds = _zag_malloc(c * @sizeOf[DrawCmd]()) as *DrawCmd, .len = 0, .cap = c };
+    return CmdList{ .cmds = _zag_malloc(al.round8(c * @sizeOf[DrawCmd]())) as *DrawCmd, .len = 0, .cap = c };
 }
 
 fn cmdlist_free(cl: @consumes *CmdList) void {

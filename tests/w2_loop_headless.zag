@@ -19,6 +19,7 @@
 
 @import("../core/event.zag") as ev
 @import("../core/loop.zag") as lp
+@import("../core/alloc.zag") as al
 
 fn now_advance_ns() i64 { return 1000000; }   // 1 ms per host call, synthetic
 fn script_frames() i32 { return 7; }
@@ -361,7 +362,7 @@ fn main() i32 {
     // Caller-owned buffers: the loop must not allocate a single byte.
     let log: []i32 = (_zag_malloc(log_capacity() * 8) as *i32)[0..log_capacity()];
     let events: []ev.Event = (_zag_malloc(event_slots() * 128) as *ev.Event)[0..event_slots()];
-    let pixels: []u8 = (_zag_malloc(resized_w() * resized_h() * 4) as *u8)[0..(resized_w() * resized_h() * 4)];
+    let pixels: []u8 = (_zag_malloc(al.round8(resized_w() * resized_h() * 4)) as *u8)[0..(resized_w() * resized_h() * 4)];
 
     let w: Witness = Witness{
         .clock_ns = 0, .script_frame = 0, .emitted = 0, .close_calls = 0,

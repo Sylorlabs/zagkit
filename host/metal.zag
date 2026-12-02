@@ -771,6 +771,37 @@ pub fn session_end_present(s: @borrows_mut *Session, drawable: @borrows *u8) i64
     return cmd as i64;
 }
 
+// ── reading a drawable back (self-check only) ─────────────────────────────
+
+// MTLRegion: origin then size, six NSUInteger. Larger than 16 bytes, so it is
+// passed by pointer (see the header, point 3).
+pub struct Region {
+    ox: i64,
+    oy: i64,
+    oz: i64,
+    w: i64,
+    h: i64,
+    d: i64,
+}
+
+pub fn obj_retain(o: @borrows *u8) void {
+    if (o == nil()) { return; }
+    let _r: *u8 = msg0(o, sel("retain"));
+}
+
+pub fn obj_release(o: @borrows *u8) void { release(o); }
+
+// Copy a w x h BGRA8 texture (CPU-visible: framebufferOnly NO, shared storage)
+// into `dst`, 4 bytes per pixel, rows tightly packed. Returns 0 on success.
+pub fn texture_read_bgra(tex: @borrows *u8, dst: @borrows_mut *u8, w: i32, h: i32) i32 {
+    if (tex == nil() || dst == nil()) { return err_argument(); }
+    let r: Region = Region{ .ox = 0, .oy = 0, .oz = 0, .w = w as i64, .h = h as i64, .d = 1 };
+    let _g: *u8 = send(tex, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                       dst as *u8, ((w * 4) as i64) as *u8, (&r) as *u8,
+                       (0 as i64) as *u8, nil(), nil());
+    return ok();
+}
+
 // Wait for a committed command buffer. Returns 0 if it completed normally.
 pub fn cmd_wait(h: i64) i32 {
     if (h == 0) { return ok(); }

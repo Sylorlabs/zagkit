@@ -34,6 +34,7 @@
 //  Arena in Surface, which means every raster entry point already has one.
 // ============================================================================
 
+@import("../core/alloc.zag") as al
 extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
 
 // Standard block size: every per-primitive buffer in the renderer is well under
@@ -99,7 +100,7 @@ fn reg_grow(a: *Arena) void {
     // the chain), then abandoned.
     let want: i32 = ARENA_REGFIRST;
     if (a.regcap > 0) { want = a.regcap * 2; }
-    let nreg: *u8 = (_zag_malloc(want * ARENA_SLOT + 32) as *u8);
+    let nreg: *u8 = (_zag_malloc(al.round8(want * ARENA_SLOT + 32)) as *u8);
     let i: i32 = 0;
     while (i < a.regn) {
         let src: *i64 = (slot_at(a, i) as *i64);
@@ -117,7 +118,7 @@ fn blk_chain(a: *Arena, need: i64) void {
     if (a.regn >= a.regcap) { reg_grow(a); }
     let cap: i64 = (ARENA_BLOCK as i64);
     if (need > cap) { cap = need; }
-    let base: *u8 = (_zag_malloc(cap as i32) as *u8);
+    let base: *u8 = (_zag_malloc(al.round8(cap as i32)) as *u8);
     blk_put(a, a.regn, base, cap);
     a.regn = a.regn + 1;
     a.nblocks = a.nblocks + 1;

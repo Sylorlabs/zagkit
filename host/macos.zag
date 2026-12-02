@@ -188,7 +188,7 @@ fn send(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8, a3: @borrows *u8,
 
 // ── opening ────────────────────────────────────────────────────────────────
 
-// Open a titled, resizable window of `cw` x `ch` pixels at screen (`sx`, `sy`),
+// Open a titled, fixed-size window of `cw` x `ch` pixels at screen (`sx`, `sy`),
 // and present RGB8 frames into it.
 //
 // The `@resource` shape means this builds exactly one `Window` value and moves
@@ -272,10 +272,16 @@ pub fn open_scaled(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64,
             _sz = objc_msgSend_f64x2(win, s_size, cw as f64, ch as f64);
             _og = objc_msgSend_f64x2(win, s_orig, sx, sy);
         }
-        // titled | closable | miniaturizable | resizable
+        // titled | closable | miniaturizable, and deliberately NOT resizable: the
+        // UI is laid out at a fixed size in points and the drawable / bitmap is
+        // sized once to match (one framebuffer pixel per device pixel), so a
+        // resizable window would stretch or letterbox it. Following a resize
+        // needs the GPU framebuffer, the staging buffers and the present
+        // kernel's parameters rebuilt; until then the window says so by not
+        // offering the resize handle.
         let s_mask: *u8 = name_sel(names, used, "setStyleMask:");
         used = used + "setStyleMask:".len + 1;
-        let _mk: *u8 = send(win, s_mask, 15 as *u8, nil(), nil(), nil(), nil(), nil());
+        let _mk: *u8 = send(win, s_mask, 7 as *u8, nil(), nil(), nil(), nil(), nil());
         let s_rel: *u8 = name_sel(names, used, "setReleasedWhenClosed:");
         used = used + "setReleasedWhenClosed:".len + 1;
         let _rl: *u8 = send(win, s_rel, 0 as *u8, nil(), nil(), nil(), nil(), nil());
@@ -388,17 +394,11 @@ pub fn attach_metal(w: @borrows_mut *Window, device: @borrows *u8) i32 {
         let _fr: *u8 = objc_msgSend_f64x4(ml, sel_slot(w, 49, "setFrame:"),
                                           0.0, 0.0, w.*.w as f64, w.*.h as f64);
     }
-    // ProMotion: ask for up to 120 Hz where the layer supports a frame rate
-    // range (a no-op on layers that do not).
-    let can: *u8 = msg1(ml, sel_slot(w, 50, "respondsToSelector:"),
-                        sel_slot(w, 51, "setPreferredFrameRateRange:"));
-    if ((can as i64 & 255) != 0) {
-        unsafe {
-            let _fr2: *u8 = objc_msgSend_f32x3(ml, sel_slot(w, 51, "setPreferredFrameRateRange:"),
-                                               60.0 as f32, 120.0 as f32, 120.0 as f32);
-        }
-        _zag_println("metal layer: preferredFrameRateRange 60-120 requested");
-    }
+    // Frame rate: CAMetalLayer has no preferredFrameRateRange (that property
+    // belongs to CAMetalDisplayLink / CADisplayLink, macOS 14+), so there is
+    // nothing to request here. `nextDrawable` with displaySyncEnabled already
+    // paces the loop at the display's own refresh rate (120 Hz on ProMotion);
+    // demo/live.zag prints the measured rate when it exits.
     let _sub: *u8 = msg1(w.*.layer, sel_slot(w, 52, "addSublayer:"), ml);
     w.*.mlayer = ml;
     return 0;

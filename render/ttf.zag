@@ -21,6 +21,11 @@
 @import("../core/math.zag") as m
 
 @import("std:rt")
+@import("../core/alloc.zag") as al
+
+// Local contract (std:rt's declaration carries none): the path is only borrowed,
+// so a view of an owned scratch buffer can be passed and the buffer freed.
+extern fn _zag_file_exists(path: @borrows []u8) i32 @io;
 
 fn font_cap() i32 { return 524288; }
 fn pts_cap() i32 { return 4096; }
@@ -127,11 +132,18 @@ fn cmap_select(t: @borrows_mut *Ttf) void {
 //         with gfx/fonts/ appended (so a binary under out/... still finds them)
 //   7     $ZAGKIT_ROOT/gfx/fonts/
 //   8..12 the current folder and its neighbours (the old behaviour)
-// The path strings are built by nested calls and handed straight on, the way
-// kit/kit.zag does it: the ownership checker rejects an owned local for them,
-// so they are not freed (a few hundred bytes per font open, once per atlas).
+// Probe paths are assembled by hand into one scratch buffer (`path_cap()`
+// bytes, malloc'd and freed by `font_dir`), so probing leaks nothing.
 
-fn cat(a: []u8, b: []u8) []u8 { return _zag_str_concat(a, b); }
+fn path_cap() i32 { return 1056; }
+
+// Append `s` to buf at n; returns the new length, or -1 on overflow.
+fn put(buf: @borrows_mut *u8, n: i32, s: []u8) i32 {
+    if (n < 0 || n + s.len >= path_cap()) { return 0 - 1; }
+    let i: i32 = 0;
+    while (i < s.len) { buf[n + i] = s[i]; i = i + 1; }
+    return n + i;
+}
 
 fn ups(i: i32) []u8 {
     if (i == 0) { return ""; }
@@ -153,37 +165,68 @@ fn dir_len(path: @borrows []u8) i32 {
     return 0;
 }
 
-fn cand(i: i32) []u8 {
+// Write candidate folder `i` followed by `name` into buf; returns the length,
+// or 0 when the candidate does not exist (no executable dir, no env var, or it
+// does not fit).
+fn cand_path(i: i32, name: []u8, buf: @borrows_mut *u8) i32 {
+    let n: i32 = 0;
     if (i < 7) {
         let dl: i32 = dir_len(_zag_arg(0));
-        if (dl == 0) { return cat("", ""); }
-        return cat(cat(cat(_zag_arg(0)[0..dl], "/"), ups(i)), "gfx/fonts/");
-    }
-    if (i == 7) {
-        if (_zag_getenv("ZAGKIT_ROOT").len <= 0) { return cat("", ""); }
-        return cat(_zag_getenv("ZAGKIT_ROOT"), "/gfx/fonts/");
-    }
-    if (i == 8) { return cat("", "gfx/fonts/"); }
-    if (i == 9) { return cat("", "zagkit/gfx/fonts/"); }
-    if (i == 10) { return cat("", "../gfx/fonts/"); }
-    if (i == 11) { return cat("", "../zagkit/gfx/fonts/"); }
-    if (i == 12) { return cat("", "fonts/"); }
-    return cat("", "");
-}
-
-fn cand_ok(i: i32) bool {
-    if (cand(i).len <= 0) { return false; }
-    return _zag_file_exists(cat(cand(i), "Inter-Regular.ttf")) != 0;
+        if (dl == 0) { return 0; }
+        n = put(buf, n, _zag_arg(0)[0..dl]);
+        n = put(buf, n, "/");
+        n = put(buf, n, ups(i));
+        n = put(buf, n, "gfx/fonts/");
+    } else if (i == 7) {
+        if (_zag_getenv("ZAGKIT_ROOT").len <= 0) { return 0; }
+        n = put(buf, n, _zag_getenv("ZAGKIT_ROOT"));
+        n = put(buf, n, "/gfx/fonts/");
+    } else if (i == 8) { n = put(buf, n, "gfx/fonts/");
+    } else if (i == 9) { n = put(buf, n, "zagkit/gfx/fonts/");
+    } else if (i == 10) { n = put(buf, n, "../gfx/fonts/");
+    } else if (i == 11) { n = put(buf, n, "../zagkit/gfx/fonts/");
+    } else if (i == 12) { n = put(buf, n, "fonts/");
+    } else { return 0; }
+    n = put(buf, n, name);
+    if (n < 0) { return 0; }
+    return n;
 }
 
 // Index of the first candidate folder that holds the fonts, or -1.
 fn font_dir() i32 {
+    let buf: *u8 = _zag_malloc(al.round8(path_cap())) as *u8;
     let i: i32 = 0;
-    while (i < 13) {
-        if (cand_ok(i)) { return i; }
+    let found: i32 = 0 - 1;
+    while (i < 13 && found < 0) {
+        let n: i32 = cand_path(i, "Inter-Regular.ttf", buf);
+        if (n > 0) {
+            if (_zag_file_exists(buf[0..n]) != 0) { found = i; }
+        }
         i = i + 1;
     }
-    return 0 - 1;
+    _zag_free(buf as *i8);
+    return found;
+}
+
+// The whole path to `name` under candidate folder `i` as one string, for the one
+// call that cannot take a scratch buffer: `_zag_read_file` returns a view the
+// ownership checker ties to its path argument, so the path may not be an owned
+// local that is freed afterwards. The literal folders (8..12) allocate nothing;
+// only the exe-relative and $ZAGKIT_ROOT ones concatenate (once per atlas, a
+// few hundred bytes, instead of the dozens of probes `font_dir` used to leak).
+fn cat(a: []u8, b: []u8) []u8 { return _zag_str_concat(a, b); }
+
+fn read_font(i: i32, name: []u8) []u8 {
+    if (i < 7) {
+        let dl: i32 = dir_len(_zag_arg(0));
+        return _zag_read_file(cat(cat(cat(cat(_zag_arg(0)[0..dl], "/"), ups(i)), "gfx/fonts/"), name));
+    }
+    if (i == 7) { return _zag_read_file(cat(cat(_zag_getenv("ZAGKIT_ROOT"), "/gfx/fonts/"), name)); }
+    if (i == 8) { return _zag_read_file(cat("gfx/fonts/", name)); }
+    if (i == 9) { return _zag_read_file(cat("zagkit/gfx/fonts/", name)); }
+    if (i == 10) { return _zag_read_file(cat("../gfx/fonts/", name)); }
+    if (i == 11) { return _zag_read_file(cat("../zagkit/gfx/fonts/", name)); }
+    return _zag_read_file(cat("fonts/", name));
 }
 
 // Read the font file for `weight` (0 Regular, 1 Medium, 2 SemiBold) into `out`;
@@ -194,7 +237,7 @@ fn slurp(weight: i32, out: @borrows_mut *u8, cap: i32) i32 {
     let name: []u8 = "Inter-Regular.ttf";
     if (weight == 1) { name = "Inter-Medium.ttf"; }
     if (weight == 2) { name = "Inter-SemiBold.ttf"; }
-    let raw: []u8 = _zag_read_file(cat(cand(di), name));
+    let raw: []u8 = read_font(di, name);
     let n: i32 = raw.len;
     if (n > cap) { n = 0; }
     let i: i32 = 0;
@@ -207,13 +250,13 @@ fn slurp(weight: i32, out: @borrows_mut *u8, cap: i32) i32 {
 // Open Inter in `weight` (0 Regular, 1 Medium, 2 SemiBold).
 pub fn ttf_open_inter(weight: i32) Ttf {
     let tt: Ttf = Ttf{
-        .data = _zag_malloc(font_cap()) as *u8, .dlen = 0, .ok = 1, .upem = 2048,
+        .data = _zag_malloc(al.round8(font_cap())) as *u8, .dlen = 0, .ok = 1, .upem = 2048,
         .loca_long = 1, .num_glyphs = 0,
         .n_hmetrics = 0, .ascender = 0, .descender = 0, .line_gap = 0,
         .t_hhea = 0 - 1, .t_hmtx = 0 - 1, .t_cmap = 0 - 1, .t_loca = 0 - 1,
         .t_glyf = 0 - 1, .cmap_sub = 0 - 1, .cmap_fmt = 0,
         .t_gpos = 0 - 1, .kn = 0, .kpack = 0, .klist = 0,
-        .flags = _zag_malloc(pts_cap()) as *u8,
+        .flags = _zag_malloc(al.round8(pts_cap())) as *u8,
         .pxs = _zag_malloc(pts_cap() * 8) as *f64,
         .pys = _zag_malloc(pts_cap() * 8) as *f64,
         .ov = _zag_malloc(edge_cap() * 8) as *f64,

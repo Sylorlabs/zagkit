@@ -12,6 +12,7 @@
 
 @import("../render/iface.zag") as iface
 @import("../core/diff.zag") as diff
+@import("../core/alloc.zag") as al
 
 extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
 extern fn _zag_free(p: @consumes *i8) void @alloc;
@@ -20,7 +21,7 @@ fn mk_cmd_list(cap: i32) iface.CmdList {
     let c: i32 = cap;
     if (c < 1) { c = 1; }
     let bytes: i32 = c * (@sizeOf[iface.Cmd]() as i32);
-    let data: *iface.Cmd = _zag_malloc(bytes) as *iface.Cmd;
+    let data: *iface.Cmd = _zag_malloc(al.round8(bytes)) as *iface.Cmd;
     return iface.cmd_list_init(data, c);
 }
 
@@ -288,7 +289,7 @@ fn main() i32 {
     // ── diff fixtures ──────────────────────────────────────────────────────
     let cap: i32 = 16;
     let outp: *iface.Rect =
-        _zag_malloc(cap * @sizeOf[iface.Rect]()) as *iface.Rect;
+        _zag_malloc(al.round8(cap * @sizeOf[iface.Rect]())) as *iface.Rect;
     let out: []iface.Rect = outp[0..cap];
 
     // (d) identical list -> zero dirty rects

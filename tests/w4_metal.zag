@@ -15,6 +15,7 @@
 @import("std:rt")
 @import("../host/metal.zag") as mtl
 @import("../render/gpu_glass.zag") as gg
+@import("../core/alloc.zag") as al
 
 fn check(cond: bool, code: i32, fails: *i32) void {
     if (!cond) {
@@ -58,7 +59,7 @@ fn main() i32 {
     let n: i32 = 64;
     let inb: mtl.Buffer = mtl.buffer_new(&d, n * 4);
     check(mtl.buffer_ok(&inb), 110, fp);
-    let src: *u8 = _zag_malloc(n * 4) as *u8;
+    let src: *u8 = _zag_malloc(al.round8(n * 4)) as *u8;
     let i: i32 = 0;
     while (i < n) {
         let o: i32 = i * 4;
@@ -70,7 +71,7 @@ fn main() i32 {
         i = i + 1;
     }
     mtl.buffer_write_i32(&inb, src, n);
-    let back: *u8 = _zag_malloc(n * 4) as *u8;
+    let back: *u8 = _zag_malloc(al.round8(n * 4)) as *u8;
     mtl.buffer_read_i32(&inb, back, n);
     let rt_ok: i32 = 1;
     i = 0;
@@ -90,11 +91,11 @@ fn main() i32 {
     // terminated, and `stringWithUTF8String:` would read whatever follows it.
     let msrc: []u8 = msl_reference();
     let msrc_len: i32 = msrc.len;
-    let sbuf: *u8 = _zag_malloc(msrc_len + 1) as *u8;
+    let sbuf: *u8 = _zag_malloc(al.round8(msrc_len + 1)) as *u8;
     let si: i32 = 0;
     while (si < msrc_len) { sbuf[si] = msrc[si]; si = si + 1; }
     sbuf[msrc_len] = 0;
-    let kbuf: *u8 = _zag_malloc(4) as *u8;
+    let kbuf: *u8 = _zag_malloc(al.round8(4)) as *u8;
     kbuf[0] = 114; kbuf[1] = 122; kbuf[2] = 0; kbuf[3] = 0;
     let p: mtl.Pipeline = mtl.pipeline_new(&d, sbuf[0..msrc_len + 1], kbuf[0..3]);
     check(mtl.pipeline_ok(&p), 120, fp);
@@ -155,7 +156,7 @@ fn main() i32 {
     _zag_print("  dispatch rc="); print_i32(rc); _zag_println("");
     check(rc == 0, 121, fp);
 
-    let gout: *u8 = _zag_malloc(n * 4) as *u8;
+    let gout: *u8 = _zag_malloc(al.round8(n * 4)) as *u8;
     mtl.buffer_read_i32(&outb, gout, n);
     let worst: i32 = 0;
     i = 0;

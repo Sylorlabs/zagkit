@@ -49,10 +49,11 @@ struct Assets {
     bad: PngImg       // returned for unknown ids (err != PNG_OK)
 }
 
+@import("../core/alloc.zag") as al
 fn assets_new(root: []u8) *Assets {
-    let am: *Assets = (_zag_malloc(@sizeOf[Assets]() + 64) as *Assets);
+    let am: *Assets = (_zag_malloc(al.round8(@sizeOf[Assets]() + 64)) as *Assets);
     am.cap = 64;
-    am.a = (_zag_malloc(@sizeOf[Asset]() * am.cap + 64) as *Asset);
+    am.a = (_zag_malloc(al.round8(@sizeOf[Asset]() * am.cap + 64)) as *Asset);
     am.n = 0;
     am.root = root;
     am.bad = png_fail(PNG_E_SIZE, "unknown asset id");
@@ -87,7 +88,7 @@ fn asset_add(am: *Assets, path: []u8) i32 {
     if (am.n >= am.cap) {
         // grow: apps register logo sets far larger than the first 64
         let nc: i32 = am.cap * 2;
-        let na: *Asset = (_zag_malloc(@sizeOf[Asset]() * nc + 64) as *Asset);
+        let na: *Asset = (_zag_malloc(al.round8(@sizeOf[Asset]() * nc + 64)) as *Asset);
         let i: i32 = 0;
         while (i < am.n) { na[i] = am.a[i]; i = i + 1; }
         am.a = na;
@@ -154,7 +155,7 @@ fn asset_cache_src(ap: *Asset, sx: i32, sy: i32, sw: i32, sh: i32, dw: i32, dh: 
         ap.csx == sx && ap.csy == sy && ap.csw == sw && ap.csh == sh) { return; }
     let need: i32 = dw * dh * 4;
     if (need > ap.ccap) {
-        ap.cpx = (_zag_malloc(need + 64) as *u8);
+        ap.cpx = (_zag_malloc(al.round8(need + 64)) as *u8);
         ap.ccap = need;
     }
     let img: *PngImg = &ap.img;

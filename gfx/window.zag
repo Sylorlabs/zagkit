@@ -23,6 +23,7 @@
 //      NSImage per frame (win_present_bmp)
 // ============================================================================
 
+@import("../core/alloc.zag") as al
 extern fn objc_getClass(name: *i8) *u8;
 extern fn MTLCreateSystemDefaultDevice() *u8;
 extern fn _zag_memcpy(dst: *i8, src: *i8, n: i32) void;
@@ -108,7 +109,7 @@ struct Win {
 }
 
 fn w_cstr(s: []u8) *i8 {
-    let p: *u8 = (_zag_malloc(s.len + 1) as *u8);
+    let p: *u8 = (_zag_malloc(al.round8(s.len + 1)) as *u8);
     let i: i32 = 0;
     while (i < s.len) { p[i] = s[i]; i = i + 1; }
     p[s.len] = 0 as u8;
@@ -195,7 +196,7 @@ fn win_open(w: *Win, title: []u8, pw: f64, ph: f64, px_w: i32, px_h: i32) i32 {
     objc_msgSend_f64x2(w.win, w_sel("setContentAspectRatio:"), pw, ph);
     win_set_title(w, title);
     w.mtl = 0;
-    w.rbuf = (_zag_malloc(4 * @sizeOf[i32]()) as *i32);     // 4 i32 slots (i32 indexing strides by @sizeOf[i32]())
+    w.rbuf = (_zag_malloc(al.round8(4 * @sizeOf[i32]())) as *i32);     // 4 i32 slots (i32 indexing strides by @sizeOf[i32]())
     w.mtl_dev = w_nil(); w.mtl_queue = w_nil(); w.mtl_layer = w_nil();
     w.mtl_pipe = w_nil(); w.mtl_tex = w_nil();
     w.mtl_fw = 0; w.mtl_fh = 0;
@@ -217,7 +218,7 @@ fn win_open(w: *Win, title: []u8, pw: f64, ph: f64, px_w: i32, px_h: i32) i32 {
     w.mode = w_msg0(w_nsstr("kCFRunLoopDefaultMode"), "retain");
     // BMP: 54-byte header + bottom-up BGR rows (width*3 is a multiple of 4)
     w.bmp_len = 54 + px_w * px_h * 3;
-    w.bmp = (_zag_malloc(w.bmp_len) as *u8);
+    w.bmp = (_zag_malloc(al.round8(w.bmp_len)) as *u8);
     w.cursor = -1; w.clicks = 0; w.precise = 0;
     w.sdx = 0.0; w.sdy = 0.0; w.mag = 0.0;
     win_pool_pop(w);
@@ -455,9 +456,9 @@ const PZ_LUT: i32 = 768;
 // test window) with the frame size the pass will run at
 fn win_pass_init(w: *Win, px_w: i32, px_h: i32) void {
     w.pmap_n = px_w + px_h + PZ_HDR + PZ_LUT + 32;
-    w.pmap = (_zag_malloc(w.pmap_n * 4) as *u8);
-    w.pd_lut = (_zag_malloc(PZ_LUT) as *u8);
-    w.pd_scr = (_zag_malloc(PZ_LUT) as *u8);
+    w.pmap = (_zag_malloc(al.round8(w.pmap_n * 4)) as *u8);
+    w.pd_lut = (_zag_malloc(al.round8(PZ_LUT)) as *u8);
+    w.pd_scr = (_zag_malloc(al.round8(PZ_LUT)) as *u8);
     w.pz_on = 0; w.pz_x0 = 0; w.pz_y0 = 0; w.pz_x1 = 0; w.pz_y1 = 0;
     w.pz_cx = 0.0; w.pz_cy = 0.0; w.pz_sx = 1.0; w.pz_sy = 1.0;
     w.pd_on = 0; w.pd_x0 = 0; w.pd_y0 = 0; w.pd_x1 = 0; w.pd_y1 = 0;
@@ -794,7 +795,7 @@ fn w_nsstring_copy(s: *u8) []u8 {
     let u: *u8 = w_msg0(s, "UTF8String");
     if (u == w_nil()) { return ""; }
     let n: i32 = (strlen(u as *i8) as i32);
-    let p: *u8 = (_zag_malloc(n + 1) as *u8);
+    let p: *u8 = (_zag_malloc(al.round8(n + 1)) as *u8);
     let i: i32 = 0;
     while (i < n) { p[i] = u[i]; i = i + 1; }
     p[n] = 0 as u8;

@@ -17,6 +17,7 @@
 @import("../render/gpu.zag") as gp
 @import("../render/gpu_glass.zag") as gg
 @import("../host/metal.zag") as mtl
+@import("../core/alloc.zag") as al
 
 fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
 
@@ -100,7 +101,7 @@ fn main() i32 {
     // resolution Gaussian; 16 and 40 take the reduced-resolution path (factor
     // 2 and 4: box down, Gaussian, bilinear up) and must agree just as well.
     let bwmax: i32 = w * h * 3;
-    let gpu_blur: *u8 = _zag_malloc(bwmax * 4) as *u8;
+    let gpu_blur: *u8 = _zag_malloc(al.round8(bwmax * 4)) as *u8;
     let bd: *u8 = _zag_malloc(8) as *u8;
     let bworst: f64 = 0.0;
     let brc: i32 = 1;
@@ -305,8 +306,8 @@ fn main() i32 {
     // The encode is the last per-pixel pass of a frame; it must be byte-for-byte
     // the same picture as `hdr.fb_to_rgb8_lut`, including where the tone map
     // compresses a highlight.
-    let enc_gpu: *u8 = _zag_malloc(w * h * 3) as *u8;
-    let enc_cpu: *u8 = _zag_malloc(w * h * 3) as *u8;
+    let enc_gpu: *u8 = _zag_malloc(al.round8(w * h * 3)) as *u8;
+    let enc_cpu: *u8 = _zag_malloc(al.round8(w * h * 3)) as *u8;
     let lut: *f64 = hdr.srgb_lut_new();
     let enc_ok: i32 = gp.encode_frame(&gpu, &gpu_fb, enc_gpu);
     hdr.fb_to_rgb8_lut(&gpu_fb, enc_cpu, lut);

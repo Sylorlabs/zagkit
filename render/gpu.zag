@@ -35,6 +35,7 @@
 @import("../render/gpu_glass.zag") as gg
 @import("../host/metal.zag") as mtl
 @import("../host/vulkan.zag") as vk
+@import("../core/alloc.zag") as al
 
 pub fn backend_none() i32 { return 0; }
 pub fn backend_metal() i32 { return 1; }
@@ -361,9 +362,9 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
     _zag_free(kern as *i8);
     _zag_free(sh as *i8);
 
-    let st_bg: *u8 = _zag_malloc(bg_px * 12) as *u8;
+    let st_bg: *u8 = _zag_malloc(al.round8(bg_px * 12)) as *u8;
     let st_out: *u8 = _zag_malloc(out_px * 16) as *u8;
-    let st_par: *u8 = _zag_malloc(gg.params_lanes() * 4) as *u8;
+    let st_par: *u8 = _zag_malloc(al.round8(gg.params_lanes() * 4)) as *u8;
 
     if (use_gpu) {
         return Gpu{
@@ -401,8 +402,8 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
             .glyph_pipe = mtl.Pipeline{ .obj = cp5.obj, .ok = cp5.ok, .err = cp5.err, .stage = cp5.stage },
             .enc_fbg_pipe = mtl.Pipeline{ .obj = cp6.obj, .ok = cp6.ok, .err = cp6.err, .stage = cp6.stage },
             .enc_rgba_pipe = mtl.Pipeline{ .obj = cp8.obj, .ok = cp8.ok, .err = cp8.err, .stage = cp8.stage },
-            .st_frame = _zag_malloc(frame_px * 12) as *u8,
-            .st_shad = _zag_malloc(shad_px * 4) as *u8,
+            .st_frame = _zag_malloc(al.round8(frame_px * 12)) as *u8,
+            .st_shad = _zag_malloc(al.round8(shad_px * 4)) as *u8,
             .enc_px = frame_px,
             .st_bg = st_bg, .st_out = st_out, .st_par = st_par,
             .bg_px = bg_px, .out_px = out_px, .shad_px = shad_px, .panels = 0, .blur_passes = 0, .shadow_runs = 0,
@@ -424,8 +425,8 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
         .snap_pipe = nil_pipe(), .comp_pipe = nil_pipe(),
         .alpha_pipe = nil_pipe(), .fill_pipe = nil_pipe(), .glyph_pipe = nil_pipe(),
         .enc_fbg_pipe = nil_pipe(), .enc_rgba_pipe = nil_pipe(),
-        .st_frame = _zag_malloc(frame_px * 12) as *u8,
-        .st_shad = _zag_malloc(shad_px * 4) as *u8,
+        .st_frame = _zag_malloc(al.round8(frame_px * 12)) as *u8,
+        .st_shad = _zag_malloc(al.round8(shad_px * 4)) as *u8,
         .enc_px = frame_px,
         .st_bg = st_bg, .st_out = st_out, .st_par = st_par,
         .bg_px = bg_px, .out_px = out_px, .shad_px = shad_px, .panels = 0, .blur_passes = 0, .shadow_runs = 0,
@@ -912,7 +913,7 @@ fn shadow_pass(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
         glass.shadow_px(gl, fb, sdx, sdy, amb_r, amb_a, con_r, con_a);
         return 1;
     }
-    let sp: *u8 = _zag_malloc(32 * 4) as *u8;
+    let sp: *u8 = _zag_malloc(al.round8(32 * 4)) as *u8;
     gg.shadow_params_fill(sp, bx, by, bw, bh, gl, sdx, sdy, amb_r, amb_a, con_r, con_a);
     mtl.buffer_write_i32(&g.*.spar, sp, gg.shadow_lanes());
     _zag_free(sp as *i8);

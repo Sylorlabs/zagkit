@@ -13,6 +13,7 @@
 // ============================================================================
 
 @import("scroll.zag")
+@import("../core/alloc.zag") as al
 
 // mobile-side event kinds (EV_PRESS/MOVE/RELEASE = 5/6/7 live in scroll.zag)
 const EV_TEXT: i32 = 8;      // key = Unicode codepoint to insert at the caret
@@ -48,14 +49,14 @@ struct TextEdit {
 }
 
 fn te_new(id: i32, placeholder: []u8, size: i32) *TextEdit {
-    let te: *TextEdit = (_zag_malloc(@sizeOf[TextEdit]() + 64) as *TextEdit);
+    let te: *TextEdit = (_zag_malloc(al.round8(@sizeOf[TextEdit]() + 64)) as *TextEdit);
     te.id = id;
     te.cap = 256;
-    te.buf = (_zag_malloc(te.cap + 64) as *u8);
+    te.buf = (_zag_malloc(al.round8(te.cap + 64)) as *u8);
     te.len = 0; te.caret = 0; te.anchor = 0;
     te.placeholder = placeholder;
     te.size = size;
-    te.scroll = (_zag_malloc(@sizeOf[Scroll]() + 64) as *Scroll);
+    te.scroll = (_zag_malloc(al.round8(@sizeOf[Scroll]() + 64)) as *Scroll);
     sv_init(te.scroll, 0, 0);
     te.lx = 0; te.ly = 0; te.lmaxw = 0.0; te.loff = 0;
     return te;
@@ -64,7 +65,7 @@ fn te_new(id: i32, placeholder: []u8, size: i32) *TextEdit {
 fn te_text(te: *TextEdit) []u8 { return te.buf[0..te.len]; }
 
 fn te_set(te: *TextEdit, s: []u8) void {
-    while (te.cap < s.len + 16) { te.cap = te.cap * 2; te.buf = (_zag_malloc(te.cap + 64) as *u8); }
+    while (te.cap < s.len + 16) { te.cap = te.cap * 2; te.buf = (_zag_malloc(al.round8(te.cap + 64)) as *u8); }
     let i: i32 = 0;
     while (i < s.len) { te.buf[i] = s[i]; i = i + 1; }
     te.len = s.len;
@@ -180,7 +181,7 @@ fn te_word_right(str: []u8, i: i32) i32 {
 fn te_reserve(te: *TextEdit, need: i32) void {
     if (te.len + need <= te.cap - 8) { return; }
     while (te.cap < te.len + need + 16) { te.cap = te.cap * 2; }
-    let nb: *u8 = (_zag_malloc(te.cap + 64) as *u8);
+    let nb: *u8 = (_zag_malloc(al.round8(te.cap + 64)) as *u8);
     let i: i32 = 0;
     while (i < te.len) { nb[i] = te.buf[i]; i = i + 1; }
     te.buf = nb;

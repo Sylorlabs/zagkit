@@ -1,5 +1,6 @@
 @import("../std/rt.zag")
 @import("hex.zag")
+@import("../core/alloc.zag") as al
 
 // ============================================================================
 //  png.zag — native PNG writer (RGB8), no external converter.
@@ -69,7 +70,7 @@ fn chunk(out: *u8, at: i32, kind: []u8, data: *u8, dlen: i32) i32 {
 fn png_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
     let stride: i32 = w * 3;
     let raw_len: i32 = h * (stride + 1);
-    let raw: *u8 = (_zag_malloc(raw_len) as *u8);
+    let raw: *u8 = (_zag_malloc(al.round8(raw_len)) as *u8);
     let y: i32 = 0;
     while (y < h) {
         let dst: i32 = y * (stride + 1);
@@ -85,7 +86,7 @@ fn png_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
     // zlib stream: header + stored blocks + adler
     let nblocks: i32 = (raw_len + 65534) / 65535;
     let z_len: i32 = 2 + nblocks * 5 + raw_len + 4;
-    let z: *u8 = (_zag_malloc(z_len) as *u8);
+    let z: *u8 = (_zag_malloc(al.round8(z_len)) as *u8);
     z[0] = 0x78; z[1] = 0x01;
     let zpos: i32 = 2;
     let src: i32 = 0;
@@ -114,9 +115,9 @@ fn png_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
 
     // file: sig + IHDR + IDAT + IEND
     let total: i32 = 8 + 25 + (12 + zpos) + 12;
-    let f: *u8 = (_zag_malloc(total) as *u8);
+    let f: *u8 = (_zag_malloc(al.round8(total)) as *u8);
     f[0] = 137; f[1] = 80; f[2] = 78; f[3] = 71; f[4] = 13; f[5] = 10; f[6] = 26; f[7] = 10;
-    let ihdr: *u8 = (_zag_malloc(13) as *u8);
+    let ihdr: *u8 = (_zag_malloc(al.round8(13)) as *u8);
     put_u32(ihdr, 0, w);
     put_u32(ihdr, 4, h);
     ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;

@@ -6,6 +6,7 @@
 //  every machine. Easing is closed-form; springs are the ground truth.
 // ============================================================================
 
+@import("../core/alloc.zag") as al
 extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
 extern fn _zag_eprintln(s: []u8) void;
 extern fn _zag_i64_to_str(v: i64) []u8 @alloc;
@@ -91,7 +92,7 @@ fn spring_no_bounce(x: f64, target: f64) Spring { return spring_new(x, target, 1
 // Sample a spring into a heap buffer: out[i] = position at t = i*dt.
 fn spring_sequence(x: f64, target: f64, stiffness: f64, damping: f64,
                    n: i32, dt: f64) *f64 {
-    let out: *f64 = (_zag_malloc((n * 8 + 64) as i32) as *f64);
+    let out: *f64 = (_zag_malloc(al.round8((n * 8 + 64) as i32)) as *f64);
     let sp: Spring = spring_new(x, target, stiffness, damping);
     let i: i32 = 0;
     while (i < n) {
@@ -103,7 +104,7 @@ fn spring_sequence(x: f64, target: f64, stiffness: f64, damping: f64,
 
 // sample an easing over [0, duration] at `n` samples (from must be 0-1 ease input)
 fn ease_sequence(kind: i32, n: i32, duration: f64) *f64 {
-    let out: *f64 = (_zag_malloc((n * 8 + 64) as i32) as *f64);
+    let out: *f64 = (_zag_malloc(al.round8((n * 8 + 64) as i32)) as *f64);
     let i: i32 = 0;
     while (i < n) {
         let t: f64 = ((i as f64) / ((n - 1) as f64)) * (duration / duration);

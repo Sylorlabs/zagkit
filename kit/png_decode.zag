@@ -5,6 +5,7 @@
 @import("../std/list.zag")
 @import("../std/zlib_inflate.zag")
 @import("pngz.zag")
+@import("../core/alloc.zag") as al
 
 struct PngImg {
     w: i32, h: i32,
@@ -61,12 +62,12 @@ fn png_decode(bytes: []u8) PngImg {
     let ct: *i64 = crc_tab_new();
     let base: *u8 = (_zag_slice_ptr(bytes) as *u8);
     let w: i32 = 0; let h: i32 = 0; let depth: i32 = 0; let color: i32 = -1; let inter: i32 = 0;
-    let plte: *u8 = (_zag_malloc(768 + 8) as *u8);      // 256 rgb
-    let trns: *u8 = (_zag_malloc(256 + 8) as *u8);     // 256 alpha
+    let plte: *u8 = (_zag_malloc(al.round8(768 + 8)) as *u8);      // 256 rgb
+    let trns: *u8 = (_zag_malloc(al.round8(256 + 8)) as *u8);     // 256 alpha
     let ntrns: i32 = 0; let nplte: i32 = 0;
     // gray/rgb tRNS key (rare; applied when present)
     let tg: i32 = -1; let tr: i32 = -1; let tgc: i32 = -1; let tb: i32 = -1;
-    let idat: *u8 = (_zag_malloc(bytes.len + 8) as *u8);
+    let idat: *u8 = (_zag_malloc(al.round8(bytes.len + 8)) as *u8);
     let nidat: i32 = 0;
     let off: i32 = 8;
     let saw_ihdr: i32 = 0; let saw_iend: i32 = 0;
@@ -124,11 +125,11 @@ fn png_decode(bytes: []u8) PngImg {
     let zr: ZlibInflateResult = zlib_inflate(idat[0..nidat], need + 64);
     if (zr.bytes.len as i64 != need) { return png_fail(PNG_E_INFLATE, "png: inflate failed or wrong size"); }
     let raw: *u8 = _zag_slice_ptr(zr.bytes.data[0..zr.bytes.len]) as *u8;
-    let px: *u8 = (_zag_malloc(w * h * 4 + 64) as *u8);
+    let px: *u8 = (_zag_malloc(al.round8(w * h * 4 + 64)) as *u8);
     // unfilter + expand a row at a time; prv holds the RECONSTRUCTED row
     // above (Up/Average/Paeth need decoded bytes, not filtered ones)
-    let cur: *u8 = (_zag_malloc(stride + 8) as *u8);
-    let prv: *u8 = (_zag_malloc(stride + 8) as *u8);
+    let cur: *u8 = (_zag_malloc(al.round8(stride + 8)) as *u8);
+    let prv: *u8 = (_zag_malloc(al.round8(stride + 8)) as *u8);
     let y: i32 = 0;
     while (y < h) {
         let f: i32 = raw[y * (stride + 1)] as i32;

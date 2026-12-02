@@ -13,6 +13,7 @@
 
 struct Bw { buf: *u8, pos: i32, acc: i64, nb: i32 }
 
+@import("../core/alloc.zag") as al
 fn bw_bits(b: *Bw, v: i32, n: i32) void {
     b.acc = b.acc | ((v as i64) << (b.nb as i64));
     b.nb = b.nb + n;
@@ -71,7 +72,7 @@ fn put_len(b: *Bw, len: i32) void {
 }
 
 fn crc_tab_new() *i64 {
-    let t: *i64 = (_zag_malloc(256 * 8 + 64) as *i64);
+    let t: *i64 = (_zag_malloc(al.round8(256 * 8 + 64)) as *i64);
     let n: i32 = 0;
     while (n < 256) {
         let c: i64 = n as i64;
@@ -109,7 +110,7 @@ fn absi(v: i32) i32 { if (v < 0) { return -v; } return v; }
 fn pngz_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
     let stride: i32 = w * 3;
     let raw_len: i32 = h * (stride + 1);
-    let raw: *u8 = (_zag_malloc(raw_len + 64) as *u8);
+    let raw: *u8 = (_zag_malloc(al.round8(raw_len + 64)) as *u8);
     // adaptive filter per row: None / Sub / Up, minimum sum of |signed byte|
     let y: i32 = 0;
     while (y < h) {
@@ -148,7 +149,7 @@ fn pngz_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
     }
     // zlib: header, one fixed-Huffman block, adler32
     let cap: i32 = raw_len + raw_len / 4 + 1024;
-    let zb: Bw = Bw{ .buf = (_zag_malloc(cap + 64) as *u8), .pos = 0, .acc = 0, .nb = 0 };
+    let zb: Bw = Bw{ .buf = (_zag_malloc(al.round8(cap + 64)) as *u8), .pos = 0, .acc = 0, .nb = 0 };
     zb.buf[0] = 0x78; zb.buf[1] = 0x01; zb.pos = 2;
     bw_bits(&zb, 1, 1);   // BFINAL
     bw_bits(&zb, 1, 2);   // BTYPE = 01 fixed
@@ -183,7 +184,7 @@ fn pngz_write(path: []u8, px: *u8, w: i32, h: i32) i32 {
     zb.pos = zb.pos + 4;
     // file
     let total: i32 = 8 + 25 + 12 + zb.pos + 12;
-    let out: *u8 = (_zag_malloc(total + 64) as *u8);
+    let out: *u8 = (_zag_malloc(al.round8(total + 64)) as *u8);
     out[0] = 137; out[1] = 80; out[2] = 78; out[3] = 71; out[4] = 13; out[5] = 10; out[6] = 26; out[7] = 10;
     let t: *i64 = crc_tab_new();
     // IHDR
