@@ -14,10 +14,10 @@
 // ============================================================================
 
 const ELEV_0: i32 = 0;   // flat
-const ELEV_1: i32 = 1;   // controls, chips          (blur 4,  dy 1)
-const ELEV_2: i32 = 2;   // cards                    (blur 10, dy 3)
-const ELEV_3: i32 = 3;   // popovers, menus          (blur 18, dy 6)
-const ELEV_4: i32 = 4;   // sheets, drawers, modals  (blur 28, dy 10)
+const ELEV_1: i32 = 1;   // controls, chips          (ambient 6/2,  key 1/1)
+const ELEV_2: i32 = 2;   // cards                    (ambient 16/6, key 2/1)
+const ELEV_3: i32 = 3;   // popovers, menus          (ambient 28/12, key 3/2)
+const ELEV_4: i32 = 4;   // sheets, drawers, modals  (ambient 44/20, key 5/2)
 
 const GRAD_NONE: i32 = 0;
 const GRAD_V: i32 = 1;   // fill at top -> fill2 at bottom
@@ -58,6 +58,11 @@ fn st_grad_h(left: i32, right: i32, radius: i32) Style {
 }
 
 // ------------------------------------------------- theme-aware presets --
+// Surfaces read by three cues at once, like iOS / Linear: a lighter fill the
+// higher it sits (dark themes) or a whiter one (light themes), a hairline
+// border, and a two-layer shadow (tight contact + wide ambient). Dark themes
+// also get a lit top edge. All of it is derived from `shadow`, so a preset
+// is still one Style value.
 fn st_card(ui: *Ui) Style {
     let s: Style = st_fill(ui.th.s2, R_XL);
     s.border = ui.th.border; s.shadow = ELEV_1;
@@ -65,13 +70,13 @@ fn st_card(ui: *Ui) Style {
 }
 
 fn st_elevated(ui: *Ui) Style {
-    let s: Style = st_fill(ui.th.s3, R_XL);
+    let s: Style = st_fill(ui.th.s2, R_XL);
     s.border = ui.th.border; s.shadow = ELEV_3;
     return s;
 }
 
 fn st_sheet(ui: *Ui) Style {
-    let s: Style = st_fill(ui.th.s1, R_XXL);
+    let s: Style = st_fill(ui.th.s2, R_XXL);
     s.border = ui.th.border; s.shadow = ELEV_4;
     return s;
 }
@@ -89,40 +94,141 @@ fn st_accent(ui: *Ui) Style {
 }
 
 // ----------------------------------------------------------- shadows --
-fn elev_blur(e: i32) i32 {
-    if (e == ELEV_1) { return 4; }
-    if (e == ELEV_2) { return 10; }
-    if (e == ELEV_3) { return 18; }
-    if (e == ELEV_4) { return 28; }
+// Two layers per elevation, in pt: a tight key shadow that grounds the edge
+// and a wide, offset ambient one that sets the height. Alphas are per-mille
+// of the theme's shadow_a.
+fn elev_blur(e: i32) i32 {           // ambient layer
+    if (e == ELEV_1) { return 6; }
+    if (e == ELEV_2) { return 16; }
+    if (e == ELEV_3) { return 28; }
+    if (e == ELEV_4) { return 44; }
     return 0;
 }
 fn elev_dy(e: i32) i32 {
-    if (e == ELEV_1) { return 1; }
-    if (e == ELEV_2) { return 3; }
-    if (e == ELEV_3) { return 6; }
-    if (e == ELEV_4) { return 10; }
+    if (e == ELEV_1) { return 2; }
+    if (e == ELEV_2) { return 6; }
+    if (e == ELEV_3) { return 12; }
+    if (e == ELEV_4) { return 20; }
     return 0;
 }
-// per-mille of the theme's shadow_a
 fn elev_k(e: i32) i32 {
-    if (e == ELEV_1) { return 450; }
-    if (e == ELEV_2) { return 650; }
-    if (e == ELEV_3) { return 850; }
-    if (e == ELEV_4) { return 1000; }
+    if (e == ELEV_1) { return 500; }
+    if (e == ELEV_2) { return 800; }
+    if (e == ELEV_3) { return 1050; }
+    if (e == ELEV_4) { return 1300; }
+    return 0;
+}
+fn elev_key_blur(e: i32) i32 {       // key (contact) layer
+    if (e == ELEV_1) { return 1; }
+    if (e == ELEV_2) { return 2; }
+    if (e == ELEV_3) { return 3; }
+    if (e == ELEV_4) { return 5; }
+    return 0;
+}
+fn elev_key_dy(e: i32) i32 {
+    if (e <= ELEV_2) { return 1; }
+    return 2;
+}
+fn elev_key_k(e: i32) i32 {
+    if (e == ELEV_1) { return 650; }
+    if (e == ELEV_2) { return 700; }
+    if (e == ELEV_3) { return 750; }
+    if (e == ELEV_4) { return 800; }
     return 0;
 }
 
 fn k_elevation(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, e: i32) void {
     if (e <= ELEV_0) { return; }
     let rr: i32 = imin(r, imin(w, h) / 2);
-    k_shadow(ui, x, y, w, h, rr, elev_blur(e), elev_dy(e), (ui.th.shadow_a * elev_k(e)) / 1000);
+    let amb: i32 = imin(255, (ui.th.shadow_a * elev_k(e)) / 1000);
+    let key: i32 = imin(255, (ui.th.shadow_a * elev_key_k(e)) / 1000);
+    // the ambient layer is pulled in by a quarter of its blur (CSS's negative
+    // spread), so it pools under the surface instead of haloing every side
+    let sp: i32 = imin(elev_blur(e) / 4, imin(w, h) / 4);
+    k_shadow(ui, x + sp, y + sp, w - sp * 2, h - sp * 2, imax(0, rr - sp), elev_blur(e), elev_dy(e), amb);
+    k_shadow(ui, x, y, w, h, rr, elev_key_blur(e), elev_key_dy(e), key);
+}
+
+// 1 when rgb is one of the theme's surface steps (s0..s4)
+fn elev_is_surface(ui: *Ui, rgb: i32) i32 {
+    if (rgb == ui.th.s0 || rgb == ui.th.s1 || rgb == ui.th.s2 || rgb == ui.th.s3 || rgb == ui.th.s4) { return 1; }
+    return 0;
+}
+
+// Fill for a surface at elevation e. Dark themes lift toward white (a raised
+// surface catches more light; Material's elevation overlay), light themes
+// move toward pure white. Non-surface fills (accent, status, custom colours)
+// are returned untouched.
+fn elev_fill(ui: *Ui, rgb: i32, e: i32) i32 {
+    if (e <= ELEV_0 || elev_is_surface(ui, rgb) == 0) { return rgb; }
+    if (ui.th.dark != 0) {
+        let k: i32 = 18;
+        if (e == ELEV_2) { k = 36; }
+        if (e == ELEV_3) { k = 56; }
+        if (e >= ELEV_4) { k = 76; }
+        return mix(0xFFFFFF, rgb, k);
+    }
+    let k2: i32 = 400;
+    if (e == ELEV_2) { k2 = 700; }
+    if (e >= ELEV_3) { k2 = 1000; }
+    return mix(0xFFFFFF, rgb, k2);
+}
+
+// Lit top edge for dark surfaces: the hairline brightens toward the top and
+// fades down the sides, the way a key light from above catches a bevel.
+fn k_edge_light(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, a: i32) void {
+    if (a <= 0 || w <= 2 || h <= 2) { return; }
+    let s: *Surface = ui.s;
+    let saved: Clip = ui_clip_get(ui);
+    let ox0: i32 = s.clx0; let oy0: i32 = s.cly0; let ox1: i32 = s.clx1; let oy1: i32 = s.cly1;
+    let X: i32 = dx(ui, x); let Y: i32 = dv(ui, y);
+    let W: i32 = dv(ui, w); let H: i32 = dv(ui, h); let R: i32 = dv(ui, imin(r, imin(w, h) / 2));
+    let span: i32 = imax(H / 2, R + 2);
+    let n: i32 = 10;
+    let k: i32 = 0;
+    while (k < n) {
+        let b0: i32 = Y + (span * k) / n;
+        let b1: i32 = Y + (span * (k + 1)) / n;
+        let f: i32 = n - k;
+        let ak: i32 = (a * f * f) / (n * n);
+        surf_clip(s, ox0, cl_max(oy0, b0), ox1, cl_min(oy1, b1));
+        if (ak > 0 && s.cly1 > s.cly0 && s.clx1 > s.clx0) {
+            stroke_round_rect(s, X, Y, W, H, R, 0xFFFFFF, ak);
+        }
+        k = k + 1;
+    }
+    ui_clip_set(ui, saved);
 }
 
 // ---------------------------------------------------------- gradient --
 fn lerp_rgb(a: i32, b: i32, t1000: i32) i32 { return mix(b, a, t1000); }
 
-// rounded-rect gradient fill, banded one device px at a time through the
-// surface clip (exact AA corners, no extra mask buffers)
+// TPDF dither value in (-1, 1) for a device pixel: two hashed uniforms,
+// summed. Deterministic per pixel, so frames stay byte-stable.
+fn grad_hash(x: i32, y: i32, salt: i32) i32 {
+    let h: i64 = ((x as i64) * 374761393 + (y as i64) * 668265263 + (salt as i64) * 2246822519) & 4294967295;
+    h = ((h ^ (h >> 13)) * 1274126177) & 4294967295;
+    h = h ^ (h >> 16);
+    return (h & 65535) as i32;
+}
+fn grad_tpdf(x: i32, y: i32, ch: i32) f64 {
+    let a: i32 = grad_hash(x, y, ch * 2 + 1);
+    let b: i32 = grad_hash(x, y, ch * 2 + 2);
+    return ((a + b) as f64) / 65535.0 - 1.0;
+}
+fn grad_q(v: f64) i32 {
+    let q: i32 = (v + 0.5) as i32;
+    if (v + 0.5 < 0.0) { q = 0; }
+    if (q < 0) { q = 0; }
+    if (q > 255) { q = 255; }
+    return q;
+}
+
+// rounded-rect gradient fill. Each device row (or column) is filled with
+// the nearest 8-bit colour through the surface clip (exact AA corners);
+// then every fully covered pixel of that line is rewritten with the exact
+// float colour plus TPDF dither, so long, low-contrast ramps (accent into
+// the page colour) show no bands.
 fn k_grad_rrect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, c0: i32, c1: i32,
                 dir: i32, alpha: i32) void {
     audit_x(ui, x as f64, (x + w) as f64, "gradient");
@@ -133,11 +239,16 @@ fn k_grad_rrect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, c0: i32, c1: i3
     let W: i32 = dv(ui, w); let H: i32 = dv(ui, h); let R: i32 = dv(ui, imin(r, imin(w, h) / 2));
     let n: i32 = H;
     if (dir == GRAD_H) { n = W; }
+    let r0: f64 = ((c0 >> 16) & 255) as f64; let g0: f64 = ((c0 >> 8) & 255) as f64; let b0: f64 = (c0 & 255) as f64;
+    let r1: f64 = ((c1 >> 16) & 255) as f64; let g1: f64 = ((c1 >> 8) & 255) as f64; let b1: f64 = (c1 & 255) as f64;
     let i: i32 = 0;
     while (i < n) {
-        let t: i32 = 0;
-        if (n > 1) { t = (i * 1000) / (n - 1); }
-        let c: i32 = lerp_rgb(c0, c1, t);
+        let t: f64 = 0.0;
+        if (n > 1) { t = (i as f64) / ((n - 1) as f64); }
+        let fr: f64 = r0 + (r1 - r0) * t;
+        let fg: f64 = g0 + (g1 - g0) * t;
+        let fb: f64 = b0 + (b1 - b0) * t;
+        let c: i32 = (grad_q(fr) << 16) | (grad_q(fg) << 8) | grad_q(fb);
         if (dir == GRAD_H) {
             surf_clip(s, cl_max(ox0, X + i), oy0, cl_min(ox1, X + i + 1), oy1);
         } else {
@@ -145,6 +256,26 @@ fn k_grad_rrect(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, c0: i32, c1: i3
         }
         if (s.clx1 > s.clx0 && s.cly1 > s.cly0) {
             fill_round_rect(s, X, Y, W, H, R, c, alpha);
+            if (alpha >= 255) {
+                let cw: i32 = thc(s, c);
+                let qr: i32 = (cw >> 16) & 255; let qg: i32 = (cw >> 8) & 255; let qb: i32 = cw & 255;
+                if (cw == c) {
+                    let py: i32 = s.cly0;
+                    while (py < s.cly1) {
+                        let px: i32 = s.clx0;
+                        while (px < s.clx1) {
+                            let o: i32 = (py * s.w + px) * 3;
+                            if ((s.px[o] as i32) == qr && (s.px[o + 1] as i32) == qg && (s.px[o + 2] as i32) == qb) {
+                                s.px[o] = grad_q(fr + grad_tpdf(px, py, 0)) as u8;
+                                s.px[o + 1] = grad_q(fg + grad_tpdf(px, py, 1)) as u8;
+                                s.px[o + 2] = grad_q(fb + grad_tpdf(px, py, 2)) as u8;
+                            }
+                            px = px + 1;
+                        }
+                        py = py + 1;
+                    }
+                }
+            }
         }
         i = i + 1;
     }
@@ -160,8 +291,18 @@ fn k_box(ui: *Ui, x: i32, y: i32, w: i32, h: i32, st: Style) void {
         if (st.grad != GRAD_NONE && st.fill2 >= 0) {
             k_grad_rrect(ui, x, y, w, h, r, st.fill, st.fill2, st.grad, st.alpha);
         } else {
-            k_rrect_a(ui, x, y, w, h, r, st.fill, st.alpha);
+            k_rrect_a(ui, x, y, w, h, r, elev_fill(ui, st.fill, st.shadow), st.alpha);
         }
     }
-    if (st.border >= 0) { k_rstroke(ui, x, y, w, h, r, st.border); }
+    if (st.border >= 0) {
+        let bc: i32 = st.border;
+        // light themes: the border darkens a touch with height so a white
+        // card on a white page keeps a crisp edge
+        if (ui.th.dark == 0 && st.shadow >= ELEV_2) { bc = mix(0x000000, bc, 40); }
+        k_rstroke(ui, x, y, w, h, r, bc);
+    }
+    // dark themes: lit top edge on raised, opaque surfaces
+    if (ui.th.dark != 0 && st.shadow >= ELEV_1 && st.fill >= 0 && st.alpha >= 255) {
+        k_edge_light(ui, x, y, w, h, r, 14 + st.shadow * 9);
+    }
 }

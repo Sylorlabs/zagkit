@@ -33,8 +33,12 @@ struct Asset {
     path: []u8,
     state: i32,
     img: PngImg,
-    // device-size cache: premultiplied RGBA8 (r,g,b premultiplied by a)
-    cw: i32, ch: i32, cpx: *u8, ccap: i32
+    // device-size cache: premultiplied RGBA8 (r,g,b premultiplied by a),
+    // keyed by size and by the source rect it was scaled from
+    cw: i32, ch: i32, cpx: *u8, ccap: i32,
+    csx: i32, csy: i32, csw: i32, csh: i32,
+    // opaque bounds (alpha > 8) in source px, computed on first k_icon_png
+    tb_ok: i32, tbx: i32, tby: i32, tbw: i32, tbh: i32
 }
 
 struct Assets {
@@ -93,6 +97,8 @@ fn asset_add(am: *Assets, path: []u8) i32 {
     ap.path = path;
     ap.state = AS_UNLOADED;
     ap.cw = 0; ap.ch = 0; ap.ccap = 0; ap.cpx = 0 as *u8;
+    ap.csx = 0; ap.csy = 0; ap.csw = 0; ap.csh = 0;
+    ap.tb_ok = 0; ap.tbx = 0; ap.tby = 0; ap.tbw = 0; ap.tbh = 0;
     am.n = am.n + 1;
     return am.n - 1;
 }
@@ -141,32 +147,34 @@ fn asset_h(am: *Assets, id: i32) i32 {
     return am.a[id].img.h;
 }
 
-// (re)build the premultiplied box-filtered copy at dw x dh device px
-fn asset_cache(ap: *Asset, dw: i32, dh: i32) void {
-    if (ap.cw == dw && ap.ch == dh && ap.ccap > 0) { return; }
+// (re)build the premultiplied box-filtered copy of the source rect
+// (sx, sy, sw, sh) at dw x dh device px
+fn asset_cache_src(ap: *Asset, sx: i32, sy: i32, sw: i32, sh: i32, dw: i32, dh: i32) void {
+    if (ap.cw == dw && ap.ch == dh && ap.ccap > 0 &&
+        ap.csx == sx && ap.csy == sy && ap.csw == sw && ap.csh == sh) { return; }
     let need: i32 = dw * dh * 4;
     if (need > ap.ccap) {
         ap.cpx = (_zag_malloc(need + 64) as *u8);
         ap.ccap = need;
     }
     let img: *PngImg = &ap.img;
-    let sw: i32 = img.w; let sh: i32 = img.h;
+    let iw: i32 = img.w;
     let oy: i32 = 0;
     while (oy < dh) {
-        let sy0: i32 = (oy as i64 * sh as i64 / dh as i64) as i32;
-        let sy1: i32 = (((oy + 1) as i64 * sh as i64 + dh as i64 - 1) / dh as i64) as i32;
+        let sy0: i32 = sy + (oy as i64 * sh as i64 / dh as i64) as i32;
+        let sy1: i32 = sy + (((oy + 1) as i64 * sh as i64 + dh as i64 - 1) / dh as i64) as i32;
         if (sy1 <= sy0) { sy1 = sy0 + 1; }
         let ox: i32 = 0;
         while (ox < dw) {
-            let sx0: i32 = (ox as i64 * sw as i64 / dw as i64) as i32;
-            let sx1: i32 = (((ox + 1) as i64 * sw as i64 + dw as i64 - 1) / dw as i64) as i32;
+            let sx0: i32 = sx + (ox as i64 * sw as i64 / dw as i64) as i32;
+            let sx1: i32 = sx + (((ox + 1) as i64 * sw as i64 + dw as i64 - 1) / dw as i64) as i32;
             if (sx1 <= sx0) { sx1 = sx0 + 1; }
             let ar: i64 = 0; let ag: i64 = 0; let ab: i64 = 0; let aa: i64 = 0;
             let yy: i32 = sy0;
             while (yy < sy1) {
                 let xx: i32 = sx0;
                 while (xx < sx1) {
-                    let p: i32 = (yy * sw + xx) * 4;
+                    let p: i32 = (yy * iw + xx) * 4;
                     let a: i64 = img.px[p + 3] as i64;
                     ar = ar + img.px[p] as i64 * a;
                     ag = ag + img.px[p + 1] as i64 * a;
@@ -191,6 +199,36 @@ fn asset_cache(ap: *Asset, dw: i32, dh: i32) void {
         oy = oy + 1;
     }
     ap.cw = dw; ap.ch = dh;
+    ap.csx = sx; ap.csy = sy; ap.csw = sw; ap.csh = sh;
+}
+
+fn asset_cache(ap: *Asset, dw: i32, dh: i32) void {
+    asset_cache_src(ap, 0, 0, ap.img.w, ap.img.h, dw, dh);
+}
+
+// opaque bounds of a decoded asset (alpha > 8), cached; the full image when
+// nothing is opaque
+fn asset_trim(ap: *Asset) void {
+    if (ap.tb_ok != 0) { return; }
+    let img: *PngImg = &ap.img;
+    let x0: i32 = img.w; let y0: i32 = img.h; let x1: i32 = -1; let y1: i32 = -1;
+    let y: i32 = 0;
+    while (y < img.h) {
+        let x: i32 = 0;
+        while (x < img.w) {
+            if ((img.px[(y * img.w + x) * 4 + 3] as i32) > 8) {
+                if (x < x0) { x0 = x; }
+                if (x > x1) { x1 = x; }
+                if (y < y0) { y0 = y; }
+                if (y > y1) { y1 = y; }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if (x1 < x0 || y1 < y0) { x0 = 0; y0 = 0; x1 = img.w - 1; y1 = img.h - 1; }
+    ap.tbx = x0; ap.tby = y0; ap.tbw = x1 - x0 + 1; ap.tbh = y1 - y0 + 1;
+    ap.tb_ok = 1;
 }
 
 // fit an iw x ih image into (w, h): writes the placed rect (pt, f64-free ints)
@@ -218,14 +256,22 @@ fn k_image_ex(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, fit: i32,
               tint: i32, alpha: i32) i32 {
     let img: *PngImg = asset_img(ui.assets, id);
     if (img.err != PNG_OK) { return img.err; }
+    return k_image_src(ui, id, 0, 0, img.w, img.h, x, y, w, h, fit, tint, alpha);
+}
+
+// blit the source rect (sx, sy, sw, sh) of an asset, fitted into (x, y, w, h)
+fn k_image_src(ui: *Ui, id: i32, sx: i32, sy: i32, sw: i32, sh: i32,
+               x: i32, y: i32, w: i32, h: i32, fit: i32, tint: i32, alpha: i32) i32 {
+    let img: *PngImg = asset_img(ui.assets, id);
+    if (img.err != PNG_OK) { return img.err; }
     let ap: *Asset = &ui.assets.a[id];
     let px: i32 = 0; let py: i32 = 0; let pw: i32 = 0; let ph: i32 = 0;
-    fit_rect(img.w, img.h, x, y, w, h, fit, &px, &py, &pw, &ph);
+    fit_rect(sw, sh, x, y, w, h, fit, &px, &py, &pw, &ph);
     let dx0: i32 = dx(ui, px); let dy0: i32 = dv(ui, py);
     let dw: i32 = dx(ui, px + pw) - dx0; let dh: i32 = dv(ui, py + ph) - dy0;
     if (dw <= 0 || dh <= 0) { return PNG_OK; }
     audit_x(ui, px as f64, (px + pw) as f64, "image");
-    asset_cache(ap, dw, dh);
+    asset_cache_src(ap, sx, sy, sw, sh, dw, dh);
     let tr: i32 = 0; let tg: i32 = 0; let tb: i32 = 0;
     if (tint >= 0) { tr = (tint >> 16) & 255; tg = (tint >> 8) & 255; tb = tint & 255; }
     let oy: i32 = 0;
@@ -250,8 +296,14 @@ fn k_image_ex(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, fit: i32,
     return PNG_OK;
 }
 
-// draw an asset in its own colours
+// draw an asset in its own colours. A monochrome SVG (every fill
+// currentColor) takes the theme's text colour, as currentColor does on the
+// web, so a mark like OpenAI's never draws black on a dark surface.
 fn k_image(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, fit: i32) i32 {
+    let img: *PngImg = asset_img(ui.assets, id);
+    if (img.err == PNG_OK && img.mono != 0) {
+        return k_image_ex(ui, id, x, y, w, h, fit, ui.th.text1, 255);
+    }
     return k_image_ex(ui, id, x, y, w, h, fit, -1, 255);
 }
 
@@ -260,12 +312,20 @@ fn k_image_tint(ui: *Ui, id: i32, x: i32, y: i32, w: i32, h: i32, rgb: i32) i32 
     return k_image_ex(ui, id, x, y, w, h, FIT_CONTAIN, rgb, 255);
 }
 
-// square PNG icon centred on (cx, cy), same call shape as k_icon
+// square image icon centred on (cx, cy), same call shape as k_icon. The
+// asset's opaque bounds are fitted into the 20/24 live area a Lucide glyph
+// uses, so padded art (Android adaptive icons, 1024px app marks) and tight
+// icon sets draw at one optical size beside k_icon.
 fn k_icon_png(ui: *Ui, id: i32, cx: f64, cy: f64, size: f64, rgb: i32) i32 {
-    let s: i32 = (size + 0.5) as i32;
-    let x: i32 = ((cx - size / 2.0) + 0.5) as i32;
-    let y: i32 = ((cy - size / 2.0) + 0.5) as i32;
-    return k_image_ex(ui, id, x, y, s, s, FIT_CONTAIN, rgb, 255);
+    let img: *PngImg = asset_img(ui.assets, id);
+    if (img.err != PNG_OK) { return img.err; }
+    let ap: *Asset = &ui.assets.a[id];
+    asset_trim(ap);
+    let live: f64 = size * 20.0 / 24.0;
+    let s: i32 = (live + 0.5) as i32;
+    let x: i32 = ((cx - live / 2.0) + 0.5) as i32;
+    let y: i32 = ((cy - live / 2.0) + 0.5) as i32;
+    return k_image_src(ui, id, ap.tbx, ap.tby, ap.tbw, ap.tbh, x, y, s, s, FIT_CONTAIN, rgb, 255);
 }
 
 // 1 when the asset is a monochrome SVG (every fill currentColor): draw it with

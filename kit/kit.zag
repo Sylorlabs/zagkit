@@ -1213,10 +1213,15 @@ fn k_switch(ui: *Ui, x: i32, y: i32, on: i32) void {
 // Agent glyph (RN ui.tsx AgentGlyph): tinted disc, initials, status dot
 // Agent glyph: quiet disc, initials, status dot
 fn k_avatar(ui: *Ui, cx: f64, cy: f64, d: f64, tint: i32, initials: []u8, status_rgb: i32) void {
-    k_disc(ui, cx, cy, d / 2.0, mix(tint, ui.th.s3, 140));
+    // tinted disc + initials in a lighter (dark theme) or deeper (light
+    // theme) shade of the same hue: identity at a glance, still quiet
+    let fill: i32 = mix(tint, ui.th.s2, 260);
+    let ink: i32 = mix(tint, 0xFFFFFF, 520);
+    if (ui.th.dark == 0) { fill = mix(tint, 0xFFFFFF, 170); ink = mix(tint, 0x000000, 720); }
+    k_disc(ui, cx, cy, d / 2.0, fill);
     let size: i32 = ((d * 0.36) as i32);
     if (size < 9) { size = 9; }
-    k_text_c(ui, ui.fm, initials, cx, mid_base(ui.fm, cy - d / 2.0, d, size), size, ui.th.text2);
+    k_text_c(ui, ui.fb, initials, cx, mid_base(ui.fb, cy - d / 2.0, d, size), size, ink);
     if (status_rgb >= 0) {
         let r: f64 = fmin(d * 0.15, 5.5);
         let ddx: f64 = d * 0.5 - r * 0.75;
@@ -1450,7 +1455,7 @@ fn k_button(ui: *Ui, x: i32, y: i32, w: i32, h: i32, label: []u8, variant: i32, 
     let bg: i32 = ui.th.accent;
     let fg: i32 = ui.th.on_accent;
     let line: i32 = -1;
-    if (variant == BTN_SECONDARY) { bg = ui.th.s2; fg = ui.th.text1; line = ui.th.border; }
+    if (variant == BTN_SECONDARY) { bg = ui.th.s3; fg = ui.th.text1; line = ui.th.border_bright; }
     if (variant == BTN_DESTRUCTIVE) { bg = mix(ui.th.error, ui.th.s1, 120); fg = ui.th.error; }
     if (variant == BTN_QUIET) { bg = -1; fg = ui.th.text2; }
     let a: i32 = 255;
@@ -1460,8 +1465,14 @@ fn k_button(ui: *Ui, x: i32, y: i32, w: i32, h: i32, label: []u8, variant: i32, 
     let rad: i32 = imin(R_LG, h / 2);
     if (bg >= 0) {
         if (a < 255) { bg = mix(bg, under, (a * 1000) / 255); }
-        k_rrect(ui, x, y, w, h, rad, bg);
+        if (variant == BTN_PRIMARY && st != ST_DISABLED) {
+            // a touch of light from above: hover tint at the top, dithered
+            k_grad_rrect(ui, x, y, w, h, rad, mix(ui.th.accent_hover, bg, 450), bg, GRAD_V, 255);
+        } else {
+            k_rrect(ui, x, y, w, h, rad, bg);
+        }
         if (line >= 0) { k_rstroke(ui, x, y, w, h, rad, line); }
+        if (ui.th.dark != 0 && st != ST_DISABLED) { k_edge_light(ui, x, y, w, h, rad, 26); }
     } else if (st == ST_PRESSED) {
         k_rrect(ui, x, y, w, h, rad, ui.th.s2);
     }

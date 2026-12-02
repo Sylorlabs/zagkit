@@ -256,8 +256,11 @@ fn k_glow(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i32, spread: i32
             let qx: f64 = fmax(fmax(x0 + rr - fx, fx - (x1 - rr)), 0.0);
             let d: f64 = f64_sqrt(qx * qx + qy * qy) - rr;
             if (d > 0.0 && d < sp) {
-                let t: f64 = 1.0 - d / sp;
-                blend(s, px, py, cr, cg, cb, fx_dither_a((alpha as f64) * t * t, px, py));
+                // Gaussian falloff (1% at the spread): light that blooms off
+                // the edge and dies smoothly, instead of a hard-edged halo
+                let u: f64 = d / sp;
+                let g: f64 = fx_exp_neg(4.6 * u * u);
+                blend(s, px, py, cr, cg, cb, fx_dither_a((alpha as f64) * g, px, py));
             }
             px = px + 1;
         }
@@ -492,6 +495,11 @@ fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, a
         while (k < n) { tmp[o + k] = s.px[o + k]; s.px[o + k] = org[o + k]; k = k + 1; }
         yy = yy + 1;
     }
+    // a soft, wide shadow lifts the sheet off the content (drawn after the
+    // blur was taken, so the glass itself never shows its own shadow)
+    let srr: i32 = imin(radius, imin(w, h) / 2);
+    k_shadow(ui, x + 4, y + 6, w - 8, h - 8, imax(0, srr - 4), 18, 8, imin(255, (ui.th.shadow_a * 3) / 4));
+    k_shadow(ui, x, y, w, h, srr, 2, 1, imin(255, ui.th.shadow_a / 2));
 
     // Shape, in device pixels.
     let fx0: f64 = dxf(ui, x as f64);
@@ -594,7 +602,7 @@ fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, a
 // ----------------------------------------------------------- skeleton ------
 // loading placeholder bar with a soft moving sheen
 fn k_skeleton(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32) void {
-    k_rrect(ui, x, y, w, h, r, ui.th.s2);
+    k_rrect(ui, x, y, w, h, r, ui.th.s3);
     if (ui.t == 0.0) { return; }
     let p: f64 = fx_phase(ui, 1.6, 0.0);
     let band: f64 = fmax(40.0, (w as f64) * 0.35);

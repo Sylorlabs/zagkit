@@ -37,6 +37,8 @@ if (k_image(...) != PNG_OK) { /* draw a fallback */ }   // missing files draw no
 ```
 
 - The asset table grows as needed, so a whole logo set (hundreds of files) can be registered.
+- `k_image` draws a monochrome SVG (every fill `currentColor`) in `th.text1`, like `currentColor` on the web; `k_image_tint` picks any other colour.
+- `k_icon_png` fits the asset's opaque bounds into the 20/24 live area a Lucide glyph uses, so padded art (Android adaptive icons) sits at the same optical size as `k_icon`. `k_image_src(ui, id, sx, sy, sw, sh, x, y, w, h, fit, tint, alpha)` blits any source rect.
 - `asset_mono(ui.assets, id)` is 1 for a monochrome SVG. A list row with `r.lead = LEAD_IMAGE; r.icon = id; r.tint = -1` draws colour logos as-is and tints mono marks to `th.text1` automatically, so one call handles both kinds of brand mark in light and dark themes.
 - Decoding happens on first draw. The scaled, premultiplied copy is cached per asset, so steady frames only blend.
 - `ui.assets.root` prefixes relative paths, for example an iOS bundle's resource dir.
@@ -45,7 +47,7 @@ if (k_image(...) != PNG_OK) { /* draw a fallback */ }   // missing files draw no
   - Supported elements: `viewBox` (or pixel `width`/`height`), `g`, `path` (all commands, relative forms, arcs), `circle`, `ellipse`, `rect` (with `rx`/`ry`), `polygon`, `polyline`.
   - Paint: `fill` as `#rgb[a]`, `#rrggbb[aa]`, `rgb()`/`rgba()`, CSS named colours, `none`, `currentColor` and `url(#gradient)`. Also `fill-opacity`, `opacity`, `fill-rule` (nonzero/evenodd), `transform`, `style="fill:..."`, and inheritance through groups.
   - Gradients: linear and radial (no focal point), in user-space or bounding-box units, with `gradientTransform` and href'd stops.
-  - `currentColor` paints black, so `k_image_tint` recolours it. `img.mono == 1` means every fill was `currentColor`.
+  - `currentColor` decodes as black; `k_image` then paints it `th.text1` and `k_image_tint` any colour. `img.mono == 1` means every fill was `currentColor`.
   - Not drawn: strokes, `clip-path`, `mask`, `filter`, text and `<use>`. Clipped or filtered groups draw unclipped and unfiltered.
   - Speed: a 24-unit logo decodes in 1–3 ms at 128 px, and all 861 Lobehub provider logos decode without error.
 - Line icons: `k_icon(ui, IC_*, cx, cy, size, rgb)` uses 72 bundled Lucide glyphs (`kit/icons_gen.zag`). To add more, put names in `tools/gen_icons.ts`, run `bun tools/gen_icons.ts`, then add the `IC_*` constants in `kit/kit.zag`.
@@ -61,7 +63,7 @@ k_dots(ui, cx, cy, 3.0, ui.th.text2);         // typing / streaming dots
 k_orbit(ui, cx, cy, 20.0, ui.th.accent);      // comet ring around a running avatar
 k_glow(ui, x, y, w, h, r, rgb, 12, 80);       // coloured soft glow outside a shape
 k_aura(ui, cx, cy, 200.0, ui.th.accent, 24);  // ambient radial light (dithered)
-k_backdrop(ui, x, y, w, h, 10, ui.th.s0, 110); // frosted glass over what is drawn
+k_backdrop(ui, x, y, w, h, 10, ui.th.s0, 110); // liquid glass + soft shadow over what is drawn
 k_skeleton(ui, x, y, w, h, R_SM);             // loading placeholder with sheen
 k_icon_fx(ui, IC_WRENCH, cx, cy, 18.0, rgb, alpha, rot_deg, scale);
 ```
@@ -86,8 +88,12 @@ k_box(ui, x, y, w, h, st_grad_h(left, right, R_FULL));  // capsule gradient
 ```
 
 - `Style` fields: `fill`, `fill2`, `grad` (`GRAD_V` / `GRAD_H`), `alpha`, `radius`, `border`, `shadow` (`ELEV_0`..`ELEV_4`).
-- Presets: `st_card`, `st_elevated`, `st_sheet`, `st_chip`, `st_accent`, `st_fill`.
-- Shadow strength scales with `theme.shadow_a`, so dark and light themes stay balanced.
+- Presets: `st_card` (ELEV_1), `st_elevated` (ELEV_3), `st_sheet` (ELEV_4, R_XXL), `st_chip`, `st_accent`, `st_fill`.
+- Elevation reads by three cues, all derived from `shadow`:
+  - two shadow layers: a tight key shadow plus a wide, offset ambient one pulled in by a quarter of its blur (CSS negative spread). Strength scales with `theme.shadow_a`.
+  - surface lift: when `fill` is one of the theme surfaces `s0..s4`, `k_box` draws it lighter the higher it sits (dark themes, toward white) or whiter (light themes). `elev_fill(ui, rgb, e)` returns that colour. Other fills are untouched.
+  - dark themes: a lit top edge on opaque raised boxes. Call it directly with `k_edge_light(ui, x, y, w, h, r, alpha)`.
+- Gradients are dithered (TPDF per device pixel on fully covered pixels), so long low-contrast ramps don't band.
 
 ## Brand + tabs (data, not code)
 
@@ -119,7 +125,8 @@ k_tabbar(ui, sel, badge_tab);  k_rail(ui, sel, badge_tab, ok);
   - Row icons are plain; there are no coloured tiles.
   - Badges and status tags are neutral, and colour lives only in status dots.
   - The tab bar has no highlight pill; the selected tab is full-strength text.
-- Use the accent for the single primary action and for selection.
+- Use the accent for the single primary action and for selection. The primary button carries a faint top-lit gradient; secondary buttons sit on `s3` with `border_bright`.
+- Paper deepens periwinkle to `0x5E68E6` so white labels clear 4.5:1.
 - `ui_tab_arg(ui, slot, value)` maps tab slots to app screen ids, so you can show a subset of screens as tabs.
 
 ## Themes and tokens

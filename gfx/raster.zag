@@ -478,34 +478,50 @@ fn stroke_round_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32, rgb: i
     rgb = thc(s, rgb);
     // clip cull: a box that misses the clip has nothing to draw
     if (x + w <= s.clx0 || x >= s.clx1 || y + h <= s.cly0 || y >= s.cly1) { return; }
-    // top/bottom edges inset by the corner radius, plus corner arcs drawn as
-    // one-pixel runs so the outline stays crisp at 2x
-    let st: i32 = s.pc_on;
+    // straight edges are crisp one-device-pixel runs; each corner is an
+    // antialiased one-pixel ring (coverage from the exact distance to the
+    // arc), so the outline has no gaps where an arc runs nearly flat
     let cr: i32 = clampi(r, 0, w / 2);
     cr = clampi(cr, 0, h / 2);
+    let red: i32 = rgb_r(rgb); let grn: i32 = rgb_g(rgb); let blu: i32 = rgb_b(rgb);
     hline(s, x + cr, y, w - cr * 2, rgb, alpha);
     hline(s, x + cr, y + h - 1, w - cr * 2, rgb, alpha);
-    // only the rows inside the clip are visited
-    let yy: i32 = cl_max(0, s.cly0 - y);
-    let yend: i32 = cl_min(h, s.cly1 - y);
-    while (yy < yend) {
-        let inset: f64 = 0.0;
-        if (yy < cr) {
-            if (st != 0) { pc_inset(s, (cr as f64) * (cr as f64)); }
-            inset = inset_for_row(cr as f64, (cr as f64) - (yy as f64) - 0.5);
-        } else if (yy >= h - cr) {
-            if (st != 0) { pc_inset(s, (cr as f64) * (cr as f64)); }
-            inset = inset_for_row(cr as f64, (yy as f64) - ((h - cr) as f64) + 0.5);
+    if (h - cr * 2 > 0) {
+        fill_rect(s, x, y + cr, 1, h - cr * 2, rgb, alpha);
+        fill_rect(s, x + w - 1, y + cr, 1, h - cr * 2, rgb, alpha);
+    }
+    if (cr <= 0) { return; }
+    let st: i32 = s.pc_on;
+    let ring: f64 = (cr as f64) - 0.5;
+    let c: i32 = 0;
+    while (c < 4) {
+        // corner box origin and the arc centre (device px)
+        let bx: i32 = x; let by: i32 = y;
+        if (c == 1 || c == 2) { bx = x + w - cr; }
+        if (c >= 2) { by = y + h - cr; }
+        let ccx: f64 = (x + cr) as f64; let ccy: f64 = (y + cr) as f64;
+        if (c == 1 || c == 2) { ccx = (x + w - cr) as f64; }
+        if (c >= 2) { ccy = (y + h - cr) as f64; }
+        let yy: i32 = cl_max(by, s.cly0);
+        let y1: i32 = cl_min(by + cr, s.cly1);
+        while (yy < y1) {
+            let fy: f64 = (yy as f64) + 0.5 - ccy;
+            let xx: i32 = cl_max(bx, s.clx0);
+            let x1: i32 = cl_min(bx + cr, s.clx1);
+            while (xx < x1) {
+                let fx: f64 = (xx as f64) + 0.5 - ccx;
+                let d2: f64 = fx * fx + fy * fy;
+                if (st != 0) { pc_sqrt(s, d2); }
+                let e: f64 = f64_abs(f64_sqrt(d2) - ring);
+                if (e < 1.0) {
+                    let cov: i32 = ((1.0 - e) * (alpha as f64) + 0.5) as i32;
+                    blend(s, xx, yy, red, grn, blu, cov);
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
         }
-        let wl: i32 = inset as i32;
-        if (yy >= cr && yy < h - cr) {
-            blend(s, x, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
-            blend(s, x + w - 1, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
-        } else {
-            blend(s, x + wl, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
-            blend(s, x + w - 1 - wl, y + yy, rgb_r(rgb), rgb_g(rgb), rgb_b(rgb), alpha);
-        }
-        yy = yy + 1;
+        c = c + 1;
     }
 }
 
@@ -520,7 +536,7 @@ const BAYER_HEX: []u8 = "082a4c0e63b19f7d5";
 // K = ex*ex + ey*ey, tabulated once per (r, blur, alpha_max) in shT and
 // reused across calls. Each pixel costs integer arithmetic, one table read,
 // one dither read and one black-blend table read. Output is byte-identical to
-// shadow_round_rect_slow (see tests/t_fast.zag).
+// shadow_round_rect_slow.
 const SH_SKIP: i32 = -1000000;
 const SH_KMAX: i32 = 262144;
 
@@ -540,12 +556,10 @@ fn sh_table_build(s: *Surface, r: i32, blur: i32, alpha_max: i32, kcut: i32) voi
         if (dist < bl) {
             let t: f64 = f64_max(0.0, 1.0 - dist / bl);
             let fall: f64 = t * t * (3.0 - 2.0 * t);   // smoothstep
-            let base: i32 = ((fall * amf) as i32) - 8;
-            // clamping the base to [-16, 256] keeps base + dither (0..15)
-            // on the same side of 0 and 255 as the unclamped value
-            if (base < -16) { base = -16; }
-            if (base > 256) { base = 256; }
-            s.shT[k] = base;
+            // alpha in 1/16 steps; the 4x4 Bayer value (0..15) dithers the
+            // fraction, so the pattern is +-1 alpha level, not +-8 (which
+            // showed as a screen-door texture on light surfaces)
+            s.shT[k] = ((fall * amf * 16.0) as i32) - 8;
         } else {
             s.shT[k] = SH_SKIP;
         }
@@ -624,7 +638,7 @@ fn shadow_round_rect(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32,
                     if (kk < kcut) {
                         let st: i32 = tbl[kk];
                         if (st != SH_SKIP) {
-                            let a: i32 = st + dit[drow + (px & 3)];
+                            let a: i32 = (st + dit[drow + (px & 3)]) >> 4;
                             if (a > 0) {
                                 let i: i32 = (row + px) * 3;
                                 if (a >= 255) {
@@ -675,7 +689,7 @@ fn shadow_round_rect_slow(s: *Surface, x: i32, y: i32, w: i32, h: i32, r: i32,
                 let t: f64 = f64_max(0.0, 1.0 - dist / (blur as f64));
                 let fall: f64 = t * t * (3.0 - 2.0 * t);   // smoothstep
                 let dith: i32 = hexd(BAYER_HEX[(py & 3) * 4 + (px & 3)]);
-                let a: i32 = ((fall * (alpha_max as f64)) as i32) - 8 + (dith * 16) / 16;
+                let a: i32 = (((fall * (alpha_max as f64) * 16.0) as i32) - 8 + dith) >> 4;
                 blend(s, px, py, 0, 0, 0, clampi(a, 0, 255));
             }
             px = px + 1;

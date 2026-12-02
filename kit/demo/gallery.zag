@@ -251,21 +251,39 @@ fn gal_svg_name(i: i32) []u8 {
 fn gal_svg_logos(ui: *Ui, x: i32, y0: i32, cw: i32) void {
     let dir: []u8 = "/Users/Shared/micah/Documents/koryphaios/frontend/static/provider-icons/lobehub/";
     let y: i32 = y0;
-    y = y + gal_head(ui, x, y, "SVG LOGOS · 24 / 32 / 48 PT + TINTED MONO");
+    y = y + gal_head(ui, x, y, "SVG LOGOS · 24 / 32 / 48 PT · CURRENTCOLOR");
     let card: Style = st_card(ui);
-    k_box(ui, x, y, cw, 236, card);
+    k_box(ui, x, y, cw, 304, card);
+    let pad: i32 = 20;
+    let iw: i32 = cw - pad * 2;
     let i: i32 = 0;
     while (i < 10) {
         let id: i32 = asset_add(ui.assets, cat3(dir, gal_svg_name(i), ".svg"));
-        k_image(ui, id, x + 16 + i * 36, y + 16, 24, 24, FIT_CONTAIN);
-        k_image(ui, id, x + 16 + i * 41, y + 56, 32, 32, FIT_CONTAIN);
-        if (i < 5) { k_image(ui, id, x + 16 + i * 60, y + 104, 48, 48, FIT_CONTAIN); }
-        else { k_image(ui, id, x + 16 + (i - 5) * 60, y + 168, 48, 48, FIT_CONTAIN); }
+        k_image(ui, id, x + pad + (i * (iw - 24)) / 9, y + 20, 24, 24, FIT_CONTAIN);
+        k_image(ui, id, x + pad + (i * (iw - 32)) / 9, y + 60, 32, 32, FIT_CONTAIN);
+        let col: i32 = i % 5;
+        let ry: i32 = y + 108;
+        if (i >= 5) { ry = y + 172; }
+        k_image(ui, id, x + pad + (col * (iw - 48)) / 4, ry, 48, 48, FIT_CONTAIN);
         i = i + 1;
     }
+    k_hair(ui, x + pad, y + 238, iw, ui.th.border);
+    // a monochrome mark follows the theme text colour, or any tint
     let mono: i32 = asset_add(ui.assets, cat(dir, "openai.svg"));
-    k_image_tint(ui, mono, x + 340, y + 104, 48, 48, ui.th.accent);
-    k_icon_png(ui, mono, (x + 364) as f64, (y + 192) as f64, 32.0, ui.th.success);
+    let tints: *i32 = (_zag_malloc(64) as *i32);
+    tints[0] = ui.th.text1; tints[1] = ui.th.accent; tints[2] = ui.th.success; tints[3] = ui.th.warning;
+    let k: i32 = 0;
+    while (k < 4) {
+        let tx: i32 = x + pad + k * 102;
+        if (k == 0) { k_image(ui, mono, tx, y + 258, 24, 24, FIT_CONTAIN); }
+        else { k_image_tint(ui, mono, tx, y + 258, 24, 24, tints[k]); }
+        let lab: []u8 = "Text";
+        if (k == 1) { lab = "Accent"; }
+        if (k == 2) { lab = "Success"; }
+        if (k == 3) { lab = "Warning"; }
+        k_text(ui, ui.fm, lab, (tx + 32) as f64, (y + 275) as f64, TY_SM, ui.th.text2);
+        k = k + 1;
+    }
     return;
 }
 
@@ -360,13 +378,84 @@ fn render_style_gallery(ui: *Ui) void {
     }
     k_logo(ui, x2 + 64, y, 48);
     y = y + 72;
-    y = y + gal_head(ui, x2, y, "PNG TAB ICON (TINTED) IN A TAB BAR");
-    ui_tab_png(ui, 0, MONO);
+    y = y + gal_head(ui, x2, y, "IMAGE TAB ICON (SVG, TINTED, TRIMMED)");
+    let MARK: i32 = asset_add(ui.assets, "/Users/Shared/micah/Documents/koryphaios/frontend/static/provider-icons/lobehub/openai.svg");
+    ui_tab(ui, 0, "Models", IC_HOUSE);
+    ui_tab_png(ui, 0, MARK);
     let ox: i32 = ui.ox; let sh: i32 = ui.h; let sw: i32 = ui.w; let sb: i32 = ui.safe_b;
     ui.ox = x2; ui.w = cw; ui.h = y + TABBAR_H; ui.safe_b = 0; ui.rec = 0;
     k_tabbar(ui, 0, -1);
     ui.rec = 1; ui.ox = ox; ui.w = sw; ui.h = sh; ui.safe_b = sb;
+    y = y + TABBAR_H + 28;
+    gal_layers(ui, x2, y, cw);
     k_home_indicator(ui);
+}
+
+// layering in context: a card, a popover menu (ELEV_3) over it, and a
+// bottom sheet (ELEV_4) with a grabber, each one k_box call
+fn gal_layers(ui: *Ui, x: i32, y0: i32, cw: i32) void {
+    let y: i32 = y0 + gal_head(ui, x, y0, "LAYERS · CARD / POPOVER / SHEET");
+    k_box(ui, x, y, cw, 150, st_card(ui));
+    let j: i32 = 0;
+    while (j < 3) {
+        let ry: i32 = y + 12 + j * 44;
+        k_icon(ui, IC_FILE, (x + 30) as f64, (ry + 16) as f64, 18.0, ui.th.text2);
+        let t: []u8 = "Roadmap.md";
+        if (j == 1) { t = "Design review notes"; }
+        if (j == 2) { t = "Release checklist"; }
+        k_text(ui, ui.fm, t, (x + 52) as f64, (ry + 21) as f64, TY_BASE, ui.th.text1);
+        k_text_r(ui, ui.fr, "2h", (x + cw - 20) as f64, (ry + 21) as f64, TY_SM, ui.th.text3);
+        if (j < 2) { k_hair(ui, x + 52, ry + 38, cw - 72, ui.th.border); }
+        j = j + 1;
+    }
+    // popover menu anchored over the card
+    let mx: i32 = x + cw - 220;
+    let my: i32 = y + 64;
+    k_box(ui, mx, my, 200, 132, st_elevated(ui));
+    let m: i32 = 0;
+    while (m < 3) {
+        let iy: i32 = my + 8 + m * 40;
+        let ic: i32 = IC_COPY;
+        let lab: []u8 = "Duplicate";
+        let col: i32 = ui.th.text1;
+        if (m == 1) { ic = IC_PENCIL; lab = "Rename"; }
+        if (m == 2) { ic = IC_TRASH; lab = "Delete"; col = ui.th.error; }
+        if (m == 0) { k_rrect_a(ui, mx + 6, iy, 188, 36, R_MD, ui.th.text1, 18); }
+        k_icon(ui, ic, (mx + 26) as f64, (iy + 18) as f64, 17.0, col);
+        k_text(ui, ui.fm, lab, (mx + 46) as f64, (iy + 23) as f64, TY_BASE, col);
+        m = m + 1;
+    }
+    // bottom sheet
+    let sy: i32 = y + 214;
+    k_box(ui, x, sy, cw, 120, st_sheet(ui));
+    k_rrect(ui, x + cw / 2 - 18, sy + 8, 36, 5, R_FULL, ui.th.border_bright);
+    k_text(ui, ui.fb, "Share session", (x + 20) as f64, (sy + 44) as f64, TY_LG, ui.th.text1);
+    k_text(ui, ui.fr, "Anyone with the link can view the transcript.", (x + 20) as f64, (sy + 66) as f64, TY_SM, ui.th.text2);
+    k_button(ui, x + 20, sy + 78, 120, 34, "Copy link", BTN_PRIMARY, ST_DEFAULT, 990, ACT_NONE, 0);
+    return;
+}
+
+// ambient light clipped to a rounded rect: the rows inside the corner
+// radius are clipped to the arc, one point-row at a time
+fn gal_aura_rr(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32,
+               cx: f64, cy: f64, rad: f64, rgb: i32, a: i32) void {
+    let ss: Clip = ui_clip_get(ui);
+    ui_clip(ui, x, y + r, w, h - r * 2);
+    k_aura(ui, cx, cy, rad, rgb, a);
+    ui_clip_set(ui, ss);
+    let k: i32 = 0;
+    while (k < r) {
+        let dy: f64 = (r as f64) - (k as f64);
+        let inset: i32 = ((r as f64) - fx_sqrt((r * r) as f64 - dy * dy) + 1.999) as i32;
+        ui_clip(ui, x + inset, y + k, w - inset * 2, 1);
+        k_aura(ui, cx, cy, rad, rgb, a);
+        ui_clip_set(ui, ss);
+        ui_clip(ui, x + inset, y + h - 1 - k, w - inset * 2, 1);
+        k_aura(ui, cx, cy, rad, rgb, a);
+        ui_clip_set(ui, ss);
+        k = k + 1;
+    }
+    return;
 }
 
 // motion + light effects (kit/fx.zag) at a given clock value
@@ -411,23 +500,44 @@ fn render_fx_gallery(ui: *Ui, t: f64) void {
     y = y + 60;
     y = y + gal_head(ui, 16, y, "AGENTS");
     let a: i32 = 0;
-    while (a < 4) {
-        let ax: f64 = (40 + a * 70) as f64; let ay: f64 = (y + 26) as f64;
-        if (a < 2) { k_orbit(ui, ax, ay, 22.0, ui.th.accent); }
-        k_avatar(ui, ax, ay, 36.0, accent_main(a), "KA", -1);
+    while (a < 5) {
+        let ax: f64 = (40 + a * 64) as f64; let ay: f64 = (y + 26) as f64;
+        let ini: []u8 = "KO";
+        let tint: i32 = ui.th.accent;
+        let st: i32 = -1;
+        if (a == 1) { ini = "CL"; tint = 0xE49B5D; }
+        if (a == 2) { ini = "GE"; tint = 0x5A95EF; st = ui.th.success; }
+        if (a == 3) { ini = "CX"; tint = 0x42C8D8; st = ui.th.warning; }
+        if (a == 4) { ini = "DS"; tint = 0x10B981; st = ui.th.text3; }
+        if (a < 2) { k_orbit(ui, ax, ay, 22.0, tint); }
+        k_avatar(ui, ax, ay, 36.0, tint, ini, st);
         a = a + 1;
     }
     y = y + 70;
     y = y + gal_head(ui, 16, y, "GLASS AND GLOW");
-    // stripes under a frosted panel
+    // content under the glass: a photo-like card (gradient + light) and
+    // album-art tiles, so the lens, blur and vibrancy have something to bend
+    let gw: i32 = ui.w - 32;
+    k_box(ui, 16, y, gw, 160, st_grad_h(0x2B2F7A, 0x7A2B5E, R_XXL));
+    gal_aura_rr(ui, 16, y, gw, 160, R_XXL, 90.0, (y + 30) as f64, 120.0, 0xFF9A5A, 150);
+    gal_aura_rr(ui, 16, y, gw, 160, R_XXL, (ui.w - 70) as f64, (y + 110) as f64, 130.0, 0x45C9F0, 140);
     let i: i32 = 0;
-    while (i < 8) { k_rect(ui, 16 + i * 44, y, 22, 90, accent_main(i % 6)); i = i + 1; }
-    k_backdrop(ui, 40, y + 14, ui.w - 80, 62, 12, ui.th.s1, 120);
-    k_text(ui, ui.fm, "Frosted sheet", 56.0, (y + 50) as f64, TY_BASE, ui.th.text1);
-    y = y + 106;
-    k_glow(ui, 24, y + 10, 150, 44, R_LG, ui.th.accent, 18, 110);
-    k_rrect(ui, 24, y + 10, 150, 44, R_LG, ui.th.accent);
-    k_text_c(ui, ui.fm, "Primary", 99.0, (y + 38) as f64, TY_BASE, ui.th.on_accent);
+    while (i < 5) {
+        k_box(ui, 32 + i * 72, y + 16, 56, 56, st_grad_v(accent_hover(i + 1), accent_main(i + 1), R_LG));
+        i = i + 1;
+    }
+    k_text(ui, ui.fb, "Now playing", 32.0, (y + 134) as f64, TY_LG, 0xFFFFFF);
+    k_text(ui, ui.fr, "Liquid glass over live content", 32.0, (y + 150) as f64, TY_SM, 0xD8D8E8);
+    k_backdrop(ui, 40, y + 44, ui.w - 80, 64, 22, ui.th.s1, 110);
+    k_text(ui, ui.fb, "Frosted sheet", 60.0, (y + 72) as f64, TY_BASE, ui.th.text1);
+    k_text(ui, ui.fr, "Blur, lens and specular rim", 60.0, (y + 92) as f64, TY_SM, ui.th.text2);
+    y = y + 184;
+    k_glow(ui, 24, y + 10, 150, 44, R_LG, ui.th.accent, 22, 64);
+    let pb: Style = st_accent(ui);
+    pb.shadow = ELEV_0;
+    k_box(ui, 24, y + 10, 150, 44, pb);
+    k_edge_light(ui, 24, y + 10, 150, 44, R_LG, 70);
+    k_text_c(ui, ui.fb, "Primary", 99.0, (y + 38) as f64, TY_BASE, ui.th.on_accent);
     k_skeleton(ui, 196, y + 14, ui.w - 220, 12, R_SM);
     k_skeleton(ui, 196, y + 36, (ui.w - 220) * 2 / 3, 12, R_SM);
 }
