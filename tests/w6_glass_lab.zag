@@ -19,7 +19,9 @@
 //
 // `style` picks the material: regular | clear | thick | lit (pointer light +
 // press) | legible (white content, legibility 1) | legible0 (same, legibility 0)
-// | light (a white page backdrop) | light0 (same, adaptive edge off) | before (the pre-W6 look: glass_default with the app's old numbers).
+// | light (a white page backdrop) | light0 (same, adaptive edge off) | milk
+// (glass_light, the light-appearance frost, on the busy backdrop) | milkl
+// (glass_light on the white page) | blur18/24/40, win24/40 (blur timing) | before (the pre-W6 look: glass_default with the app's old numbers).
 
 @import("std:rt")
 @import("../core/math.zag") as m
@@ -285,8 +287,28 @@ fn is_text(name: @borrows []u8) bool {
     return _zag_strcmp(name, "legible") || _zag_strcmp(name, "legible0");
 }
 
+// Blur benchmarks: one panel (the Display panel's size, 352x522 pt) or a
+// whole window (1200x780 pt) of regular glass with a big frost, to time the
+// blur. blur18 | blur24 | blur40 | win24 | win40.
+fn bench_blur(name: @borrows []u8) f64 {
+    if (_zag_strcmp(name, "blur18")) { return 18.0; }
+    if (_zag_strcmp(name, "blur24")) { return 24.0; }
+    if (_zag_strcmp(name, "blur40")) { return 40.0; }
+    if (_zag_strcmp(name, "win24")) { return 24.0; }
+    if (_zag_strcmp(name, "win40")) { return 40.0; }
+    if (_zag_strcmp(name, "blur0")) { return 0.001; }
+    if (_zag_strcmp(name, "win0")) { return 0.001; }
+    return 0.0;
+}
+
+fn BENCH_REPS() i32 { return 10; }
+
+fn bench_win(name: @borrows []u8) bool {
+    return _zag_strcmp(name, "win24") || _zag_strcmp(name, "win40") || _zag_strcmp(name, "win0");
+}
+
 fn is_light(name: @borrows []u8) bool {
-    return _zag_strcmp(name, "light") || _zag_strcmp(name, "light0");
+    return _zag_strcmp(name, "light") || _zag_strcmp(name, "light0") || _zag_strcmp(name, "milkl");
 }
 
 // ── the shapes ─────────────────────────────────────────────────────────────
@@ -305,6 +327,7 @@ fn style(g: glass.Glass, name: @borrows []u8, S: f64) glass.Glass {
     let p: glass.Glass = glass.glass_regular(g.x, g.y, g.w, g.h);
     if (_zag_strcmp(name, "clear")) { p = glass.glass_clear(g.x, g.y, g.w, g.h); }
     if (_zag_strcmp(name, "thick")) { p = glass.glass_thick(g.x, g.y, g.w, g.h); }
+    if (_zag_strcmp(name, "milk") || _zag_strcmp(name, "milkl")) { p = glass.glass_light(g.x, g.y, g.w, g.h); }
     p.radius = g.radius;
     // The presets are authored in points; scale the pixel-unit fields.
     if (S != 1.0) {
@@ -336,7 +359,26 @@ fn shapes(fb: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8) i32 {
     let ar: f64 = 34.0 * S;
     let cr: f64 = 6.0 * S;
     let list: i32 = 0;
-    while (list < 9) {
+    let nlist: i32 = 9;
+    if (bench_blur(name) > 0.0) {
+        let bg: glass.Glass = shape(708.0, 78.0, 352.0, 522.0, 28.0, S, name);
+        if (bench_win(name)) { bg = shape(120.0, 60.0, 1200.0, 780.0, 24.0, S, name); }
+        bg.blur = bench_blur(name) * S;
+        // Stacked BENCH_REPS() times so the frame time resolves the panel's
+        // own cost (each copy snapshots, blurs and shades the one below).
+        let rep: i32 = 0;
+        while (rep < BENCH_REPS()) {
+            if (hdr.fb_recording(fb)) {
+                cmds.glass_cmd(fb, bg, 1, 0.0, sdy, ar, 0.22, cr, 0.10);
+            } else {
+                glass.paint_shadowed(bg, fb, 0.0, sdy, ar, 0.22, cr, 0.10);
+            }
+            n = n + 1;
+            rep = rep + 1;
+        }
+        nlist = 0;
+    }
+    while (list < nlist) {
         let g: glass.Glass = shape(90.0, 120.0, 620.0, 400.0, 40.0, S, name);
         if (list == 1) { g = shape(90.0, 770.0, 620.0, 84.0, 42.0, S, name); }
         if (list == 2) { g = shape(790.0, 130.0, 300.0, 76.0, 38.0, S, name); }
@@ -429,7 +471,8 @@ fn main() i32 {
     if (do_cpu) { let _n: i32 = shapes(&cpu, S, name); }
     let t1: i64 = _zag_clock_monotonic_ms();
 
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h, w * h, w * h, w * h);
+    // Staging: twice the frame, so the whole-window bench (win*) snapshot fits.
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h * 2, w * h * 2, w * h, w * h * 2);
     let rgb_out: *u8 = _zag_malloc(w * h * 3) as *u8;
     let gf: *u8 = _zag_malloc(w * h * 12) as *u8;
     let fails: i32 = 0;
@@ -466,6 +509,30 @@ fn main() i32 {
             let tb: i64 = _zag_clock_monotonic_ms();
             if (tb - ta < bbest) { bbest = tb - ta; }
             it = it + 1;
+        }
+        if (bench_blur(name) > 0.0) {
+            // Resolve only (no encode, no readback): the ten stacked panels'
+            // snapshot + shadow + blur + material, against the bare frame.
+            let rb: i64 = 1000000;
+            let r0: i64 = 1000000;
+            let k: i32 = 0;
+            while (k < 8) {
+                let _a: i32 = record_frame(&rec, S, name, 1);
+                let ta: i64 = _zag_clock_monotonic_ms();
+                let _r: i32 = gp.fbg_resolve(&gpu, &rec);
+                let tb: i64 = _zag_clock_monotonic_ms();
+                if (tb - ta < rb) { rb = tb - ta; }
+                let _b: i32 = record_frame(&rec, S, name, 0);
+                let tc: i64 = _zag_clock_monotonic_ms();
+                let _r2: i32 = gp.fbg_resolve(&gpu, &rec);
+                let td: i64 = _zag_clock_monotonic_ms();
+                if (td - tc < r0) { r0 = td - tc; }
+                k = k + 1;
+            }
+            _zag_print("bench_resolve_ms(x"); print_i32(BENCH_REPS()); _zag_print(")=");
+            _zag_print(_zag_i64_to_str(rb)); _zag_print(" bare_ms="); _zag_print(_zag_i64_to_str(r0));
+            _zag_print(" per_panel_us="); _zag_print(_zag_i64_to_str(((rb - r0) * 1000) / (BENCH_REPS() as i64)));
+            _zag_println("");
         }
         if (do_cpu) {
             let _z2: i32 = record_frame(&rec, S, name, 1);

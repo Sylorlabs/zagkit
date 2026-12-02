@@ -50,7 +50,6 @@ fn main() i32 {
     let frames: i32 = -1;
     if (_zag_argc() > 1) { frames = _zag_str_to_i64(_zag_arg(1)) as i32; }
 
-    let p: ui.Pal = ui.palette();
     // Points: the UI and the pointer live here.
     let w: i32 = appui.W();
     let h: i32 = appui.H();
@@ -72,6 +71,8 @@ fn main() i32 {
 
     let fb: hdr.Fb = hdr.fb_new_scaled(w, h, sc);
     let app: appui.App = appui.app_new();
+    app.theme = appui.theme_target(&app);
+    let p: ui.Pal = appui.pal_at(app.theme);
     let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(sc), OUT_PX(sc), pw * ph, SH_PX(sc));
     let capbuf: *u8 = _zag_malloc(256) as *u8;
     let caplen: i32 = gp.report(&gpu, capbuf, 256);
@@ -98,12 +99,14 @@ fn main() i32 {
             cmds.reset(&bg);
             cmds.glyph_reset(&bg);
             hdr.fb_set_record(&bg, 1);
-            appui.wallpaper(&bg);
-            appui.window_chrome(&bg, &p, &ty);
+            appui.bake(&bg, app.theme, &ty);
             hdr.fb_set_record(&bg, 0);
             if (gp.fbg_bake(&gpu, &bg) == 0) { atlases_ok = 0; }
         }
     }
+    // The theme the static layer was last baked at (GPU / CPU).
+    let baked_t: f64 = app.theme;
+    let baked_cpu_t: f64 = app.theme;
 
     _zag_print("scale="); print_i32(sc as i32);
     _zag_print(" px="); print_i32(pw); _zag_print("x"); print_i32(ph);
@@ -188,6 +191,21 @@ fn main() i32 {
                      ((now - t_start) as f64) * 0.001, dts);
         let mx: f64 = host.mouse_x(&win);
         let my: f64 = host.mouse_y(&win);
+        // The appearance morph: step the theme and re-bake the static layer
+        // when it moved. While it moves the frame counts as a change, so the
+        // idle skip cannot freeze a half-finished morph.
+        let tt: f64 = appui.theme_step(&ctx, &app);
+        p = appui.pal_at(tt);
+        if (tt != baked_t) { t_change = now; }
+        if (gpu_frame == 1 && atlases_ok == 1 && tt != baked_t) {
+            cmds.reset(&bg);
+            cmds.glyph_reset(&bg);
+            hdr.fb_set_record(&bg, 1);
+            appui.bake(&bg, tt, &ty);
+            hdr.fb_set_record(&bg, 0);
+            if (gp.fbg_bake(&gpu, &bg) == 0) { atlases_ok = 0; }
+            baked_t = tt;
+        }
         let on_gpu: i32 = 0;
         let via_metal: i32 = 0;
         if (gpu_frame == 1 && atlases_ok == 1) {
@@ -223,10 +241,10 @@ fn main() i32 {
         }
         if (on_gpu == 0) {
             cpu_frames = cpu_frames + 1;
-            if (baked_cpu == 0) {
-                appui.wallpaper(&bg);
-                appui.window_chrome(&bg, &p, &ty);
+            if (baked_cpu == 0 || baked_cpu_t != app.theme) {
+                appui.bake(&bg, app.theme, &ty);
                 baked_cpu = 1;
+                baked_cpu_t = app.theme;
             }
             hdr.fb_copy(&fb, &bg);
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);

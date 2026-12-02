@@ -156,7 +156,7 @@ pub fn from_f32_bits(bits: i32) f64 {
 // original material, then the W6 terms (tint, vibrancy, adaptation, glow,
 // pointer light, smooth union).
 
-pub fn params_lanes() i32 { return 55; }
+pub fn params_lanes() i32 { return 56; }
 
 // Store one 32-bit lane as four little-endian bytes into a byte buffer.
 // Everything crossing a GPU buffer boundary goes through here (or through the
@@ -239,6 +239,7 @@ pub fn params_fill(dst: @borrows_mut *u8, fb_w: i32, fb_h: i32,
     lane(dst, 52, f32_bits(g.bw));
     lane(dst, 53, f32_bits(g.bh));
     lane(dst, 54, f32_bits(g.legibility));
+    lane(dst, 55, f32_bits(g.milk));
 }
 
 // ── shader ─────────────────────────────────────────────────────────────────
@@ -329,12 +330,24 @@ pub fn shadow_params_fill(dst: @borrows_mut *u8, bx: i32, by: i32, bw: i32, bh: 
 
 pub fn blur_params_fill(dst: @borrows_mut *u8, w: i32, h: i32, sigma: f64,
                         dir: i32, radius: i32) void {
+    blur_params_full(dst, w, h, sigma, dir, radius, 0, 0, 1);
+}
+
+// The whole `struct B` (32 bytes): modes 2 (box downsample) and 3 (bilinear
+// upsample) also need the source size and the factor.
+pub fn blur_params_full(dst: @borrows_mut *u8, w: i32, h: i32, sigma: f64,
+                        dir: i32, radius: i32, sw: i32, sh: i32, f: i32) void {
     lane(dst, 0, w);
     lane(dst, 1, h);
     lane(dst, 2, f32_bits(sigma));
     lane(dst, 3, dir);
     lane(dst, 4, radius);
+    lane(dst, 5, sw);
+    lane(dst, 6, sh);
+    lane(dst, 7, f);
 }
+
+pub fn blur_params_bytes() i32 { return 32; }
 
 // ── compose parameter blocks ───────────────────────────────────────────────
 //

@@ -58,3 +58,4 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 4. Toggle colour blend in OKLab
 5. Picking Light should switch the theme live; the light wallpaper and panel edge are weak
 6. Kit: stair-step corners on the fx-gallery glass card; the kit glass still uses a box blur; the tab bar isn't glass
+- 2026-12-02: design loop 2: footer pill Apply button, OKLab colour blends, a live Light/Dark/Auto morph (palette in OKLab, a pastel light wallpaper, milky light glass, GPU re-bake per morph frame), two header tiers, a hairline dock rim, a dusk-lake album art, a 300-frame tour. Glass loop 2 checkpointed mid-flight (milk param, half-res blur in progress). Renders: frame.png, frame-light.jpg, theme-morph.jpg.

@@ -96,58 +96,110 @@ fn main() i32 {
     // One framebuffer, blurred twice: once by the GPU probe and once by
     // `hdr.fb_blur`, from the same snapshot and the same sigma. The CPU blur
     // writes its result into the snapshot's blur buffer, which `snap_value`
-    // reads, so the comparison is like for like.
-    let bsrc: hdr.Fb = hdr.fb_new(w, h);
-    scene(&bsrc);
-    let bd: *u8 = _zag_malloc(8) as *u8;
-    let brc: i32 = gp.blur_probe(&gpu, &bsrc, rx0, ry0, rx1, ry1, 6.0, bd);
-    let bw: i32 = le32(bd, 0);
-    let bh: i32 = le32(bd, 4);
-    _zag_print("blur_probe="); print_i32(brc);
-    _zag_print(" region="); print_i32(bw);
-    _zag_print("x"); print_i32(bh);
-    _zag_println("");
-
-    // Read the GPU region back before the CPU reference touches anything.
+    // reads, so the comparison is like for like. Radius 6 is the full-
+    // resolution Gaussian; 16 and 40 take the reduced-resolution path (factor
+    // 2 and 4: box down, Gaussian, bilinear up) and must agree just as well.
     let bwmax: i32 = w * h * 3;
     let gpu_blur: *u8 = _zag_malloc(bwmax * 4) as *u8;
-    if (bw > 0 && bh > 0 && bw * bh <= w * h) {
-        gp.blur_read(&gpu, gpu_blur, bw * bh);
-    }
-    // The CPU reference over the identical snapshot: `blur_probe` left the
-    // snapshot in place, so `fb_blur` partitions exactly the same region.
-    hdr.fb_blur(&bsrc, 6.0);
-
+    let bd: *u8 = _zag_malloc(8) as *u8;
     let bworst: f64 = 0.0;
-    if (bw > 0 && bh > 0 && bw * bh <= w * h) {
-        let bsum: f64 = 0.0;
-        let bcnt: i32 = 0;
-        let byi: i32 = 0;
-        while (byi < bh) {
-            let bxi: i32 = 0;
-            while (bxi < bw) {
-                let o: i32 = ((byi * bw + bxi) * 3) * 4;
-                let gr: f64 = f32_at(gpu_blur, o);
-                let gm: f64 = f32_at(gpu_blur, o + 4);
-                let gb: f64 = f32_at(gpu_blur, o + 8);
-                let cr: m.V3 = hdr.snap_value(&bsrc, rx0 - 2 + bxi, ry0 - 2 + byi);
-                let dr: f64 = m.abs_d(gr - cr.x);
-                let dg: f64 = m.abs_d(gm - cr.y);
-                let db: f64 = m.abs_d(gb - cr.z);
-                let d: f64 = m.max_d(dr, m.max_d(dg, db));
-                if (d > bworst) { bworst = d; }
-                bsum = bsum + d;
-                bcnt = bcnt + 1;
-                bxi = bxi + 1;
-            }
-            byi = byi + 1;
+    let brc: i32 = 1;
+    let pass: i32 = 0;
+    while (pass < 3) {
+        let rad: f64 = 6.0;
+        if (pass == 1) { rad = 16.0; }
+        if (pass == 2) { rad = 40.0; }
+        let bsrc: hdr.Fb = hdr.fb_new(w, h);
+        scene(&bsrc);
+        let rc1: i32 = gp.blur_probe(&gpu, &bsrc, rx0, ry0, rx1, ry1, rad, bd);
+        if (rc1 == 0) { brc = 0; }
+        let bw: i32 = le32(bd, 0);
+        let bh: i32 = le32(bd, 4);
+        _zag_print("blur_probe="); print_i32(rc1);
+        _zag_print(" radius="); print_i32(rad as i32);
+        _zag_print(" factor="); print_i32(hdr.blur_factor(rad));
+        _zag_print(" region="); print_i32(bw);
+        _zag_print("x"); print_i32(bh);
+        _zag_println("");
+        // Read the GPU region back before the CPU reference touches anything.
+        if (bw > 0 && bh > 0 && bw * bh <= w * h) {
+            gp.blur_read(&gpu, gpu_blur, bw * bh);
         }
-        _zag_print("blur_worst="); _zag_println(_zag_i64_to_str((bworst * 10000.0) as i64));
-        _zag_print("blur_mean="); _zag_println(_zag_i64_to_str((bsum / (bcnt as f64) * 1000000.0) as i64));
+        // The CPU reference over the identical snapshot: `blur_probe` left the
+        // snapshot in place, so `fb_blur` partitions exactly the same region.
+        hdr.fb_blur(&bsrc, rad);
+        let pworst: f64 = 0.0;
+        if (bw > 0 && bh > 0 && bw * bh <= w * h) {
+            let bsum: f64 = 0.0;
+            let bcnt: i32 = 0;
+            let byi: i32 = 0;
+            while (byi < bh) {
+                let bxi: i32 = 0;
+                while (bxi < bw) {
+                    let o: i32 = ((byi * bw + bxi) * 3) * 4;
+                    let gr: f64 = f32_at(gpu_blur, o);
+                    let gm: f64 = f32_at(gpu_blur, o + 4);
+                    let gb: f64 = f32_at(gpu_blur, o + 8);
+                    let cr: m.V3 = hdr.snap_value(&bsrc, rx0 - 2 + bxi, ry0 - 2 + byi);
+                    let dr: f64 = m.abs_d(gr - cr.x);
+                    let dg: f64 = m.abs_d(gm - cr.y);
+                    let db: f64 = m.abs_d(gb - cr.z);
+                    let d: f64 = m.max_d(dr, m.max_d(dg, db));
+                    if (d > pworst) { pworst = d; }
+                    bsum = bsum + d;
+                    bcnt = bcnt + 1;
+                    bxi = bxi + 1;
+                }
+                byi = byi + 1;
+            }
+            _zag_print("  blur_worst="); _zag_print(_zag_i64_to_str((pworst * 10000.0) as i64));
+            _zag_print(" blur_mean="); _zag_println(_zag_i64_to_str((bsum / (bcnt as f64) * 1000000.0) as i64));
+        } else {
+            brc = 0;
+        }
+        if (pworst > bworst) { bworst = pworst; }
+        // Quality: the reduced-resolution result against the exact full-
+        // resolution Gaussian of the same radius, on this busy scene.
+        if (hdr.blur_factor(rad) > 1) {
+            let ex: hdr.Fb = hdr.fb_new(w, h);
+            scene(&ex);
+            hdr.fb_snap(&ex, rx0 - 2, ry0 - 2, rx1 + 2, ry1 + 2);
+            hdr.fb_blur_exact(&ex, rad);
+            // Away from the snapshot's own edge (3 sigma): there the two clamp
+            // a different edge (one pixel against an f-pixel block mean), and
+            // a panel never samples there — its snapshot reaches 8 sigma
+            // beyond its outline (render/glass.zag `paint_px`).
+            let mg: i32 = hdr.blur_taps(rad);
+            let qworst: f64 = 0.0;
+            let qsum: f64 = 0.0;
+            let qy: i32 = ry0 - 2 + mg;
+            while (qy < ry1 + 2 - mg) {
+                let qx: i32 = rx0 - 2 + mg;
+                while (qx < rx1 + 2 - mg) {
+                    let a: m.V3 = hdr.snap_value(&bsrc, qx, qy);
+                    let e: m.V3 = hdr.snap_value(&ex, qx, qy);
+                    let d: f64 = m.max_d(m.abs_d(a.x - e.x), m.max_d(m.abs_d(a.y - e.y), m.abs_d(a.z - e.z)));
+                    if (d > qworst) { qworst = d; }
+                    qsum = qsum + d;
+                    qx = qx + 1;
+                }
+                qy = qy + 1;
+            }
+            let qn: f64 = ((rx1 - rx0 + 4 - mg * 2) * (ry1 - ry0 + 4 - mg * 2)) as f64;
+            _zag_print("  vs_exact_worst="); _zag_print(_zag_i64_to_str((qworst * 10000.0) as i64));
+            _zag_print("e-4 vs_exact_mean="); _zag_print(_zag_i64_to_str((qsum / qn * 10000.0) as i64));
+            _zag_println("e-4");
+            if (qworst > 0.03) {
+                _zag_println("  FAIL: the reduced-resolution blur strays from the exact Gaussian");
+                fails = fails + 1;
+            }
+            hdr.fb_free(&ex);
+        }
+        hdr.fb_free(&bsrc);
+        pass = pass + 1;
     }
     _zag_free(gpu_blur as *i8);
     _zag_free(bd as *i8);
-    hdr.fb_free(&bsrc);
     if (brc == 0) {
         _zag_println("  FAIL: the GPU blur did not run");
         fails = fails + 1;

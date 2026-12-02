@@ -75,6 +75,7 @@ struct P {
     float bw;
     float bh;
     float legib;      // legibility (backdrop-adaptive dimming), 0..1
+    float milk;       // light-appearance frost, 0..1
 };
 
 static inline float sat(float v) { return clamp(v, 0.0f, 1.0f); }
@@ -334,7 +335,9 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float lband = exp(-depth / (bev * 0.45f));
     float lt = (depth - p.rimw * 1.6f) / (p.rimw * 1.1f);
     float lline = exp(-lt * lt);
-    float lshade = 1.0f - light * (0.25f * lband + 0.55f * lline);
+    // The ring only over genuinely bright backdrops (see glass.zag).
+    float lring = smoothstep(0.50f, 0.92f, lum0) * p.adapt;
+    float lshade = 1.0f - light * 0.25f * lband - lring * 0.50f * lline;
 
     // ── vibrancy + adaptive contrast ──
     float lum = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
@@ -358,6 +361,21 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
         sr = max(lum3 + (sr * sl - lum3) * ch, 0.0f);
         sg = max(lum3 + (sg * sl - lum3) * ch, 0.0f);
         sb = max(lum3 + (sb * sl - lum3) * ch, 0.0f);
+    }
+
+    // ── milk: the light-appearance frost (see glass.zag) ──
+    if (p.milk > 0.0f) {
+        float mk = sat(p.milk);
+        float lm = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+        float keep = 1.0f - 0.45f * mk;
+        sr = lm + (sr - lm) * keep;
+        sg = lm + (sg - lm) * keep;
+        sb = lm + (sb - lm) * keep;
+        float thin = 1.0f - 0.40f * exp(-depth / (bev * 0.50f));
+        float va = 0.72f * mk * thin;
+        sr = sr * (1.0f - va) + va * 0.86f;
+        sg = sg * (1.0f - va) + va * 0.88f;
+        sb = sb * (1.0f - va) + va * 0.92f;
     }
 
     // ── absorption ──
@@ -402,7 +420,11 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float3 HF = normalize(float3(p.fx, p.fy, p.fz + 1.0f));
     float ndhf = sat(dot(float3(nx, ny, nz), HF));
     float sf = p.spec * p.fill * pow(ndhf, float(expo / 3));
-    float lit = sk + sf;
+    // Capped at the lobes' value on the flat face: the broad lobes peaked
+    // half-way across the bevel and read as a milky band (see glass.zag).
+    float sk0 = p.spec * pow(sat(H.z), float(expo)) * smoothstep(0.0f, 0.35f, sat(p.lz));
+    float sf0 = p.spec * p.fill * pow(sat(HF.z), float(expo / 3));
+    float lit = min(sk, sk0) + min(sf, sf0);
 
     // ── pointer light ──
     float pg = 0.0f;

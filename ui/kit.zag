@@ -69,6 +69,9 @@ pub struct Pal {
     light: i32,
     ink: m.V3,
     ink_a: f64,
+    // How light the appearance is, 0 (dark) .. 1 (light). Fractional while the
+    // theme cross-fades; `light` is just this rounded, for binary choices.
+    lt: f64,
 }
 
 pub fn palette() Pal {
@@ -87,6 +90,7 @@ pub fn palette() Pal {
         .light = 0,
         .ink = m.v3(1.0, 1.0, 1.0),
         .ink_a = 1.0,
+        .lt = 0.0,
     };
 }
 
@@ -105,6 +109,39 @@ pub fn palette_light() Pal {
         .light = 1,
         .ink = m.v3(lin(0.10), lin(0.10), lin(0.16)),
         .ink_a = 0.78,
+        .lt = 1.0,
+    };
+}
+
+// The palette part-way between dark (t = 0) and light (t = 1): every colour
+// mixed in OKLab, so the morph passes through clean neutrals instead of the
+// brown-grey a linear RGB fade gives text and the accent.
+pub fn palette_mix(t: f64) Pal {
+    let d: Pal = palette();
+    let l: Pal = palette_light();
+    let k: f64 = m.saturate(t);
+    if (k <= 0.0) { return d; }
+    if (k >= 1.0) { return l; }
+    let lt_i: i32 = 0;
+    if (k >= 0.5) { lt_i = 1; }
+    // Text crosses on a steeper curve than the surfaces. Text and the surface
+    // under it run in opposite directions, so at a shared midpoint both would
+    // be the same grey and every label would vanish for a tenth of a second;
+    // crossing in the middle third keeps the dip to a frame or two.
+    let kt: f64 = m.smoothstep(0.32, 0.68, k);
+    return Pal{
+        .text = anim.mix_oklab(d.text, l.text, kt),
+        .dim = anim.mix_oklab(d.dim, l.dim, kt),
+        .faint = anim.mix_oklab(d.faint, l.faint, kt),
+        .accent = anim.mix_oklab(d.accent, l.accent, k),
+        .warn = anim.mix_oklab(d.warn, l.warn, k),
+        .danger = anim.mix_oklab(d.danger, l.danger, k),
+        .white = d.white,
+        .black = d.black,
+        .light = lt_i,
+        .ink = anim.mix_oklab(d.ink, l.ink, k),
+        .ink_a = m.mix_d(d.ink_a, l.ink_a, k),
+        .lt = k,
     };
 }
 
@@ -474,22 +511,16 @@ pub fn card(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f
 // No sheen line along the top — a 1 px highlight across a window is the
 // skeuomorphic tell; the hairline border alone defines the edge.
 pub fn window_direct(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
-                     radius: f64, alpha: f64, light: i32) void {
-    // One material shadow dropped 20 pt: the plateau fix in render/glass.zag
-    // shades directly under an offset shape, so the hand-stacked box shadow that
-    // faked the direction (and banded) is gone.
-    surface_shadow(fb, x, y, w, h, radius, 18.0, 56.0, 0.46);
-    if (light != 0) {
-        draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, radius + 1.0, m.v3(1.0, 1.0, 1.0), 0.50);
-        draw.vgrad_box(fb, x, y, w, h, radius,
-                       m.v3(lin(0.965), lin(0.962), lin(0.975)),
-                       m.v3(lin(0.930), lin(0.928), lin(0.945)), alpha, 1.0);
-        return;
-    }
-    draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, radius + 1.0, m.v3(1.0, 1.0, 1.0), 0.10);
-    draw.vgrad_box(fb, x, y, w, h, radius,
-                   m.v3(lin(0.112), lin(0.110), lin(0.134)),
-                   m.v3(lin(0.080), lin(0.078), lin(0.098)), alpha, 1.0);
+                     radius: f64, alpha: f64, lt: f64) void {
+    // One material shadow dropped 18 pt: the plateau fix in render/glass.zag
+    // shades directly under an offset shape. Lighter in the light appearance,
+    // where a dark halo on a pastel wallpaper reads as dirt.
+    let k: f64 = m.saturate(lt);
+    surface_shadow(fb, x, y, w, h, radius, 18.0, 56.0, m.mix_d(0.46, 0.20, k));
+    draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, radius + 1.0, m.v3(1.0, 1.0, 1.0), m.mix_d(0.10, 0.70, k));
+    let top: m.V3 = anim.mix_oklab(m.v3(lin(0.112), lin(0.110), lin(0.134)), m.v3(lin(0.975), lin(0.972), lin(0.985)), k);
+    let bot: m.V3 = anim.mix_oklab(m.v3(lin(0.080), lin(0.078), lin(0.098)), m.v3(lin(0.945), lin(0.942), lin(0.960)), k);
+    draw.vgrad_box(fb, x, y, w, h, radius, top, bot, m.mix_d(alpha, alpha * 0.92, k), 1.0);
 }
 
 // An app icon: a continuous-corner tile with a vertical gradient, a border and
@@ -546,17 +577,16 @@ pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     let sh: f64 = 26.0;
     let sx: f64 = x + w - sw - 14.0;
     let sy: f64 = y + (h - sh) * 0.5;
-    // The colour change is quicker than the knob's travel: a linear cross-fade
-    // over the whole flight sits half-blue over the translucent track for a
-    // tenth of a second, a muddy lavender on coloured glass. Sharpened, the
-    // track is grey or blue for almost all of the motion.
-    let fill: f64 = m.smoothstep(0.22, 0.78, sw_on);
-    if (fill < 0.998) {
-        draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.ink, (0.16 + hot * 0.04) * p.*.ink_a * (1.0 - fill * 0.7));
-    }
-    if (fill > 0.002) {
-        draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, p.*.accent, fill);
-    }
+    // The track's colour is ONE fill, mixed in OKLab from the off-track (ink at
+    // its faint alpha) to the accent, with the alpha leading the colour: by the
+    // time the hue is half-way the track is already ~90% opaque, so the coloured
+    // glass behind it cannot bleed through and grey the midpoint. Two stacked
+    // fills (grey under a fading blue) was the muddy lavender of frames 84-88.
+    let fill: f64 = m.smoothstep(0.10, 0.90, sw_on);
+    let off_a: f64 = (0.16 + 0.06 * p.*.lt + hot * 0.04) * p.*.ink_a;
+    let lead: f64 = 1.0 - (1.0 - fill) * (1.0 - fill) * (1.0 - fill);
+    let tcol: m.V3 = anim.mix_oklab(p.*.ink, p.*.accent, fill);
+    draw.fill_box(fb, sx, sy, sw, sh, sh * 0.5, tcol, m.mix_d(off_a, 1.0, lead));
 
     // The knob stretches while pressed, the way a finger-sized switch does, and
     // along its travel while it moves (velocity in widths per second).
@@ -566,8 +596,10 @@ pub fn toggle_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     let kh: f64 = kd - m.min_d(speed * 0.25, 1.5);
     let kx: f64 = m.mix_d(sx + 2.0, sx + sw - 2.0 - kw, sw_on);
     let ky: f64 = sy + 2.0 + (kd - kh) * 0.5;
-    soft_shadow(fb, kx, ky, kw, kh, kh * 0.5, 3.0, 1.5, 0.18);
-    if (p.*.light != 0) { draw.fill_box(fb, kx - 0.5, ky - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.*.black, 0.06); }
+    // On light glass a white knob needs a firmer shadow and a hairline to
+    // separate from a near-white track.
+    soft_shadow(fb, kx, ky, kw, kh, kh * 0.5, 3.0, 1.5, 0.18 + 0.10 * p.*.lt);
+    if (p.*.lt > 0.01) { draw.fill_box(fb, kx - 0.5, ky - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.*.black, 0.09 * p.*.lt); }
     draw.fill_box(fb, kx, ky, kw, kh, kh * 0.5, p.*.white, 1.0);
 
     if ((f & 4) != 0) { return 1; }
@@ -609,7 +641,7 @@ pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     // The track thickens a touch while held, like the system slider.
     let thk: f64 = th + act * 2.0;
     let tyk: f64 = tyy - act * 1.0;
-    draw.fill_box(fb, tx, tyk, tw, thk, thk * 0.5, p.*.ink, (0.16 + hot * 0.03 + act * 0.04) * p.*.ink_a);
+    draw.fill_box(fb, tx, tyk, tw, thk, thk * 0.5, p.*.ink, (0.16 + 0.06 * p.*.lt + hot * 0.03 + act * 0.04) * p.*.ink_a);
     // The fill runs under the knob's centre so its end never shows as a cap.
     let kx: f64 = kr + (tw - kr * 2.0) * v + tx;
     draw.fill_box(fb, tx, tyk, kx - tx, thk, thk * 0.5, p.*.accent, 1.0);
@@ -620,9 +652,10 @@ pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
     let stretch: f64 = m.min_d(m.abs_d(vel) * 9.0, 7.0);
     let kw: f64 = kk * 2.0 + stretch;
     let kh: f64 = kk * 2.0 - stretch * 0.25;
-    soft_shadow(fb, kx - kw * 0.5, ky - kh * 0.5, kw, kh, kh * 0.5, 3.0 + act * 2.0, 1.5 + act * 1.0, 0.18 + act * 0.06);
-    if (p.*.light != 0) {
-        draw.fill_box(fb, kx - kw * 0.5 - 0.5, ky - kh * 0.5 - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.*.black, 0.06);
+    soft_shadow(fb, kx - kw * 0.5, ky - kh * 0.5, kw, kh, kh * 0.5, 3.0 + act * 2.0, 1.5 + act * 1.0,
+                0.18 + act * 0.06 + 0.10 * p.*.lt);
+    if (p.*.lt > 0.01) {
+        draw.fill_box(fb, kx - kw * 0.5 - 0.5, ky - kh * 0.5 - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.*.black, 0.09 * p.*.lt);
     }
     draw.fill_box(fb, kx - kw * 0.5, ky - kh * 0.5, kw, kh, kh * 0.5, p.*.white, 1.0);
 }
@@ -707,6 +740,35 @@ pub fn button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, 
     let bot: m.V3 = m.v3(accent.x * 0.94 * k, accent.y * 0.95 * k, accent.z * 0.97 * k);
     draw.vgrad_box(fb, bx, yy, bw, bh, r, top, bot, 1.0, 1.0);
     text.draw_centered(fb, a, x, w, y + h * 0.5 + 5.5, title, p.*.white, 1.0);
+    if ((f & 4) != 0) { return 1; }
+    return 0;
+}
+
+// A compact capsule action: the weight of a toolbar button, not a banner.
+// `fill` is the body colour and `fill_a` its opacity (1 = a filled primary, ~0.16
+// = a tinted secondary whose label then takes the colour); `ink` is the label.
+// The press squash and rebound match `button`. `lead` reserves room on the left
+// for a caller-drawn glyph, so the label stays optically centred with it.
+pub fn pill_button(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal, id: i32,
+                   a: @borrows *text.Atlas, x: f64, y: f64, w: f64, h: f64,
+                   title: @borrows []u8, fill: m.V3, fill_a: f64, ink: m.V3, lead: f64) i32 {
+    let f: i32 = slot(c, id, x, y, w, h);
+    let hot: f64 = pulse(c, id, (f & 1) as f64);
+    let prs: f64 = pulse_k(c, id + 1, ((f & 2) != 0) as f64, 600.0, 27.0);
+    let bw: f64 = w * (1.0 + 0.030 * prs);
+    let bh: f64 = h * (1.0 - 0.070 * prs);
+    let bx: f64 = x + (w - bw) * 0.5;
+    let by: f64 = y + (h - bh) * 0.5;
+    let r: f64 = bh * 0.5;
+    if (fill_a > 0.5) {
+        soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12);
+    }
+    let k: f64 = 1.0 + hot * 0.08 + prs * 0.06;
+    draw.fill_box(fb, bx, by, bw, bh, r, m.v3(fill.x * k, fill.y * k, fill.z * k),
+                  m.saturate(fill_a * (1.0 + hot * 0.35)));
+    let tw: f64 = text.width(a, title);
+    let tx: f64 = x + (w - tw + lead) * 0.5;
+    let _e: f64 = text.draw(fb, a, tx, y + h * 0.5 + 5.5, title, ink, 1.0);
     if ((f & 4) != 0) { return 1; }
     return 0;
 }

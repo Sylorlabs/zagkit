@@ -134,20 +134,28 @@ pub fn panel_h() f64 { return win_y() + win_h() - panel_y(); }
 pub fn content_x() f64 { return panel_x() + S6(); }
 pub fn content_w() f64 { return panel_w() - S6() * 2.0; }
 
+// Two header tiers, not three: the title, then each section's own label. The
+// old caption under the title ("Appearance, brightness and comfort") only
+// restated the controls below it. Sections then step on one 32 pt rhythm.
 pub fn ptitle_base() f64 { return panel_y() + 46.0; }
-pub fn psub_base() f64 { return panel_y() + 68.0; }
-pub fn seg_label_base() f64 { return panel_y() + 108.0; }
-pub fn seg_y() f64 { return panel_y() + 120.0; }
+pub fn seg_label_base() f64 { return panel_y() + 86.0; }
+pub fn seg_y() f64 { return panel_y() + 98.0; }
 pub fn seg_h() f64 { return 36.0; }
-pub fn slider_y() f64 { return seg_y() + seg_h() + S6(); }
+pub fn slider_y() f64 { return seg_y() + seg_h() + S8(); }
 pub fn slider_h() f64 { return ROW_CTRL(); }
-pub fn slider2_y() f64 { return slider_y() + slider_h() + S4(); }
-pub fn tgroup_y() f64 { return slider2_y() + slider_h() + S6(); }
+pub fn slider2_y() f64 { return slider_y() + slider_h() + S3(); }
+pub fn tgroup_y() f64 { return slider2_y() + slider_h() + S8(); }
 pub fn toggle_h() f64 { return 52.0; }
 pub fn toggle1_y() f64 { return tgroup_y(); }
 pub fn toggle2_y() f64 { return tgroup_y() + toggle_h(); }
-pub fn apply_btn_h() f64 { return 44.0; }
-pub fn apply_btn_y() f64 { return panel_y() + panel_h() - S6() - 4.0 - apply_btn_h(); }
+// The footer: a hairline 32 pt under the switches, then one row with a status
+// line on the left and a compact trailing Apply — a toolbar-weight action, not
+// a full-width banner that outweighs every control above it.
+pub fn footer_sep_y() f64 { return tgroup_y() + toggle_h() * 2.0 + S8(); }
+pub fn apply_btn_h() f64 { return 34.0; }
+pub fn apply_btn_w() f64 { return 108.0; }
+pub fn apply_btn_x() f64 { return content_x() + content_w() - apply_btn_w(); }
+pub fn apply_btn_y() f64 { return (footer_sep_y() + panel_y() + panel_h()) * 0.5 - apply_btn_h() * 0.5; }
 // The slider tracks sit 26 pt in from the column, with a small and a large
 // glyph on their line.
 pub fn slider_inset() f64 { return 26.0; }
@@ -182,36 +190,102 @@ pub struct App {
     clicked_row: i32,
     applied: i32,
     apply_flash: f64,
+    // The appearance actually shown, 0 dark .. 1 light; it chases
+    // `appearance` on a spring (theme_step) and the hosts re-bake the static
+    // layer whenever it moves.
+    theme: f64,
 }
 
 pub fn app_new() App {
     return App{
         .night = 1, .truetone = 0, .motion = 1, .brightness = 0.62, .volume = 0.48,
-        .appearance = 1, .clicked_row = 0, .applied = 0, .apply_flash = 0.0,
+        .appearance = 1, .clicked_row = 0, .applied = 0, .apply_flash = 0.0, .theme = 0.0,
     };
 }
 
-// ── the wallpaper, baked once ──────────────────────────────────────────────
+// ── appearance ─────────────────────────────────────────────────────────────
+//
+// Light, Dark and Auto in the panel switch the whole demo. The shown theme is a
+// number, 0 dark .. 1 light, that chases the setting on a critically damped
+// spring (no overshoot: a theme must not flash past light into "lighter"), so a
+// switch is a ~0.5 s morph. Every themed colour is mixed in OKLab from that
+// number (ui.palette_mix and the mixes below), the glass parameters lerp, and
+// the static layer — wallpaper and window — is re-baked on the GPU on each
+// frame of the morph (one small command list; idle frames never re-bake).
+// Auto resolves to dark: it is evening in the demo's world.
 
-// An aurora: a deep indigo field with five large, soft colour lights. They are
-// placed so each glass surface has colour to bend — magenta and amber behind the
-// Display panel, teal and violet under the dock — and the window, which is
-// translucent, picks up a faint tint from them.
-pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void {
+fn ID_THEME() i32 { return 45; }
+
+pub fn theme_target(app: @borrows *App) f64 {
+    if (app.*.appearance == 0) { return 1.0; }
+    return 0.0;
+}
+
+// Step the shown theme toward the setting; returns it, snapped to the ends.
+pub fn theme_step(c: @borrows_mut *ui.Ctx, app: @borrows_mut *App) f64 {
+    let t: f64 = m.saturate(ui.pulse_k(c, ID_THEME(), theme_target(app), 64.0, 16.0));
+    if (t < 0.0015) { t = 0.0; }
+    if (t > 0.9985) { t = 1.0; }
+    app.*.theme = t;
+    return t;
+}
+
+// The palette the UI is drawn in at theme `t`.
+pub fn pal_at(t: f64) ui.Pal { return ui.palette_mix(t); }
+
+// The static layer at theme `t`: wallpaper, then the window.
+pub fn bake(fb: @borrows_mut *hdr.Fb, t: f64, ty: @borrows *tp.Type) void {
+    let p: ui.Pal = ui.palette_mix(t);
+    wallpaper_t(fb, t);
+    window_chrome(fb, &p, ty);
+}
+
+// Theme-mixed colour from two sRGB triples.
+fn tmix(t: f64, dr: f64, dg: f64, db: f64, lr: f64, lg: f64, lb: f64) m.V3 {
+    return anim.mix_oklab(srgb(dr, dg, db), srgb(lr, lg, lb), t);
+}
+
+// ── the wallpaper ──────────────────────────────────────────────────────────
+
+// Dark: an aurora — a deep indigo field with soft colour lights placed so each
+// glass surface has colour to bend (orchid and amber behind the Display panel,
+// teal and violet under the dock); the translucent window picks up a tint.
+//
+// Light: the same aurora at dawn — a pale lavender field whose lights are
+// pastels (periwinkle, sky, rose, peach, mint), each a gentle additive lift
+// that tops out just under white, so nothing clips and the glass still has
+// colour to refract. The lights are additive, so drawing the dark set at
+// (1 - t) and the light set at t over a mixed base is an exact cross-fade.
+// The dark wallpaper (what the bake fixture compares).
+pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void { wallpaper_t(fb, 0.0); }
+
+pub fn wallpaper_t(fb: @borrows_mut *hdr.Fb, t: f64) void {
     let w: f64 = W() as f64;
     let h: f64 = H() as f64;
-    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0, srgb(0.070, 0.060, 0.160), srgb(0.035, 0.030, 0.080), 1.0, 1.0);
-    // Broad fields first, then the brighter cores, so the colours mix like light.
-    draw.glow(fb, 160.0, 40.0, 820.0, srgb(0.36, 0.26, 0.92), 0.55, 1.8);
-    draw.glow(fb, 760.0, -60.0, 560.0, srgb(0.16, 0.44, 1.00), 0.45, 1.9);
-    // Behind the Display panel: orchid rather than hot magenta, so the panel's
-    // transmission sits between the indigo and the blue accent instead of
-    // fighting both.
-    draw.glow(fb, 1000.0, 300.0, 600.0, srgb(0.74, 0.28, 0.86), 0.58, 1.8);
-    draw.glow(fb, 1080.0, 740.0, 560.0, srgb(1.00, 0.50, 0.24), 0.62, 1.8);
-    draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.10, 0.66, 0.72), 0.50, 1.8);
-    draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.52, 0.30, 0.96), 0.38, 2.0);
-    draw.glow(fb, 920.0, 140.0, 300.0, srgb(0.86, 0.66, 1.00), 0.16, 2.2);
+    let k: f64 = m.saturate(t);
+    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0,
+                   tmix(k, 0.070, 0.060, 0.160, 0.835, 0.835, 0.945),
+                   tmix(k, 0.035, 0.030, 0.080, 0.900, 0.860, 0.925), 1.0, 1.0);
+    let d: f64 = 1.0 - k;
+    if (d > 0.0) {
+        // Broad fields first, then the brighter cores, so the colours mix like light.
+        draw.glow(fb, 160.0, 40.0, 820.0, srgb(0.36, 0.26, 0.92), 0.55 * d, 1.8);
+        draw.glow(fb, 760.0, -60.0, 560.0, srgb(0.16, 0.44, 1.00), 0.45 * d, 1.9);
+        draw.glow(fb, 1000.0, 300.0, 600.0, srgb(0.74, 0.28, 0.86), 0.58 * d, 1.8);
+        draw.glow(fb, 1080.0, 740.0, 560.0, srgb(1.00, 0.50, 0.24), 0.62 * d, 1.8);
+        draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.10, 0.66, 0.72), 0.50 * d, 1.8);
+        draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.52, 0.30, 0.96), 0.38 * d, 2.0);
+        draw.glow(fb, 920.0, 140.0, 300.0, srgb(0.86, 0.66, 1.00), 0.16 * d, 2.2);
+    }
+    if (k > 0.0) {
+        draw.glow(fb, 160.0, 40.0, 820.0, srgb(0.62, 0.66, 1.00), 0.20 * k, 1.8);
+        draw.glow(fb, 760.0, -60.0, 560.0, srgb(0.55, 0.82, 1.00), 0.24 * k, 1.9);
+        draw.glow(fb, 1000.0, 300.0, 600.0, srgb(1.00, 0.62, 0.86), 0.30 * k, 1.8);
+        draw.glow(fb, 1080.0, 740.0, 560.0, srgb(1.00, 0.74, 0.52), 0.30 * k, 1.8);
+        draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.50, 0.92, 0.84), 0.26 * k, 1.8);
+        draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.78, 0.66, 1.00), 0.20 * k, 2.0);
+        draw.glow(fb, 920.0, 140.0, 300.0, srgb(1.00, 1.00, 1.00), 0.10 * k, 2.2);
+    }
 
     // Film grain is the one texture kept: it stops the gradient banding.
     if (hdr.fb_recording(fb)) {
@@ -256,8 +330,8 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                  ty: @borrows *tp.Type) void {
     let wx: f64 = win_x();
     let wy: f64 = win_y();
-    let lt: i32 = p.*.light;
-    ui.window_direct(fb, wx, wy, win_w(), win_h(), R_WINDOW(), 0.90, lt);
+    let k: f64 = p.*.lt;
+    ui.window_direct(fb, wx, wy, win_w(), win_h(), R_WINDOW(), 0.90, k);
 
     // Window controls: the three standard lights, 12 pt, 20 pt apart.
     draw.fill_circle(fb, wx + 22.0, wy + 22.0, 6.0, srgb(1.00, 0.37, 0.34), 1.0);
@@ -282,23 +356,16 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     let ny: f64 = np_y();
     let nw: f64 = np_w();
     let nh: f64 = np_h();
-    if (lt != 0) {
-        draw.fill_box(fb, nx - 1.0, ny - 1.0, nw + 2.0, nh + 2.0, R_CARD() + 1.0, p.*.black, 0.05);
-        draw.hgrad_box(fb, nx, ny, nw, nh, R_CARD(), srgb(0.95, 0.89, 0.99), srgb(0.995, 0.995, 1.0), 1.0);
-    } else {
-        draw.fill_box(fb, nx - 1.0, ny - 1.0, nw + 2.0, nh + 2.0, R_CARD() + 1.0, p.*.white, 0.06);
-        draw.hgrad_box(fb, nx, ny, nw, nh, R_CARD(), srgb(0.215, 0.140, 0.330), srgb(0.125, 0.118, 0.165), 0.94);
-    }
+    draw.fill_box(fb, nx - 1.0, ny - 1.0, nw + 2.0, nh + 2.0, R_CARD() + 1.0,
+                  anim.mix_oklab(p.*.white, p.*.black, k), m.mix_d(0.06, 0.05, k));
+    draw.hgrad_box(fb, nx, ny, nw, nh, R_CARD(),
+                   tmix(k, 0.215, 0.140, 0.330, 0.950, 0.890, 0.990),
+                   tmix(k, 0.125, 0.118, 0.165, 0.995, 0.995, 1.000), m.mix_d(0.94, 1.0, k));
     let ax: f64 = nx + S5();
     let ay: f64 = ny + S5();
     let asz: f64 = nh - S5() * 2.0;
-    ui.soft_shadow(fb, ax, ay, asz, asz, R_ART(), 10.0, 6.0, 0.30);
-    // Artwork: a dusk gradient with a low sun and a horizon band, all inside
-    // the tile (an additive glow would spill past its corners).
-    draw.vgrad_box(fb, ax, ay, asz, asz, R_ART(), srgb(0.99, 0.55, 0.52), srgb(0.33, 0.24, 0.80), 1.0, 1.0);
-    draw.fill_circle(fb, ax + asz * 0.50, ay + asz * 0.58, asz * 0.20, srgb(1.00, 0.90, 0.70), 0.85);
-    draw.vgrad_box(fb, ax, ay + asz * 0.62, asz, asz * 0.38, R_ART(), srgb(0.36, 0.20, 0.62), srgb(0.16, 0.10, 0.36), 0.96, 1.0);
-    draw.fill_box(fb, ax, ay + asz * 0.62, asz, R_ART(), 0.0, srgb(0.36, 0.20, 0.62), 0.96);
+    ui.soft_shadow(fb, ax, ay, asz, asz, R_ART(), 10.0, 6.0, m.mix_d(0.30, 0.20, k));
+    artwork(fb, ax, ay, asz);
 
     let tx: f64 = ax + asz + S5();
     let tr: f64 = nx + nw - S5();
@@ -327,8 +394,7 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     let pcx: f64 = tr - 58.0;
     ui.soft_shadow(fb, pcx - 21.0, pcy - 21.0, 42.0, 42.0, 21.0, 6.0, 3.0, 0.22);
     draw.fill_circle(fb, pcx, pcy, 21.0, p.*.text, 1.0);
-    let ink: m.V3 = srgb(0.13, 0.11, 0.20);
-    if (lt != 0) { ink = srgb(1.0, 1.0, 1.0); }
+    let ink: m.V3 = tmix(k, 0.13, 0.11, 0.20, 1.0, 1.0, 1.0);
     icons.draw(fb, &ty.*.icons, icons.I_PAUSE(), pcx, pcy, ink, 1.0);
     icons.draw(fb, &ty.*.icons, icons.I_FWD(), tr - 12.0, pcy, p.*.text, 0.82);
     icons.draw(fb, &ty.*.icons, icons.I_BACK(), pcx - 46.0, pcy, p.*.text, 0.82);
@@ -337,18 +403,79 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     let _d0: f64 = text.draw(fb, &ty.*.label, col_x(), dev_label_base(), "Devices", p.*.dim, A_SECONDARY() + 0.10);
     text.draw_right(fb, &ty.*.caption, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, A_TERTIARY());
     let gh: f64 = ROW_LIST() * 4.0;
-    if (lt != 0) {
-        draw.fill_box(fb, col_x() - 1.0, group_y() - 1.0, col_w() + 2.0, gh + 2.0, R_GROUP() + 1.0, p.*.black, 0.06);
-        draw.fill_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(), srgb(1.0, 1.0, 1.0), 0.92);
-    } else {
-        ui.bordered_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(), srgb(0.150, 0.145, 0.190), 0.72, 0.05);
-    }
+    draw.fill_box(fb, col_x() - 1.0, group_y() - 1.0, col_w() + 2.0, gh + 2.0, R_GROUP() + 1.0,
+                  anim.mix_oklab(p.*.white, p.*.black, k), m.mix_d(0.05, 0.06, k));
+    draw.fill_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(),
+                  tmix(k, 0.150, 0.145, 0.190, 1.0, 1.0, 1.0), m.mix_d(0.72, 0.92, k));
     // Separators start at the text column (after the icon) and stop short of the
     // trailing edge — inside the group, never across a corner.
     let r: i32 = 1;
     while (r < 4) {
         draw.fill_box(fb, col_x() + 60.0, row_y(r) - 0.5, col_w() - 60.0, 1.0, 0.0, p.*.ink, 0.09 * p.*.ink_a);
         r = r + 1;
+    }
+}
+
+// The Now Playing artwork, all inside the tile: a dusk over water. A violet
+// zenith falling to a coral horizon, a few stars, a low sun with a two-step
+// halo, two ranges of rounded hills (far and pale, near and deep), a lake with
+// the sun's broken reflection, and a fine grain so the gradients read as print
+// rather than vector fills. Every shape stays inside the rounded tile (an
+// additive glow or an overhanging circle would spill past its corners).
+fn artwork(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, s: f64) void {
+    let hz: f64 = 0.72;     // horizon (the lake's edge), as a fraction of the tile
+    // The sky: one gradient from a zenith violet to a peach horizon, eased
+    // (gamma 1.5) so the violet holds high and the warmth gathers low. Mixed in
+    // linear light, its middle is a clean rose, with no seam to band.
+    draw.vgrad_box(fb, ax, ay, s, s * 0.80, R_ART(), srgb(0.26, 0.12, 0.50), srgb(1.00, 0.62, 0.52), 1.0, 1.5);
+    // Stars in the upper sky.
+    draw.fill_circle(fb, ax + s * 0.16, ay + s * 0.12, 0.7, srgb(1.0, 1.0, 1.0), 0.80);
+    draw.fill_circle(fb, ax + s * 0.36, ay + s * 0.07, 0.5, srgb(1.0, 1.0, 1.0), 0.60);
+    draw.fill_circle(fb, ax + s * 0.71, ay + s * 0.15, 0.6, srgb(1.0, 1.0, 1.0), 0.70);
+    draw.fill_circle(fb, ax + s * 0.86, ay + s * 0.08, 0.45, srgb(1.0, 1.0, 1.0), 0.50);
+    draw.fill_circle(fb, ax + s * 0.56, ay + s * 0.24, 0.4, srgb(1.0, 1.0, 1.0), 0.40);
+    draw.fill_circle(fb, ax + s * 0.26, ay + s * 0.28, 0.4, srgb(1.0, 1.0, 1.0), 0.35);
+    // The sun and its halo, low over the hills. The halo is a radial light
+    // that fades to nothing well inside the tile (stacked discs read as a
+    // target).
+    let scx: f64 = ax + s * 0.58;
+    let scy: f64 = ay + s * 0.58;
+    draw.glow(fb, scx, scy, s * 0.36, srgb(1.00, 0.72, 0.52), 0.50, 2.0);
+    draw.fill_circle(fb, scx, scy, s * 0.13, srgb(1.00, 0.95, 0.82), 1.0);
+    // Two ridges of rolling hills: a flat base along the horizon with domes
+    // rising from it (circles kept wholly inside the tile, so none can spill
+    // past a corner). Far ridge pale rose-violet, near ridge deep violet.
+    let fc: m.V3 = srgb(0.62, 0.36, 0.62);
+    draw.fill_box(fb, ax, ay + s * 0.66, s, s * hz - s * 0.66 + 1.0, 0.0, fc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.24, ay + s * 0.74, s * 0.20, fc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.52, ay + s * 0.80, s * 0.17, fc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.80, ay + s * 0.76, s * 0.17, fc, 1.0);
+    let nc: m.V3 = srgb(0.35, 0.19, 0.48);
+    draw.fill_box(fb, ax, ay + s * 0.695, s, s * hz - s * 0.695 + 1.0, 0.0, nc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.72, ay + s * 0.78, s * 0.20, nc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.30, ay + s * 0.82, s * 0.16, nc, 1.0);
+    // The lake: rounded at the bottom only (a square strip covers its top
+    // corners), darkening toward the viewer.
+    draw.vgrad_box(fb, ax, ay + s * hz, s, s * (1.0 - hz), R_ART(), srgb(0.42, 0.25, 0.60), srgb(0.14, 0.08, 0.32), 1.0, 1.0);
+    draw.fill_box(fb, ax, ay + s * hz, s, R_ART(), 0.0, srgb(0.42, 0.25, 0.60), 1.0);
+    // The sun's reflection: a broken column of short, soft strokes that
+    // narrow and fade away from the horizon, jittered so they read as ripples.
+    let gold: m.V3 = srgb(1.00, 0.82, 0.62);
+    draw.fill_box(fb, scx - s * 0.11, ay + s * (hz + 0.03), s * 0.21, 1.2, 0.6, gold, 0.55);
+    draw.fill_box(fb, scx - s * 0.05, ay + s * (hz + 0.08), s * 0.13, 1.0, 0.5, gold, 0.34);
+    draw.fill_box(fb, scx - s * 0.08, ay + s * (hz + 0.13), s * 0.08, 1.0, 0.5, gold, 0.22);
+    draw.fill_box(fb, scx - s * 0.01, ay + s * (hz + 0.18), s * 0.05, 0.9, 0.45, gold, 0.13);
+    // Grain: a sparse hash field of faint light and dark specks, inset from
+    // the corners.
+    let i: i32 = 0;
+    while (i < 72) {
+        let u: f64 = 0.06 + m.hash2(i, 17) * 0.88;
+        let v: f64 = 0.06 + m.hash2(i, 91) * 0.88;
+        let lum: f64 = m.hash2(i, 5);
+        let gc: m.V3 = srgb(1.0, 1.0, 1.0);
+        if (lum < 0.5) { gc = srgb(0.0, 0.0, 0.0); }
+        draw.fill_circle(fb, ax + s * u, ay + s * v, 0.45, gc, 0.10);
+        i = i + 1;
     }
 }
 
@@ -391,6 +518,7 @@ fn near(c: @borrows *ui.Ctx, x: f64, y: f64, w: f64, h: f64, pad: f64) f64 {
 fn ID_PANEL_HOVER() i32 { return 42; }
 fn ID_DOCK_HOVER() i32 { return 43; }
 fn ID_DOCK_PRESS() i32 { return 44; }
+fn ID_APPLIED() i32 { return 46; }
 fn ID_SEG() i32 { return 4; }        // 4 hover/slot, 5 thumb position, 6 press
 
 // ── the liquid segmented control ──────────────────────────────────────────
@@ -416,11 +544,8 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     // container language on the panel) and the thumb a clearly lighter raised
     // lens: selection reads by value, not by a faint outline.
     let r: f64 = h * 0.5;
-    if (p.*.light != 0) {
-        draw.fill_box(fb, x, y, w, h, r, p.*.black, 0.07 - hot * 0.01);
-    } else {
-        draw.fill_box(fb, x, y, w, h, r, p.*.ink, 0.075 + hot * 0.02);
-    }
+    draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(p.*.ink, p.*.black, p.*.lt),
+                  m.mix_d(0.075 + hot * 0.02, 0.085 - hot * 0.01, p.*.lt));
 
     let inset: f64 = 3.0;
     let seg: f64 = (w - inset * 2.0) / 3.0;
@@ -467,11 +592,8 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     let wh: f64 = gh;
     let wx: f64 = left;
     let wy: f64 = tcy - wh * 0.5;
-    if (p.*.light != 0) {
-        draw.fill_box(fb, wx, wy, ww, wh, wh * 0.5, p.*.white, 0.86 + prs * 0.06);
-    } else {
-        draw.fill_box(fb, wx, wy, ww, wh, wh * 0.5, p.*.white, 0.20 + prs * 0.05);
-    }
+    draw.fill_box(fb, wx, wy, ww, wh, wh * 0.5, p.*.white,
+                  m.mix_d(0.20 + prs * 0.05, 0.86 + prs * 0.06, p.*.lt));
 
     let by: f64 = y + h * 0.5 + 5.5;
     let i: i32 = 0;
@@ -511,9 +633,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
             gpu: @borrows_mut *gp.Gpu, p: @borrows *ui.Pal,
             app: @borrows_mut *App,
             ty: @borrows *tp.Type, a_small_scratch: @borrows_mut *u8) void {
-    let lt: i32 = p.*.light;
-    // The appearance setting starts out matching the palette it is drawn in.
-    if (c.*.frames <= 1 && lt != 0) { app.*.appearance = 0; }
+    let lt: f64 = p.*.lt;
     // ── 1. window content: device rows ──
     let r: i32 = 0;
     while (r < 4) {
@@ -540,27 +660,22 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // inner glow on the bevel, so the rim is one bright line.
     pg.refl = 0.08;
     pg.glow = 0.05;
-    if (lt != 0) {
-        pg.legibility = 0.0;
-        pg.vib = 1.15;
-        pg.gain = 1.04;
-        pg.rim = 0.30;
-    } else {
-        pg.legibility = 1.0;
-        pg.vib = 0.74;
-        pg.gain = 0.52;
-        pg.adapt = 0.15;     // no milky lift: that is what read as frosted plastic
-        pg.rim = 0.18;
-    }
+    // Dark: smoky (legibility on, low vibrancy and gain, no milky lift — that
+    // read as frosted plastic). Light: legibility off, vibrant, a milky veil.
+    // Every term lerps with the theme so a switch morphs the material too.
+    pg.legibility = 1.0 - lt;
+    pg.vib = m.mix_d(0.74, 1.15, lt);
+    pg.gain = m.mix_d(0.52, 1.04, lt);
+    pg.adapt = m.mix_d(0.15, 0.60, lt);
+    pg.rim = m.mix_d(0.18, 0.55, lt);
+    // The light material is the glass's own milk (render/glass.zag): a frost
+    // mixed into the transmission that thins across the lens, so the edge
+    // still refracts — a painted white veil over the whole panel hid it.
+    pg.milk = 0.70 * lt;
     if (ph > 0.002) { pg = glass.glass_pointer(pg, c.*.mx, c.*.my, ph * 0.30); }
-    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, 0.40);
-    if (lt != 0) {
-        draw.fill_box(fb, panel_x(), panel_y(), panel_w(), panel_h(), R_PANEL(), p.*.white, 0.62);
-    }
+    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, m.mix_d(0.40, 0.22, lt));
 
     let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", p.*.text, A_PRIMARY());
-    let _t2: f64 = text.draw(fb, &ty.*.caption, content_x(), psub_base(),
-                             "Appearance, brightness and comfort", p.*.dim, A_SECONDARY() + 0.08);
 
     let _l0: f64 = text.draw(fb, &ty.*.label, content_x(), seg_label_base(), "Appearance",
                              p.*.dim, A_SECONDARY() + 0.10);
@@ -601,7 +716,10 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // separator between them that starts at the label column.
     let gy: f64 = tgroup_y();
     let th: f64 = toggle_h();
-    draw.fill_box(fb, content_x(), gy, content_w(), th * 2.0, R_GROUP(), p.*.ink, 0.075 * p.*.ink_a);
+    // The platter: a faint white wash on the dark glass, a brighter white
+    // module on the light glass (Control Centre's light modules), mixed.
+    draw.fill_box(fb, content_x(), gy, content_w(), th * 2.0, R_GROUP(),
+                  anim.mix_oklab(p.*.ink, p.*.white, lt), m.mix_d(0.075, 0.55, lt));
     draw.fill_box(fb, content_x() + 48.0, gy + th - 0.5, content_w() - 48.0, 1.0, 0.0,
                   p.*.ink, 0.09 * p.*.ink_a);
     if (ui.toggle_row(c, fb, p, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), th, 48.0,
@@ -615,18 +733,31 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     icons.draw(fb, &ty.*.icons, icons.I_MOON(), content_x() + 25.0, toggle1_y() + th * 0.5, p.*.text, 0.80);
     icons.draw(fb, &ty.*.icons, icons.I_TONE(), content_x() + 25.0, toggle2_y() + th * 0.5, p.*.text, 0.80);
 
-    // The primary action spans the column. While its confirmation is showing,
-    // the button says so itself instead of a stray label beside it.
-    let accent: m.V3 = p.*.accent;
+    // Footer: a hairline, a status line and a compact trailing Apply. The
+    // button turns green with a check while its confirmation shows — the colour
+    // eases there in OKLab on a spring instead of switching in one frame — and
+    // the status line says what happened.
+    draw.fill_box(fb, content_x(), footer_sep_y() - 0.5, content_w(), 1.0, 0.0, p.*.ink, 0.12 * p.*.ink_a);
+    let ok: f64 = ui.pulse_k(c, ID_APPLIED(), (app.*.apply_flash > 0.0) as f64, 300.0, 34.0);
+    let okc: m.V3 = anim.mix_oklab(p.*.accent, srgb(0.14, 0.70, 0.36), m.saturate(ok));
+    let fy: f64 = apply_btn_y() + apply_btn_h() * 0.5 + 5.0;
+    if (app.*.apply_flash > 0.0) {
+        let _f0: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Saved to 2 displays", p.*.dim, A_SECONDARY());
+    } else {
+        let _f1: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Applies to 2 displays", p.*.dim, A_SECONDARY());
+    }
     let clicked: i32 = 0;
     if (app.*.apply_flash > 0.0) {
-        clicked = ui.button(c, fb, p, 24, &ty.*.body_med, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
-                            "Applied to all displays", srgb(0.14, 0.70, 0.36));
+        clicked = ui.pill_button(c, fb, p, 24, &ty.*.body_med, apply_btn_x(), apply_btn_y(), apply_btn_w(), apply_btn_h(),
+                                 "Applied", okc, 1.0, p.*.white, 20.0);
+        let cw: f64 = text.width(&ty.*.body_med, "Applied");
+        icons.draw(fb, &ty.*.icons, icons.I_CHECK(), apply_btn_x() + (apply_btn_w() - cw - 20.0) * 0.5 + 6.0,
+                   apply_btn_y() + apply_btn_h() * 0.5, p.*.white, 1.0);
         app.*.apply_flash = app.*.apply_flash - c.*.dt * 0.8;
         if (app.*.apply_flash < 0.0) { app.*.apply_flash = 0.0; }
     } else {
-        clicked = ui.button(c, fb, p, 24, &ty.*.body_med, content_x(), apply_btn_y(), content_w(), apply_btn_h(),
-                            "Apply to all displays", accent);
+        clicked = ui.pill_button(c, fb, p, 24, &ty.*.body_med, apply_btn_x(), apply_btn_y(), apply_btn_w(), apply_btn_h(),
+                                 "Apply", okc, 1.0, p.*.white, 0.0);
     }
     if (clicked != 0) {
         app.*.applied = 1;
@@ -657,16 +788,18 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     }
     let dprs: f64 = ui.pulse_k(c, ID_DOCK_PRESS(), dpress as f64, 520.0, 26.0);
     let shelf_x: f64 = ((W() as f64) - total) * 0.5;
-    let dg: glass.Glass = surface_glass(shelf_x, dock_top(), total, dock_h(), 26.0, 9.0, 9.0, 16.0);
-    dg.legibility = 0.35;
-    dg.rim = 0.20;
-    if (lt != 0) { dg.legibility = 0.0; }
+    let dg: glass.Glass = surface_glass(shelf_x, dock_top(), total, dock_h(), 26.0, 5.0, 7.0, 16.0);
+    // The shelf's edge is a hairline, not a tube: a thin bevel, almost no
+    // environment reflection or inner glow along the top, a faint rim.
+    dg.legibility = 0.35 * (1.0 - lt);
+    dg.rim = 0.12;
+    dg.refl = 0.05;
+    dg.glow = 0.02;
+    dg.milk = 0.55 * lt;
+    dg.rim = m.mix_d(0.12, 0.40, lt);
     dg = glass.glass_press(dg, m.max_d(dprs, 0.0) * 0.35);
     if (dh > 0.002) { dg = glass.glass_pointer(dg, c.*.mx, c.*.my, dh * 0.5); }
     let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 8.0, 28.0, 0.30);
-    if (lt != 0) {
-        draw.fill_box(fb, shelf_x, dock_top(), total, dock_h(), 26.0, p.*.white, 0.40);
-    }
     let base: f64 = dock_y() + s0;     // icons stand on one baseline
     let ix: f64 = shelf_x + dock_pad();
     let e: i32 = 0;
@@ -779,11 +912,13 @@ fn knob_x(v: f64) f64 {
     return tx + 11.0 + (tw - 22.0) * v;
 }
 
-// The tour, 240 frames: sweep the dock (magnification wave) and press an icon,
-// flick Night Shift, drag brightness down then up, tap "Light" (one-segment
-// hop) then "Auto" (a two-segment flight — the liquid stretch and the droplet
-// are clearest here), press and hold Apply (squash, then a rebound on release),
-// and come to rest over a device row. Each leg is (from frame, to frame).
+// The tour, 300 frames: sweep the dock (magnification wave) and press an icon,
+// flick Night Shift, drag brightness down then up, tap "Light" (a one-segment
+// hop, and the whole demo morphs to the light appearance), press and hold
+// Apply in the light theme (squash, rebound, then the green "Applied"), tap
+// "Auto" (a two-segment flight — the liquid stretch and droplet are clearest
+// here — and the theme morphs back to dark), and come to rest over a device
+// row. Each leg is (from frame, to frame).
 fn sk(i: i32) i32 {
     if (i == 0) { return 0; }
     if (i == 1) { return 8; }     // into the dock, over Files
@@ -796,12 +931,12 @@ fn sk(i: i32) i32 {
     if (i == 8) { return 116; }   // drag down
     if (i == 9) { return 132; }   // drag up
     if (i == 10) { return 148; }  // to "Light"
-    if (i == 11) { return 156; }  // hold (click 150..154)
-    if (i == 12) { return 170; }  // to "Auto"
-    if (i == 13) { return 178; }  // hold (click 172..176)
-    if (i == 14) { return 194; }  // to Apply
-    if (i == 15) { return 212; }  // hold (press 196..210)
-    if (i == 16) { return 236; }  // to a device row
+    if (i == 11) { return 162; }  // hold (click 150..154); the theme morphs
+    if (i == 12) { return 182; }  // to Apply
+    if (i == 13) { return 200; }  // hold (press 184..196)
+    if (i == 14) { return 224; }  // to "Auto"
+    if (i == 15) { return 238; }  // hold (click 226..230); morph back to dark
+    if (i == 16) { return 262; }  // to a device row
     return 100000;
 }
 
@@ -819,10 +954,10 @@ fn spx(i: i32) f64 {
     if (i == 9) { return knob_x(0.84); }
     if (i == 10) { return content_x() + seg_c; }
     if (i == 11) { return content_x() + seg_c; }
-    if (i == 12) { return content_x() + seg_c * 5.0; }
-    if (i == 13) { return content_x() + seg_c * 5.0; }
-    if (i == 14) { return content_x() + content_w() * 0.5; }
-    if (i == 15) { return content_x() + content_w() * 0.5; }
+    if (i == 12) { return apply_btn_x() + apply_btn_w() * 0.5; }
+    if (i == 13) { return apply_btn_x() + apply_btn_w() * 0.5; }
+    if (i == 14) { return content_x() + seg_c * 5.0; }
+    if (i == 15) { return content_x() + seg_c * 5.0; }
     return row_x() + 200.0;
 }
 
@@ -831,8 +966,9 @@ fn spy(i: i32) f64 {
     if (i <= 3) { return dock_y() + 30.0; }
     if (i <= 5) { return toggle1_y() + toggle_h() * 0.5; }
     if (i <= 9) { return slider_y() + 35.0; }
-    if (i <= 13) { return seg_y() + seg_h() * 0.5; }
-    if (i <= 15) { return apply_btn_y() + apply_btn_h() * 0.5; }
+    if (i <= 11) { return seg_y() + seg_h() * 0.5; }
+    if (i <= 13) { return apply_btn_y() + apply_btn_h() * 0.5; }
+    if (i <= 15) { return seg_y() + seg_h() * 0.5; }
     return row_y(1) + row_h() * 0.5;
 }
 
@@ -862,8 +998,8 @@ pub fn script_down(f: i32) i32 {
     if (f >= 76 && f < 82) { return 1; }    // click Night Shift
     if (f >= 100 && f < 132) { return 1; }  // drag brightness
     if (f >= 150 && f < 154) { return 1; }  // click Light
-    if (f >= 172 && f < 176) { return 1; }  // click Auto
-    if (f >= 196 && f < 210) { return 1; }  // press and hold Apply
+    if (f >= 184 && f < 196) { return 1; }  // press and hold Apply
+    if (f >= 226 && f < 230) { return 1; }  // click Auto
     return 0;
 }
 

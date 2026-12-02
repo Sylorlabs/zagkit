@@ -79,3 +79,51 @@ pub fn ease_out_quint(t: f64) f64 {
 pub fn stagger(i: i32, step: f64) f64 {
     return (i as f64) * step;
 }
+
+// ── colour interpolation in OKLab ──────────────────────────────────────────
+//
+// Every animated colour change goes through here. A mix in linear RGB between
+// two saturated colours (or a colour and a grey) passes through a dim,
+// desaturated midpoint — the muddy lavender a toggle used to show half-way —
+// because RGB averages are not perceptual. OKLab (Ottosson 2020) is: its
+// midpoints keep lightness and chroma moving evenly, so a blue fading to white
+// stays a clean pale blue and a dark palette morphing to a light one passes
+// through neutral greys rather than brown. Inputs and output are linear RGB.
+
+fn cbrt_s(x: f64) f64 {
+    if (x < 0.0) { return 0.0 - m.pow_d(0.0 - x, 0.3333333333333333); }
+    if (x == 0.0) { return 0.0; }
+    return m.pow_d(x, 0.3333333333333333);
+}
+
+pub fn to_oklab(c: m.V3) m.V3 {
+    let l: f64 = cbrt_s(0.4122214708 * c.x + 0.5363325363 * c.y + 0.0514459929 * c.z);
+    let mm: f64 = cbrt_s(0.2119034982 * c.x + 0.6806995451 * c.y + 0.1073969566 * c.z);
+    let s: f64 = cbrt_s(0.0883024619 * c.x + 0.2817188376 * c.y + 0.6299787005 * c.z);
+    return m.v3(0.2104542553 * l + 0.7936177850 * mm - 0.0040720468 * s,
+                1.9779984951 * l - 2.4285922050 * mm + 0.4505937099 * s,
+                0.0259040371 * l + 0.7827717662 * mm - 0.8086757660 * s);
+}
+
+pub fn from_oklab(c: m.V3) m.V3 {
+    let l0: f64 = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+    let m0: f64 = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+    let s0: f64 = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+    let l: f64 = l0 * l0 * l0;
+    let mm: f64 = m0 * m0 * m0;
+    let s: f64 = s0 * s0 * s0;
+    let r: f64 = 4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * s;
+    let g: f64 = 0.0 - 1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * s;
+    let b: f64 = 0.0 - 0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * s;
+    return m.v3(m.max_d(r, 0.0), m.max_d(g, 0.0), m.max_d(b, 0.0));
+}
+
+// Mix two linear-RGB colours perceptually. t <= 0 and t >= 1 return the
+// endpoints exactly (no round-trip drift on a settled widget).
+pub fn mix_oklab(a: m.V3, b: m.V3, t: f64) m.V3 {
+    if (t <= 0.0) { return a; }
+    if (t >= 1.0) { return b; }
+    let la: m.V3 = to_oklab(a);
+    let lb: m.V3 = to_oklab(b);
+    return from_oklab(m.v3(m.mix_d(la.x, lb.x, t), m.mix_d(la.y, lb.y, t), m.mix_d(la.z, lb.z, t)));
+}

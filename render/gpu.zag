@@ -649,26 +649,40 @@ fn upload_backdrop(g: @borrows_mut *Gpu, fb: @borrows *hdr.Fb,
 // run the CPU blur instead.
 fn blur_region_on_gpu(g: @borrows_mut *Gpu, bgw: i32, bgh: i32, blur: f64) i32 {
     if (bgw <= 0 || bgh <= 0) { return 0; }
+    let f: i32 = hdr.blur_factor(blur);
+    if (f > 1) {
+        // Reduced resolution (hdr.zag `fb_blur`): raw -> tmp (box down) ->
+        // bg (H) -> tmp (V) -> bg (bilinear up).
+        let lw: i32 = hdr.blur_low_dim(bgw, f);
+        let lh: i32 = hdr.blur_low_dim(bgh, f);
+        let ls: f64 = hdr.blur_low_sigma(blur, f);
+        let lr: i32 = hdr.blur_low_taps(blur, f);
+        if (blur_disp(g, mtl.buffer_object(&g.*.raw), mtl.buffer_object(&g.*.tmp), lw, lh, 0.0, 2, 0, bgw, bgh, f) == 0) { return 0; }
+        if (blur_disp(g, mtl.buffer_object(&g.*.tmp), mtl.buffer_object(&g.*.bg), lw, lh, ls, 0, lr, 0, 0, 1) == 0) { return 0; }
+        if (blur_disp(g, mtl.buffer_object(&g.*.bg), mtl.buffer_object(&g.*.tmp), lw, lh, ls, 1, lr, 0, 0, 1) == 0) { return 0; }
+        if (blur_disp(g, mtl.buffer_object(&g.*.tmp), mtl.buffer_object(&g.*.bg), bgw, bgh, 0.0, 3, 0, lw, lh, f) == 0) { return 0; }
+        g.*.blur_passes = g.*.blur_passes + 1;
+        return 1;
+    }
     let sigma: f64 = hdr.blur_sigma(blur);
     let rad: i32 = hdr.blur_taps(blur);
-    let bpar: *u8 = g.*.st_shad;
-    gg.blur_params_fill(bpar, bgw, bgh, sigma, 0, rad);
-    mtl.buffer_write_i32(&g.*.bpar, bpar, 8);
-    let rh: i32 = mtl.dispatch_tiled(g.*.dev.queue, g.*.blur_pipe.obj,
-                                     mtl.buffer_object(&g.*.raw),
-                                     mtl.buffer_object(&g.*.tmp),
-                                     mtl.buffer_object(&g.*.bpar), 0, 3,
-                                     (bgw + 7) / 8, (bgh + 7) / 8, 8, 8);
-    if (rh != 0) { return 0; }
-    gg.blur_params_fill(bpar, bgw, bgh, sigma, 1, rad);
-    mtl.buffer_write_i32(&g.*.bpar, bpar, 8);
-    let rv: i32 = mtl.dispatch_tiled(g.*.dev.queue, g.*.blur_pipe.obj,
-                                     mtl.buffer_object(&g.*.tmp),
-                                     mtl.buffer_object(&g.*.bg),
-                                     mtl.buffer_object(&g.*.bpar), 0, 3,
-                                     (bgw + 7) / 8, (bgh + 7) / 8, 8, 8);
-    if (rv != 0) { return 0; }
+    if (blur_disp(g, mtl.buffer_object(&g.*.raw), mtl.buffer_object(&g.*.tmp), bgw, bgh, sigma, 0, rad, 0, 0, 1) == 0) { return 0; }
+    if (blur_disp(g, mtl.buffer_object(&g.*.tmp), mtl.buffer_object(&g.*.bg), bgw, bgh, sigma, 1, rad, 0, 0, 1) == 0) { return 0; }
     g.*.blur_passes = g.*.blur_passes + 1;
+    return 1;
+}
+
+// One synchronous blur-kernel dispatch over a (w x h) output grid.
+fn blur_disp(g: @borrows_mut *Gpu, src: i64, dst: i64, w: i32, h: i32,
+             sigma: f64, dir: i32, rad: i32, sw: i32, sh: i32, f: i32) i32 {
+    let bpar: *u8 = g.*.st_shad;
+    gg.blur_params_full(bpar, w, h, sigma, dir, rad, sw, sh, f);
+    mtl.buffer_write_i32(&g.*.bpar, bpar, 8);
+    let rc: i32 = mtl.dispatch_tiled(g.*.dev.queue, g.*.blur_pipe.obj,
+                                     src, dst,
+                                     mtl.buffer_object(&g.*.bpar), 0, 3,
+                                     (w + 7) / 8, (h + 7) / 8, 8, 8);
+    if (rc != 0) { return 0; }
     return 1;
 }
 
@@ -1161,33 +1175,45 @@ fn upload_glyphs(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb) void {
 
 // ── frame-path passes ──────────────────────────────────────────────────────
 
-// The backdrop Gaussian: raw -> tmp (horizontal) -> bg (vertical).
+// The backdrop Gaussian: raw -> tmp (horizontal) -> bg (vertical). A large
+// blur runs at reduced resolution (render/hdr.zag `fb_blur`): raw -> tmp (box
+// down) -> bg (H) -> tmp (V) -> bg (bilinear up). Either way the finished,
+// full-resolution backdrop is in `bg`.
 fn sess_blur(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
              bgw: i32, bgh: i32, blur: f64) i32 {
     if (bgw <= 0 || bgh <= 0) { return 1; }
+    let f: i32 = hdr.blur_factor(blur);
+    if (f > 1) {
+        let lw: i32 = hdr.blur_low_dim(bgw, f);
+        let lh: i32 = hdr.blur_low_dim(bgh, f);
+        let ls: f64 = hdr.blur_low_sigma(blur, f);
+        let lr: i32 = hdr.blur_low_taps(blur, f);
+        if (sess_blur_disp(sess, g, mtl.buffer_object(&g.*.raw), mtl.buffer_object(&g.*.tmp), lw, lh, 0.0, 2, 0, bgw, bgh, f) == 0) { return 0; }
+        if (sess_blur_disp(sess, g, mtl.buffer_object(&g.*.tmp), mtl.buffer_object(&g.*.bg), lw, lh, ls, 0, lr, 0, 0, 1) == 0) { return 0; }
+        if (sess_blur_disp(sess, g, mtl.buffer_object(&g.*.bg), mtl.buffer_object(&g.*.tmp), lw, lh, ls, 1, lr, 0, 0, 1) == 0) { return 0; }
+        if (sess_blur_disp(sess, g, mtl.buffer_object(&g.*.tmp), mtl.buffer_object(&g.*.bg), bgw, bgh, 0.0, 3, 0, lw, lh, f) == 0) { return 0; }
+        return 1;
+    }
     let sigma: f64 = hdr.blur_sigma(blur);
     let rad: i32 = hdr.blur_taps(blur);
+    if (sess_blur_disp(sess, g, mtl.buffer_object(&g.*.raw), mtl.buffer_object(&g.*.tmp), bgw, bgh, sigma, 0, rad, 0, 0, 1) == 0) { return 0; }
+    if (sess_blur_disp(sess, g, mtl.buffer_object(&g.*.tmp), mtl.buffer_object(&g.*.bg), bgw, bgh, sigma, 1, rad, 0, 0, 1) == 0) { return 0; }
+    return 1;
+}
+
+fn sess_blur_disp(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
+                  src: i64, dst: i64, w: i32, h: i32,
+                  sigma: f64, dir: i32, rad: i32, sw: i32, sh: i32, f: i32) i32 {
     let bpar: *u8 = g.*.st_shad;
-    gg.blur_params_fill(bpar, bgw, bgh, sigma, 0, rad);
-    let o1: i32 = par_slot(g);
-    par_put(g, o1, bpar, 20);
-    let rh: i32 = mtl.session_dispatch_off(sess, g.*.blur_pipe.obj,
-                                           mtl.buffer_object(&g.*.raw), 0,
-                                           mtl.buffer_object(&g.*.tmp), 0,
-                                           mtl.buffer_object(&g.*.par_arena), o1,
+    gg.blur_params_full(bpar, w, h, sigma, dir, rad, sw, sh, f);
+    let o: i32 = par_slot(g);
+    par_put(g, o, bpar, gg.blur_params_bytes());
+    let rc: i32 = mtl.session_dispatch_off(sess, g.*.blur_pipe.obj,
+                                           src, 0, dst, 0,
+                                           mtl.buffer_object(&g.*.par_arena), o,
                                            0, 0, 3,
-                                           (bgw + 7) / 8, (bgh + 7) / 8, 8, 8);
-    if (rh != 0) { return 0; }
-    gg.blur_params_fill(bpar, bgw, bgh, sigma, 1, rad);
-    let o2: i32 = par_slot(g);
-    par_put(g, o2, bpar, 20);
-    let rv: i32 = mtl.session_dispatch_off(sess, g.*.blur_pipe.obj,
-                                           mtl.buffer_object(&g.*.tmp), 0,
-                                           mtl.buffer_object(&g.*.bg), 0,
-                                           mtl.buffer_object(&g.*.par_arena), o2,
-                                           0, 0, 3,
-                                           (bgw + 7) / 8, (bgh + 7) / 8, 8, 8);
-    if (rv != 0) { return 0; }
+                                           (w + 7) / 8, (h + 7) / 8, 8, 8);
+    if (rc != 0) { return 0; }
     return 1;
 }
 

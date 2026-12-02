@@ -158,6 +158,16 @@ pub struct Glass {
     // text keeps ~5:1 contrast. The rim, specular and glow are not dimmed, so
     // the material keeps its edge. 0 = off (light-appearance content).
     legibility: f64,
+    // Milk, 0..1: the LIGHT-appearance material (iOS light glass). A bright,
+    // slightly cool frost is mixed into the transmission (up to 72% at 1.0)
+    // and the backdrop's colour is muted under it, so dark content behind the
+    // glass reads as a soft shade on white instead of showing through. The
+    // veil thins across the bevel, so the lens still shows the refracted
+    // backdrop at the edge (a refractive edge rather than a painted white
+    // slab), and the rim, specular and glow are added on top of the veil, so
+    // the edge keeps its highlight. Pair it with legibility 0 and dark ink.
+    // 0 = off (the clear/dark material).
+    milk: f64,
 }
 
 // The default is the REGULAR liquid-glass material: a thin, clear slab with a
@@ -210,6 +220,7 @@ pub fn glass_default(x: f64, y: f64, w: f64, h: f64) Glass {
         .ax = 0.0, .ay = 0.0, .aw = 0.0, .ah = 0.0,
         .bx = 0.0, .by = 0.0, .bw = 0.0, .bh = 0.0,
         .legibility = 0.0,
+        .milk = 0.0,
     };
 }
 
@@ -246,6 +257,26 @@ pub fn glass_thick(x: f64, y: f64, w: f64, h: f64) Glass {
     g.gain = 0.98;
     g.glow = 0.10;
     g.edge_dark = 0.07;
+    return g;
+}
+
+// LIGHT is the light-appearance material: milky white frost over light or
+// dark content, dark ink on top. Legibility is off (it dims for WHITE text);
+// the milk carries the contrast instead. The frost is moderate (blur 14) and
+// the rim strong, because on a white surface the edge is drawn by the rim
+// highlight, the thinning veil at the lens and the shadow under it.
+pub fn glass_light(x: f64, y: f64, w: f64, h: f64) Glass {
+    let g: Glass = glass_default(x, y, w, h);
+    g.milk = 0.70;
+    g.blur = 14.0;
+    g.vib = 1.10;
+    g.adapt = 0.60;
+    g.gain = 1.0;
+    g.tint = m.v3(0.97, 0.98, 1.0);
+    g.rim = 0.90;
+    g.glow = 0.06;
+    g.edge_dark = 0.03;
+    g.legibility = 0.0;
     return g;
 }
 
@@ -547,10 +578,13 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let light: f64 = m.smoothstep(0.25, 0.80, lum0) * g.adapt;
     let lband: f64 = m.exp_d(0.0 - depth / (bev * 0.45));
     // The dark line is a ring just inside the specular rim (highlight, then
-    // shade), so the edge reads crisp rather than as one soft gradient.
+    // shade), so the edge reads crisp rather than as one soft gradient. It is
+    // only for genuinely bright backdrops (its own, later ramp): over mid-grey
+    // a ring at the band's ramp read as a line drawn on, not as glass.
     let lt: f64 = (depth - g.rim_w * 1.6) / (g.rim_w * 1.1);
     let lline: f64 = m.exp_d(0.0 - lt * lt);
-    let lshade: f64 = 1.0 - light * (0.25 * lband + 0.55 * lline);
+    let lring: f64 = m.smoothstep(0.50, 0.92, lum0) * g.adapt;
+    let lshade: f64 = 1.0 - light * 0.25 * lband - lring * 0.50 * lline;
 
     // ── vibrancy + adaptive contrast ──
     // Saturation about the pixel's own luminance, then a lift on dark and a
@@ -578,6 +612,23 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
         sr = m.max_d(lum3 + (sr * sl - lum3) * ch, 0.0);
         sg = m.max_d(lum3 + (sg * sl - lum3) * ch, 0.0);
         sb = m.max_d(lum3 + (sb * sl - lum3) * ch, 0.0);
+    }
+
+    // ── milk: the light-appearance frost ──
+    // Mute the backdrop's colour, then mix in a cool white veil that thins
+    // over the lens band (so the edge shows refraction, not paint).
+    if (g.milk > 0.0) {
+        let mk: f64 = m.saturate(g.milk);
+        let lm: f64 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+        let keep: f64 = 1.0 - 0.45 * mk;
+        sr = lm + (sr - lm) * keep;
+        sg = lm + (sg - lm) * keep;
+        sb = lm + (sb - lm) * keep;
+        let thin: f64 = 1.0 - 0.40 * m.exp_d(0.0 - depth / (bev * 0.50));
+        let va: f64 = 0.72 * mk * thin;
+        sr = sr * (1.0 - va) + va * 0.86;
+        sg = sg * (1.0 - va) + va * 0.88;
+        sb = sb * (1.0 - va) + va * 0.92;
     }
 
     // ── Beer-Lambert absorption over the path through the slab ──
@@ -635,7 +686,19 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let hfz: f64 = g.fz + 1.0;
     let hfl: f64 = 1.0 / m.len3(hfx, hfy, hfz);
     let ndhf: f64 = m.saturate((nx * hfx + ny * hfy + nz * hfz) * hfl);
-    let spec_fill: f64 = g.spec * g.fill * m.powi_d(ndhf, expo / 3);
+    let spec_fill0: f64 = g.spec * g.fill * m.powi_d(ndhf, expo / 3);
+    // Glass is not plastic: these broad Blinn-Phong lobes (exponent ~20 at
+    // rough 0.3) peak half-way across the bevel, where the fillet's normal
+    // points at the light, and over dark glass that peak was a 0.16 grey band
+    // eight times brighter than the transmission: the "milky bevel". A glass
+    // edge's light belongs to the rim (a thin specular line) and the lens (the
+    // refracted backdrop), so the lobes are capped at their value on the flat
+    // face: the face keeps its gloss exactly, the bevel can only fall below it
+    // (shading the side turned away from the light), never rise into a band.
+    let face_key: f64 = g.spec * m.powi_d(hz * hl, expo) * m.smoothstep(0.0, 0.35, m.saturate(g.lz));
+    let face_fill: f64 = g.spec * g.fill * m.powi_d(hfz * hfl, expo / 3);
+    spec_key2 = m.min_d(spec_key2, face_key);
+    let spec_fill: f64 = m.min_d(spec_fill0, face_fill);
 
     // ── pointer light ──
     // A soft radial light on the face around the pointer, sized to the shape.

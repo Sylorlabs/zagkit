@@ -58,3 +58,16 @@ Images: `out/review/rv/before.png` (raw) and `before_c.png` (compressed); `after
 ## Log
 - 2026-12-02 step 1 (gates w4/w3 pass): no window overlap and balanced margins, panel bottom-aligned to the window; smoky dark glass (vib 0.74, gain 0.52, adapt 0.15, legibility 1, blur 24) and orchid wallpaper behind it; vector icon atlas (ui/icons.zag, slot 7) for transport, devices, slider and toggle glyphs, and the dock; sheens and the gel button removed; calmer segmented thumb; sharpened toggle fade; dock 1.25x; lighter shadows; GPU staging sized by centre.stage_*_px; light appearance (`zagapp light`).
 - 2026-12-02 step 2 (all gates pass, build_host builds): thinner glass edge (bevel 8, refl 0.08, glow 0.05), unified segmented track and platter, light ink 0.78, contact sheet; after.png / after_light.png saved.
+
+## Glass loop 2
+- 2026-12-02 bevel band (w4/w3 gates pass, lab CPU/GPU unchanged): the milky band was the key Blinn-Phong lobe (rough 0.3, exponent 20) peaking mid-bevel at 0.16 linear grey, 8x the dark transmission; both specular lobes are now capped at their flat-face value (glass.zag/.metal/.comp), so the face keeps its gloss and the bevel reads as rim + darker lens. out/review/g3/s1_cz.png vs before_cz.png.
+
+## Design loop 2
+Images: `out/review/d2/after.png`, `after_light.png`, `contact.png` (tour 20/48/84/120, Light tap 150-162, Apply 176-214, Auto 228-234, rest 270), `contact_theme.png` (morph frames 150-161 and 226-238), `toggle.png` (Night Shift frames 76-88).
+- 2026-12-02 (gates pass) Apply rebalanced: a footer with a hairline, a status line ("Applies to 2 displays" / "Saved to 2 displays") and a compact 108x34 capsule (`ui.pill_button`); the "Applied" state eases from blue to green in OKLab on a spring and shows a check.
+- 2026-12-02 (gates pass) OKLab: `anim.mix_oklab`; the toggle track is now one fill mixed ink->accent in OKLab with the alpha leading the colour (no stacked grey-under-blue), so the midpoint frames are a clean pale blue, not lavender.
+- 2026-12-02 (gates pass) Live theme switching: Light/Dark/Auto drives `App.theme` on a critically damped spring (Auto = dark). `ui.palette_mix` mixes every palette colour in OKLab, with text crossing on smoothstep(0.32, 0.68) so labels dip for only about 2 frames. Window, card, group and glass parameters lerp with it. The hosts re-bake the static layer on the GPU on each frame of the morph (`centre.bake`, 34 bakes per switch, none when idle). The light wallpaper is a pastel aurora whose additive lights cross-fade exactly against the dark set. The light panel and dock use the glass agent's `milk` (0.70 / 0.55) instead of a painted white veil, and light tracks and knobs are firmer.
+- 2026-12-02 (gates pass) Header: removed the panel subtitle (two tiers: title, then section label); sections now step on 32 pt.
+- 2026-12-02 (gates pass) Dock: bevel 5, thickness 7, refl 0.05, glow 0.02, rim 0.12, so the top edge is a hairline rather than a tube.
+- 2026-12-02 (gates pass) Artwork: a dusk lake scene. Eased violet-to-peach sky, stars, an additive sun halo inside the tile, two ridges of domed hills, a broken sun reflection and hash grain, all drawn with primitives that stay inside the tile.
+- Not done: the glass window (task 7), because no half-res blur has landed in gpu.zag/hdr.zag yet.

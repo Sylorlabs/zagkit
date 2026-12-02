@@ -254,7 +254,9 @@ pub fn glass_cmd(fb: @borrows_mut *hdr.Fb, gl0: glass.Glass, shadow_on: i32,
         put(fb, i, 43, glass.pack2(gl.aw, gl.ah));
     }
     put(fb, i, 27, gl.fill); put(fb, i, 28, gl.rim); put(fb, i, 29, gl.rim_w);
-    put(fb, i, 30, gl.sheen); put(fb, i, 31, gl.inner_ao); put(fb, i, 32, gl.edge_dark);
+    put(fb, i, 30, gl.sheen); put(fb, i, 32, gl.edge_dark);
+    // Lane 31 packs the inner contact shadow with milk (1/16384 precision).
+    put(fb, i, 31, glass.pack2(gl.inner_ao * 256.0, gl.milk * 256.0));
     put(fb, i, 33, shadow_on as f64);
     put(fb, i, 34, dx); put(fb, i, 35, dy);
     put(fb, i, 36, amb_r); put(fb, i, 37, amb_a);
@@ -343,7 +345,9 @@ pub fn glass_from(fb: @borrows_mut *hdr.Fb, i: i32) glass.Glass {
     }
     gl.fill = lane_at(fb, i, 27); gl.rim = lane_at(fb, i, 28);
     gl.rim_w = lane_at(fb, i, 29); gl.sheen = lane_at(fb, i, 30);
-    gl.inner_ao = lane_at(fb, i, 31); gl.edge_dark = lane_at(fb, i, 32);
+    let am: f64 = lane_at(fb, i, 31);
+    gl.inner_ao = glass.unpack_hi(am) / 256.0; gl.milk = glass.unpack_lo(am) / 256.0;
+    gl.edge_dark = lane_at(fb, i, 32);
     gl.radius = lane_at(fb, i, 40);
     return gl;
 }
