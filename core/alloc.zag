@@ -5,17 +5,31 @@
 // (`zmalloc`) hides (an `@owned` resource field must be initialised from a
 // direct `_zag_malloc` call).
 //
-// KNOWN RUNTIME BUG: `_zag_malloc` with a size that is not a multiple of 8
-// corrupts the allocator's free list ("corrupt allocator free list"). Call
-// `zmalloc` wherever the size is computed (a length + 1, w * h * 3, ...): it
-// rounds up to a multiple of 8 (minimum 8) and is otherwise the same call, so
-// it is a drop-in for `_zag_malloc(n)`. Free the result with `_zag_free` as usual.
+// THE REAL RULE (element stride, not "multiple of 8"): on this backend every
+// non-byte pointer element is a full 8-byte word. `*u8`/`*i8` have stride 1;
+// `*u16 *i16 *i32 *u32 *f32 *i64 *f64 *bool` and pointers-to-pointers have
+// stride 8, and a store through them is 8 bytes wide. So
+// `_zag_malloc(count * 4) as *i32` (or `* 2` for `*u16`) overruns the block and
+// corrupts the allocator ("corrupt allocator free list") or its neighbours.
+// Size such a buffer with `words(count)` (= count * 8). `@sizeOf[i32]()` is
+// already 8 here. `@repr(C)` structs are exact-width, and buffers shared with
+// the GPU/PNG are accessed as `*u8` with explicit byte packing, so they keep
+// their packed byte size. Odd byte sizes are harmless by themselves; `round8`
+// / `zmalloc` below are just a tidy-up (minimum 8, 8-aligned), not the fix.
+// Free the result with `_zag_free` as usual.
 //
 // It declares its own extern so both stacks (render/ui through std:rt, and
 // gfx/kit which declare externs by hand) can import it without pulling anything
 // else in.
 
 extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
+
+// Bytes for `n` elements indexed through a non-byte pointer (`*i32`, `*f64`,
+// `*u16`, ...): one 8-byte word each. Not for `*u8`/`*i8` buffers.
+pub fn words(n: i32) i32 {
+    if (n < 1) { return 8; }
+    return n * 8;
+}
 
 pub fn round8(n: i32) i32 {
     if (n < 8) { return 8; }

@@ -34,7 +34,7 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - [x] 8. Kit stack (iPhone galleries) to the same bar
 
 ## Known issues
-- Compiler/runtime: `_zag_malloc` with a size that isn't a multiple of 8 corrupts the heap ("corrupt allocator free list"). `*i32` uses an 8-byte stride on this backend.
+- Compiler/runtime: every non-byte pointer element (`*i32`, `*u16`, `*f32`, `*f64`, `*bool`, ...) is a full 8-byte word on this backend (stores are 8 bytes wide), so `_zag_malloc(count * 4) as *i32` overruns the block and corrupts the allocator ("corrupt allocator free list"). Size such buffers `count * 8` (`al.words(count)`); only `*u8`/`*i8` have stride 1. Odd byte sizes are not a problem by themselves.
 - `app.zag` frames mode misses clicks when the frame step is above 1.
 - Live 2x before item 4: 23 fps (41 fps at 1x); the 12.7 MB RGBA copy plus a CGImage every frame.
 
