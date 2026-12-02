@@ -413,22 +413,19 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
                          e.g * fres * p.refl * 0.96f,
                          e.b * fres * p.refl * 1.06f);
 
-    // ── specular: key + fill ──
+    // ── specular: key + fill, held at their flat-face value ──
+    // Capped, the broad lobes stopped peaking mid-bevel (the milky band), but
+    // each still dimmed its own far side (fill -> top, key -> bottom): a rim ->
+    // groove -> face "tray lip". They are the face's gloss everywhere (see
+    // glass.zag); the rim and the lens draw the edge.
     float rr = max(p.rough, 0.02f);
     int expo = int(2.0f / (rr * rr) - 2.0f);
     if (expo < 2) expo = 2;
     float3 H = normalize(float3(p.lx, p.ly, p.lz + 1.0f));
-    float ndh = sat(dot(float3(nx, ny, nz), H));
-    float ndl = sat(nx * p.lx + ny * p.ly + nz * p.lz);
-    float sk = p.spec * pow(ndh, float(expo)) * smoothstep(0.0f, 0.35f, ndl);
     float3 HF = normalize(float3(p.fx, p.fy, p.fz + 1.0f));
-    float ndhf = sat(dot(float3(nx, ny, nz), HF));
-    float sf = p.spec * p.fill * pow(ndhf, float(expo / 3));
-    // Capped at the lobes' value on the flat face: the broad lobes peaked
-    // half-way across the bevel and read as a milky band (see glass.zag).
     float sk0 = p.spec * pow(sat(H.z), float(expo)) * smoothstep(0.0f, 0.35f, sat(p.lz));
     float sf0 = p.spec * p.fill * pow(sat(HF.z), float(expo / 3));
-    float lit = min(sk, sk0) + min(sf, sf0);
+    float lit = sk0 + sf0;
 
     // ── pointer light ──
     float pg = 0.0f;

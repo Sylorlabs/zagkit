@@ -240,12 +240,45 @@ pub fn theme_step(c: @borrows_mut *ui.Ctx, app: @borrows_mut *App) f64 {
 }
 
 // The palette the UI is drawn in at theme `t`.
-// The window's text crosses where the window glass passes the contrast
-// midpoint; the panel starts as a mid-tone smoky glass, so its text has to
-// cross earlier (see ui.palette_mix_c). Measured on the 300-frame tour.
-pub fn C_WINDOW() f64 { return 0.38; }
-pub fn C_PANEL() f64 { return 0.24; }
-pub fn pal_at(t: f64) ui.Pal { return ui.palette_mix_c(t, C_WINDOW()); }
+//
+// The mid-tone skip. Near a surface's contrast midpoint (luminance ~0.18)
+// neither white nor near-black text can reach 4.5:1, and however fast the
+// surface passes it, at 30 fps one frame lands there (the panel's secondary
+// text measured 3.7:1, primary 3.7-4.2:1). So each surface does not pass it at
+// all: its theme value jumps over the band [lo, hi] in one frame, at the same
+// instant its text flips (the band's middle, the `C_*` crossing). Below `lo`
+// the surface is dark enough for white text (luminance <= ~0.14 over the
+// whole surface), above `hi` light enough for dark text (>= ~0.22). The bands
+// are measured on the 300-frame tour: the panel starts as a mid-tone smoky
+// glass and crosses earlier than the darker window. The wallpaper and the
+// dock morph on the continuous value (`App.theme`).
+pub fn WIN_LO() f64 { return 0.31; }
+pub fn WIN_HI() f64 { return 0.48; }
+pub fn PANEL_LO() f64 { return 0.16; }
+pub fn PANEL_HI() f64 { return 0.40; }
+pub fn C_WINDOW() f64 { return (WIN_LO() + WIN_HI()) * 0.5; }
+pub fn C_PANEL() f64 { return (PANEL_LO() + PANEL_HI()) * 0.5; }
+
+// [0, mid) -> [0, lo] and [mid, 1] -> [hi, 1], mid = (lo + hi) / 2: continuous
+// and monotonic on either side, the ends fixed, one jump at mid.
+pub fn theme_skip(t: f64, lo: f64, hi: f64) f64 {
+    let mid: f64 = (lo + hi) * 0.5;
+    if (t <= 0.0) { return 0.0; }
+    if (t >= 1.0) { return 1.0; }
+    if (t < mid) { return t * lo / mid; }
+    return hi + (t - mid) * (1.0 - hi) / (1.0 - mid);
+}
+
+pub fn pal_at(t: f64) ui.Pal { return ui.palette_mix_c(theme_skip(t, WIN_LO(), WIN_HI()), C_WINDOW()); }
+// The panel's dark glass is a lighter smoky orchid (luminance ~0.06-0.09)
+// than the window, so the window's secondary tier read 3.6-3.9:1 on it; its
+// `dim` is pulled half way to the primary text in dark (OKLab), so
+// labels and values reach ~4.5:1 and still sit a clear step below primary.
+pub fn pal_panel(t: f64) ui.Pal {
+    let pp: ui.Pal = ui.palette_mix_c(theme_skip(t, PANEL_LO(), PANEL_HI()), C_PANEL());
+    pp.dim = anim.mix_oklab(pp.dim, pp.text, 0.50 * (1.0 - pp.tk));
+    return pp;
+}
 
 // The static layer at theme `t`: wallpaper, then the window.
 pub fn bake(fb: @borrows_mut *hdr.Fb, t: f64, ty: @borrows *tp.Type) void {
@@ -268,6 +301,23 @@ fn group_fill(k: f64) m.V3 {
     if (GLASS_WINDOW() != 0) { return tmix(k, 0.175, 0.162, 0.285, 1.0, 1.0, 1.0); }
     return tmix(k, 0.150, 0.145, 0.190, 1.0, 1.0, 1.0);
 }
+
+// A colour at OKLab lightness `l`, its chroma scaled by `cs` (hue kept).
+fn tone_l(c: m.V3, l: f64, cs: f64) m.V3 {
+    let o: m.V3 = anim.to_oklab(c);
+    return anim.from_oklab(m.v3(l, o.y * cs, o.z * cs));
+}
+
+// The recessed platters on the dark Display panel (the switch group, the
+// segmented track). A 7.5% white wash, blended in linear light, lifted the
+// smoky orchid frost by 0.11 OKLab L but cut its chroma by a third
+// (0.093 -> 0.058), so the platters read grey-mauve against the glass. This
+// pale orchid at 10% gives the same lift and keeps 87-93% of the frost's
+// chroma, within 8 degrees of its hue from the bluer top-left of the panel
+// to its rose bottom (fitted on those four backdrops) — the same treatment
+// as the indigo device group on the window.
+fn panel_wash() m.V3 { return srgb(0.93, 0.77, 0.98); }
+fn PANEL_WASH_A() f64 { return 0.10; }
 
 // ── the wallpaper ──────────────────────────────────────────────────────────
 
@@ -617,7 +667,9 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     let r: f64 = h * 0.5;
     // On the milky light glass the track is a gamma-weighted dark wash (ia), so
     // it reads as a recess at the same weight as on the dark glass.
-    draw.fill_box(fb, x, y, w, h, r, p.*.ink, ui.ia(p, m.mix_d(0.075, 0.085, p.*.lt) + hot * 0.02));
+    // On the dark glass it is the switch group's orchid wash (panel_wash).
+    draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(panel_wash(), p.*.ink, p.*.lt),
+                  ui.ia(p, m.mix_d(PANEL_WASH_A(), 0.085, p.*.lt) + hot * 0.02));
 
     let inset: f64 = 3.0;
     let seg: f64 = (w - inset * 2.0) / 3.0;
@@ -656,10 +708,17 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
         gl = glass.glass_merge(gl, dcx - bw * 0.5, tcy - bh * 0.5, bw, bh, 4.0 + 10.0 * amt);
     }
     gl = glass.glass_pointer(gl, c.*.mx, c.*.my, hot * 0.6);
-    // Lighter and tighter on the light glass: at 0.22 / 8 pt the thumb sat in
-    // a grey crescent on the pale track (a smudge at 1:1, not a lift).
-    let _g: i32 = glass_draw(gpu, fb, gl, m.mix_d(1.5, 1.0, p.*.lt), m.mix_d(8.0, 5.0, p.*.lt),
-                             m.mix_d(0.22, 0.09, p.*.lt));
+    // On the light glass the lift is a faint shadow dropped below the thumb,
+    // not a halo: the track shows only 3 pt of itself either side of the
+    // thumb, and any shadow spread sideways there read as a grey crescent on
+    // the pale track (0.22 / 8 pt, then 0.09 / 5 pt plus a 0.05 contact still
+    // darkened the gap 222 -> 211). Ambient 0.02 / 5 pt and a 0.03 / 1.5 pt
+    // contact, both dropped 2 pt, read as lift from below; dark is unchanged.
+    let lt_s: f64 = p.*.lt;
+    let s_dy: f64 = m.mix_d(1.5, 2.0, lt_s);
+    let s_aa: f64 = m.mix_d(0.22, 0.02, lt_s);
+    let _g: i32 = gp.panel_fx(gpu, fb, gl, 0.0, s_dy, m.mix_d(8.0, 5.0, lt_s), s_aa,
+                              m.mix_d(4.0 + s_dy * 0.25, 1.5, lt_s), m.mix_d(s_aa * 0.55, 0.03, lt_s));
 
     // A flat wash makes the thumb read as *selected*; no specular line along
     // its top — with one it read as a boiled sweet.
@@ -708,7 +767,6 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
             gpu: @borrows_mut *gp.Gpu, p: @borrows *ui.Pal,
             app: @borrows_mut *App,
             ty: @borrows *tp.Type, a_small_scratch: @borrows_mut *u8) void {
-    let lt: f64 = p.*.lt;
     // ── 1. window content: device rows ──
     let r: i32 = 0;
     while (r < 4) {
@@ -721,8 +779,10 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     }
 
     // The panel's controls draw in a palette whose text crosses at the
-    // panel's own midpoint.
-    let pp_v: ui.Pal = ui.palette_mix_c(lt, C_PANEL());
+    // panel's own midpoint, and the panel's material skips its own mid-tones
+    // (theme_skip): `pl` is the panel's theme value.
+    let pp_v: ui.Pal = pal_panel(app.*.theme);
+    let pl: f64 = pp_v.lt;
     // ── 2. the floating Display panel ──
     // Liquid glass, 28 pt corners. A thin, crisp lens (10 pt bevel) and a
     // heavy frost: at 24 pt the aurora behind it averages into one soft wash
@@ -741,17 +801,17 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // Dark: smoky (legibility on, low vibrancy and gain, no milky lift — that
     // read as frosted plastic). Light: legibility off, vibrant, a milky veil.
     // Every term lerps with the theme so a switch morphs the material too.
-    pg.legibility = 1.0 - lt;
-    pg.vib = m.mix_d(0.74, 1.15, lt);
-    pg.gain = m.mix_d(0.52, 1.04, lt);
-    pg.adapt = m.mix_d(0.15, 0.60, lt);
-    pg.rim = m.mix_d(0.18, 0.55, lt);
+    pg.legibility = 1.0 - pl;
+    pg.vib = m.mix_d(0.74, 1.15, pl);
+    pg.gain = m.mix_d(0.52, 1.04, pl);
+    pg.adapt = m.mix_d(0.15, 0.60, pl);
+    pg.rim = m.mix_d(0.18, 0.55, pl);
     // The light material is the glass's own milk (render/glass.zag): a frost
     // mixed into the transmission that thins across the lens, so the edge
     // still refracts — a painted white veil over the whole panel hid it.
-    pg.milk = 0.70 * lt;
+    pg.milk = 0.70 * pl;
     if (ph > 0.002) { pg = glass.glass_pointer(pg, c.*.mx, c.*.my, ph * 0.30); }
-    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, m.mix_d(0.40, 0.14, lt));
+    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, m.mix_d(0.40, 0.14, pl));
 
     let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", pp_v.text, A_PRIMARY());
 
@@ -794,10 +854,11 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // separator between them that starts at the label column.
     let gy: f64 = tgroup_y();
     let th: f64 = toggle_h();
-    // The platter: a faint white wash on the dark glass, a brighter white
-    // module on the light glass (Control Centre's light modules), mixed.
+    // The platter: the frost's own orchid lifted on the dark glass (panel_wash),
+    // a brighter white module on the light glass (Control Centre's light
+    // modules), mixed.
     draw.fill_box(fb, content_x(), gy, content_w(), th * 2.0, R_GROUP(),
-                  anim.mix_oklab(pp_v.ink, pp_v.white, lt), m.mix_d(0.075, 0.55, lt));
+                  anim.mix_oklab(panel_wash(), pp_v.white, pl), m.mix_d(PANEL_WASH_A(), 0.55, pl));
     draw.fill_box(fb, content_x() + 48.0, gy + th - 0.5, content_w() - 48.0, 1.0, 0.0,
                   pp_v.ink, ui.ia(&pp_v, 0.09));
     if (ui.toggle_row(c, fb, &pp_v, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), th, 48.0,
@@ -819,7 +880,14 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // showed a teal "Apply" for several frames on the way back.
     draw.fill_box(fb, content_x(), footer_sep_y() - 0.5, content_w(), 1.0, 0.0, pp_v.ink, ui.ia(&pp_v, 0.12));
     let ok: f64 = ui.pulse_k(c, ID_APPLIED(), (app.*.apply_flash > 0.0) as f64, 300.0, 34.0);
-    let okc: m.V3 = anim.mix_oklab_via_neutral(pp_v.accent, srgb(0.14, 0.70, 0.36), m.saturate(ok), 0.85);
+    // Both ends are deepened to a fixed OKLab lightness so white text keeps
+    // 4.5:1 on every frame of the fade, hover and press lifts included: the
+    // system blue gave 3.4-3.6:1, the green 2.5:1 and the slate midpoint 3.1:1.
+    // Blue at L 0.51 and green at L 0.50 measure >= 4.6:1 against the
+    // rendered (antialiased) label on every frame, hovered and pressed too;
+    // the neutral between them about 5.6:1.
+    let okc: m.V3 = anim.mix_oklab_via_neutral(tone_l(pp_v.accent, 0.51, 1.0), tone_l(srgb(0.14, 0.70, 0.36), 0.50, 0.88),
+                                               m.saturate(ok), 0.85);
     let fy: f64 = apply_btn_y() + apply_btn_h() * 0.5 + 5.0;
     if (app.*.apply_flash > 0.0) {
         let _f0: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Saved to 2 displays", pp_v.dim, ui.ta(&pp_v, A_SECONDARY()));
@@ -868,18 +936,19 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     }
     let dprs: f64 = ui.pulse_k(c, ID_DOCK_PRESS(), dpress as f64, 520.0, 26.0);
     let shelf_x: f64 = ((W() as f64) - total) * 0.5;
+    let dl: f64 = app.*.theme;     // the dock morphs on the continuous theme
     let dg: glass.Glass = surface_glass(shelf_x, dock_top(), total, dock_h(), 26.0, 5.0, 7.0, 16.0);
     // The shelf's edge is a hairline, not a tube: a thin bevel, almost no
     // environment reflection or inner glow along the top, a faint rim.
-    dg.legibility = 0.35 * (1.0 - lt);
+    dg.legibility = 0.35 * (1.0 - dl);
     dg.rim = 0.12;
     dg.refl = 0.05;
     dg.glow = 0.02;
-    dg.milk = 0.66 * lt;
-    dg.rim = m.mix_d(0.12, 0.40, lt);
+    dg.milk = 0.66 * dl;
+    dg.rim = m.mix_d(0.12, 0.40, dl);
     dg = glass.glass_press(dg, m.max_d(dprs, 0.0) * 0.35);
     if (dh > 0.002) { dg = glass.glass_pointer(dg, c.*.mx, c.*.my, dh * 0.5); }
-    let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 8.0, 28.0, m.mix_d(0.30, 0.15, lt));
+    let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 8.0, 28.0, m.mix_d(0.30, 0.15, dl));
     let base: f64 = dock_y() + s0;     // icons stand on one baseline
     let ix: f64 = shelf_x + dock_pad();
     let e: i32 = 0;
@@ -887,7 +956,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
         let kk: f64 = ui.pulse_val(c, 61 + e * 3);
         let si: f64 = s0 * kk;
         let ip: f64 = ui.pulse_k(c, 62 + e * 3, (c.*.active == 60 + e * 3) as f64, 600.0, 34.0);
-        dock_tile(fb, p, ty, e, ix, base - si, si, kk, ip, lt);
+        dock_tile(fb, p, ty, e, ix, base - si, si, kk, ip, dl);
         // Running apps get a dot under the icon.
         if (e == 0 || e == 1 || e == 4) {
             draw.fill_circle(fb, ix + si * 0.5, dock_top() + dock_h() - 5.0, 2.0, p.*.ink, 0.62 * p.*.ink_a);
@@ -1082,43 +1151,4 @@ pub fn script_down(f: i32) i32 {
     if (f >= 184 && f < 196) { return 1; }  // press and hold Apply
     if (f >= 226 && f < 230) { return 1; }  // click Auto
     return 0;
-}
-
-// How many bytes `frame_path` may write: the directory (capped here) plus
-// "/f", up to ten digits and ".png". Callers size their buffer from this.
-pub fn frame_dir_cap() i32 { return 1000; }
-pub fn frame_path_cap() i32 { return frame_dir_cap() + 16; }
-
-// "<dir>/f<number>.png", built by hand into a fixed buffer of at least
-// `frame_path_cap()` bytes.
-pub fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
-    let i: i32 = 0;
-    while (i < dir.len && i < frame_dir_cap()) {
-        buf[i] = dir[i];
-        i = i + 1;
-    }
-    buf[i] = 47; i = i + 1;      // '/'
-    buf[i] = 102; i = i + 1;     // 'f'
-    let digits: i32 = 0;
-    let t: i32 = f;
-    if (t == 0) { digits = 1; }
-    while (t > 0) {
-        digits = digits + 1;
-        t = t / 10;
-    }
-    let pos: i32 = i + digits;
-    let end: i32 = pos;
-    let n: i32 = f;
-    let k: i32 = 0;
-    while (k < digits) {
-        buf[end - 1 - k] = (48 + n - (n / 10) * 10) as u8;
-        n = n / 10;
-        k = k + 1;
-    }
-    i = end;
-    buf[i] = 46; i = i + 1;      // '.'
-    buf[i] = 112; i = i + 1;     // 'p'
-    buf[i] = 110; i = i + 1;     // 'n'
-    buf[i] = 103; i = i + 1;     // 'g'
-    return i;
 }

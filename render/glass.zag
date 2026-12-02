@@ -677,36 +677,24 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let refl_g: f64 = env.y * fres * g.refl * 0.96;
     let refl_b: f64 = env.z * fres * g.refl * 1.06;
 
-    // ── specular: key lobe + fill lobe (Blinn-Phong on the bevel normal) ──
+    // ── specular: key lobe + fill lobe, held at their flat-face value ──
+    // Glass is not plastic. On the bevel normal these broad Blinn-Phong lobes
+    // (exponent ~20 at rough 0.3) first peaked half-way across the bevel, a
+    // 0.16 grey band over dark glass (the "milky bevel"), so they were capped
+    // at their face value. Capped only, each lobe still fell away on its OWN
+    // far side (the fill, lit from below, dimmed the top bevel; the key the
+    // bottom), and every edge read rim -> darker groove 4-7 px in -> face: a
+    // tray lip. So the lobes are the face's gloss everywhere; the edge is
+    // drawn by the rim (a thin specular line) and the lens alone.
     let rr: f64 = m.max_d(g.rough, 0.02);
     let expo: i32 = (2.0 / (rr * rr) - 2.0) as i32;
     if (expo < 2) { expo = 2; }
-    let hx: f64 = g.lx;
-    let hy: f64 = g.ly;
     let hz: f64 = g.lz + 1.0;
-    let hl: f64 = 1.0 / m.len3(hx, hy, hz);
-    let ndh: f64 = m.saturate((nx * hx + ny * hy + nz * hz) * hl);
-    let spec_key: f64 = g.spec * m.powi_d(ndh, expo);
-    let ndl: f64 = m.saturate(nx * g.lx + ny * g.ly + nz * g.lz);
-    let spec_key2: f64 = spec_key * m.smoothstep(0.0, 0.35, ndl);
-    let hfx: f64 = g.fx;
-    let hfy: f64 = g.fy;
+    let hl: f64 = 1.0 / m.len3(g.lx, g.ly, hz);
     let hfz: f64 = g.fz + 1.0;
-    let hfl: f64 = 1.0 / m.len3(hfx, hfy, hfz);
-    let ndhf: f64 = m.saturate((nx * hfx + ny * hfy + nz * hfz) * hfl);
-    let spec_fill0: f64 = g.spec * g.fill * m.powi_d(ndhf, expo / 3);
-    // Glass is not plastic: these broad Blinn-Phong lobes (exponent ~20 at
-    // rough 0.3) peak half-way across the bevel, where the fillet's normal
-    // points at the light, and over dark glass that peak was a 0.16 grey band
-    // eight times brighter than the transmission: the "milky bevel". A glass
-    // edge's light belongs to the rim (a thin specular line) and the lens (the
-    // refracted backdrop), so the lobes are capped at their value on the flat
-    // face: the face keeps its gloss exactly, the bevel can only fall below it
-    // (shading the side turned away from the light), never rise into a band.
-    let face_key: f64 = g.spec * m.powi_d(hz * hl, expo) * m.smoothstep(0.0, 0.35, m.saturate(g.lz));
-    let face_fill: f64 = g.spec * g.fill * m.powi_d(hfz * hfl, expo / 3);
-    spec_key2 = m.min_d(spec_key2, face_key);
-    let spec_fill: f64 = m.min_d(spec_fill0, face_fill);
+    let hfl: f64 = 1.0 / m.len3(g.fx, g.fy, hfz);
+    let spec_key2: f64 = g.spec * m.powi_d(hz * hl, expo) * m.smoothstep(0.0, 0.35, m.saturate(g.lz));
+    let spec_fill: f64 = g.spec * g.fill * m.powi_d(hfz * hfl, expo / 3);
 
     // ── pointer light ──
     // A soft radial light on the face around the pointer, sized to the shape.
