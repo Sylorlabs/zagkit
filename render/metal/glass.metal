@@ -26,12 +26,13 @@ struct P {
     float oy;         // panel box origin y
     float ow;         // panel box width
     float oh;         // panel box height
-    float bx;         // backdrop region origin x (frame space)
-    float by;         // backdrop region origin y
+    float bx_bg;      // backdrop region origin x (frame space)
+    float by_bg;      // backdrop region origin y
     float cx;         // panel centre x
     float cy;         // panel centre y
     float hw;         // panel half width
     float hh;         // panel half height
+    float radius;     // corner radius, px (0 keeps the superellipse)
     float expn;       // superellipse exponent
     float bevel;      // bevel width, px
     float thickness;  // slab thickness, px
@@ -55,6 +56,24 @@ struct P {
     float fy;
     float fz;
     float fill;       // fill light gain
+    float tr;         // absorption tint (was hard-coded here; now the Glass's)
+    float tg;
+    float tb;
+    float vib;        // vibrancy: saturation of the transmission
+    float adapt;      // adaptive contrast
+    float glow;       // inner glow gain
+    float mx;         // pointer position, frame px
+    float my;
+    float pglow;      // pointer light amount
+    float uk;         // smooth-union radius (0 = single shape)
+    float ax;         // shape A rect (union mode)
+    float ay;
+    float aw;
+    float ah;
+    float bx;         // capsule B rect (union mode)
+    float by;
+    float bw;
+    float bh;
 };
 
 static inline float sat(float v) { return clamp(v, 0.0f, 1.0f); }
@@ -97,6 +116,39 @@ static inline float squircle_d(float cx, float cy, float hw, float hh, float n,
     }
     grad = float2(ex / g, ey / g);
     return max((f - 1.0f) / g, -inr);
+}
+
+// Exact rounded-box distance and its unit gradient, matching render/sdf.zag's
+// `round_box`. Corners become absolute with this: a superellipse's roundness
+// scales with the box, so a 508x348 panel with exponent 4.5 has a 90-pixel corner
+// and reads as a blob rather than as a window.
+static inline float round_box_d(float cx, float cy, float hw, float hh, float rr,
+                                float px, float py, thread float2 &grad) {
+    float r = clamp(rr, 0.0f, min(hw, hh));
+    float qx = fabs(px - cx) - (hw - r);
+    float qy = fabs(py - cy) - (hh - r);
+    float mx = max(qx, 0.0f);
+    float my = max(qy, 0.0f);
+    float outside = sqrt(mx * mx + my * my);
+    float inside = min(max(qx, qy), 0.0f);
+    float dist = outside + inside - r;
+    if (outside > 0.0f) {
+        float gx = mx * sign(px - cx);
+        float gy = my * sign(py - cy);
+        float gl = sqrt(gx * gx + gy * gy);
+        if (gl > 1e-9f) {
+            grad = float2(gx / gl, gy / gl);
+        } else {
+            grad = float2(sign(px - cx) * sign(mx), sign(py - cy) * sign(my));
+        }
+        return dist;
+    }
+    if (qx > qy) {
+        grad = float2(sign(px - cx), 0.0f);
+    } else {
+        grad = float2(0.0f, sign(py - cy));
+    }
+    return dist;
 }
 
 // The backdrop buffer holds only the material's sample region, not the whole
@@ -173,12 +225,43 @@ static inline float srgb(float x) {
     return 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
 }
 
+// The outline: smooth union of A and capsule B, a rounded box (with the
+// gradient direction taken from a box rounded by at least the bevel, so a tight
+// corner does not crease the lens), or the superellipse. Mirrors `outline` in
+// render/glass.zag.
+static inline float outline(constant P &p, float px, float py, thread float2 &grad) {
+    if (p.uk > 0.0f) {
+        float2 ga, gb;
+        float da = round_box_d(p.ax + p.aw * 0.5f, p.ay + p.ah * 0.5f,
+                               p.aw * 0.5f, p.ah * 0.5f, p.radius, px, py, ga);
+        float bhw = p.bw * 0.5f;
+        float bhh = p.bh * 0.5f;
+        float db = round_box_d(p.bx + bhw, p.by + bhh, bhw, bhh, min(bhw, bhh), px, py, gb);
+        float k = p.uk;
+        float hm = sat(0.5f + 0.5f * (db - da) / k);
+        float d = mix(db, da, hm) - k * hm * (1.0f - hm);
+        // Exact gradient of the smooth union, NOT normalised (see glass.zag).
+        grad = mix(gb, ga, hm);
+        return d;
+    }
+    if (p.radius > 0.0f) {
+        float d = round_box_d(p.cx, p.cy, p.hw, p.hh, p.radius, px, py, grad);
+        float rg = min(max(p.radius, p.bevel), min(p.hw, p.hh));
+        if (rg > p.radius) {
+            float2 g2;
+            float _d = round_box_d(p.cx, p.cy, p.hw, p.hh, rg, px, py, g2);
+            (void)_d;
+            grad = g2;
+        }
+        return d;
+    }
+    return squircle_d(p.cx, p.cy, p.hw, p.hh, p.expn, px, py, grad);
+}
+
 kernel void glass(device const float *backdrop [[buffer(0)]],
                   device float *out [[buffer(1)]],
                   constant P &p [[buffer(2)]],
                   uint2 gid [[thread_position_in_grid]]) {
-    // Dispatched in 8x8 tile groups, so the position in the grid is the pixel
-    // coordinate and the tail tiles are clipped below.
     int ow = int(p.ow);
     int oh = int(p.oh);
     int gx = int(gid.x);
@@ -190,7 +273,7 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float py = p.oy + float(gy) + 0.5f;
 
     float2 grad;
-    float sd = squircle_d(p.cx, p.cy, p.hw, p.hh, p.expn, px, py, grad);
+    float sd = outline(p, px, py, grad);
     float cov = sat(0.5f - sd);
     int o = i * 4;
     if (cov <= 0.0f) {
@@ -201,42 +284,81 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
         return;
     }
 
-    float depth = min(-sd, p.bevel * 8.0f);
-    float u = depth / p.bevel;
-    float slope = p.thickness * bevel_slope(u) / p.bevel;
+    // ── bevel and slab, clamped to what the shape can hold ──
+    float small = min(p.hw, p.hh);
+    if (p.uk > 0.0f) small = min(min(p.aw, p.ah), min(p.bw, p.bh)) * 0.5f;
+    float bev = max(min(p.bevel, small * 0.85f), 0.5f);
+    float thick = p.thickness * bev / max(p.bevel, 0.5f);
 
-    float inv = 1.0f / sqrt(slope * slope + 1.0f);
-    float nx = slope * grad.x * inv;
-    float ny = slope * grad.y * inv;
+    float depth = min(-sd, bev * 8.0f);
+    float u = sat(depth / bev);
+    // Convex circular fillet: dh/du = q / sqrt(1-q^2).
+    float q = 1.0f - u;
+    float base = max(1.0f - q * q, 0.0001f);
+    float dh = q / sqrt(base);
+    float slope = thick * dh / bev;
+
+    float nsx = slope * grad.x;
+    float nsy = slope * grad.y;
+    float inv = 1.0f / sqrt(nsx * nsx + nsy * nsy + 1.0f);
+    float nx = nsx * inv;
+    float ny = nsy * inv;
     float nz = inv;
 
-    // ── refraction ──
-    float disp = p.thickness * slope * p.refr * 0.42f;
-    float ox = grad.x * disp;
-    float oy = grad.y * disp;
-    float ds = p.dispersion * sat(slope * 0.55f);
-    float lx = px - p.bx;
-    float ly = py - p.by;
+    // ── refraction (Snell) ──
+    float eta = 1.0f / p.ior;
+    float kk = max(1.0f - eta * eta * (1.0f - nz * nz), 0.0f);
+    float tk = sqrt(kk) - eta * nz;
+    float tlat = tk * sqrt(nx * nx + ny * ny);
+    float tz = eta + tk * nz;
+    float tanr = tlat / max(tz, 0.05f);
+    float disp = thick * p.refr * tanr;
+    float ox = -grad.x * disp;
+    float oy = -grad.y * disp;
+    float ds = p.dispersion * sat(tanr * 1.2f);
+    float lx = px - p.bx_bg;
+    float ly = py - p.by_bg;
     int bw = int(p.w);
     int bh = int(p.h);
     float3 cr = sample_bg(backdrop, lx + ox * (1.0f - ds), ly + oy * (1.0f - ds), bw, bh);
     float3 cg = sample_bg(backdrop, lx + ox, ly + oy, bw, bh);
     float3 cb = sample_bg(backdrop, lx + ox * (1.0f + ds), ly + oy * (1.0f + ds), bw, bh);
-    float3 sampled = float3(cr.r, cg.g, cb.b);
+    float sr = cr.r;
+    float sg = cg.g;
+    float sb = cb.b;
+
+    // ── vibrancy + adaptive contrast ──
+    float lum = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+    sr = max(lum + (sr - lum) * p.vib, 0.0f);
+    sg = max(lum + (sg - lum) * p.vib, 0.0f);
+    sb = max(lum + (sb - lum) * p.vib, 0.0f);
+    float lift = p.adapt * 0.045f * (1.0f - smoothstep(0.0f, 0.30f, lum));
+    float dimf = 1.0f - p.adapt * 0.14f * smoothstep(0.30f, 1.0f, lum);
+    sr = sr * dimf + lift;
+    sg = sg * dimf + lift;
+    sb = sb * dimf + lift * 1.04f;
 
     // ── absorption ──
-    float sin_i = sat(slope / sqrt(slope * slope + 1.0f));
-    float sin_t = sin_i / p.ior;
+    float sin_i = sat(sqrt(nx * nx + ny * ny));
+    float sin_t = sin_i * eta;
     float cos_t = sqrt(sat(1.0f - sin_t * sin_t));
-    float path = p.thickness / max(cos_t, 0.25f);
+    float path = thick / max(cos_t, 0.25f);
     float od = p.absorb * path;
-    float3 tr = float3(exp(-od * (1.0f - 0.86f * 0.92f)),
-                       exp(-od * (1.0f - 0.94f * 0.92f)),
-                       exp(-od * (1.0f - 1.00f * 0.92f)));
+    float3 tr = float3(exp(-od * (1.0f - p.tr * 0.92f)),
+                       exp(-od * (1.0f - p.tg * 0.92f)),
+                       exp(-od * (1.0f - p.tb * 0.92f)));
 
-    float ao = 1.0f - p.inner_ao * exp(-depth / (p.bevel * 0.55f));
-    float dark = 1.0f - p.edge_dark * exp(-pow(depth / (p.bevel * 0.22f), 2.0f));
-    float3 trans = sampled * tr * (ao * dark * p.gain);
+    // ── face sheen ──
+    float sxp = px - p.cx;
+    float syp = py - p.cy;
+    float along = sxp * 0.82f + syp * 0.57f;
+    float span = p.hw * 0.84f + p.hh * 0.84f;
+    float streak = 1.0f - sat(fabs(along / span));
+    float sface = p.sheen * streak * streak * streak;
+
+    float ao = 1.0f - p.inner_ao * exp(-depth / (bev * 0.55f));
+    float dark = 1.0f - p.edge_dark * exp(-depth / (bev * 0.30f));
+    float3 trans = float3(sr, sg, sb) * tr * (ao * dark * p.gain);
 
     // ── Fresnel reflection ──
     float fr = fresnel_dielectric(nz, p.ior);
@@ -254,32 +376,40 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float3 H = normalize(float3(p.lx, p.ly, p.lz + 1.0f));
     float ndh = sat(dot(float3(nx, ny, nz), H));
     float ndl = sat(nx * p.lx + ny * p.ly + nz * p.lz);
-    float sk = p.spec * pow(ndh, float(expo)) * smoother(0.0f, 0.35f, ndl);
+    float sk = p.spec * pow(ndh, float(expo)) * smoothstep(0.0f, 0.35f, ndl);
     float3 HF = normalize(float3(p.fx, p.fy, p.fz + 1.0f));
     float ndhf = sat(dot(float3(nx, ny, nz), HF));
     float sf = p.spec * p.fill * pow(ndhf, float(expo / 3));
     float lit = sk + sf;
 
-    // ── rim + sheen ──
+    // ── pointer light ──
+    float pg = 0.0f;
+    if (p.pglow > 0.0f) {
+        float pr = small * 1.6f + 24.0f;
+        float pdx = px - p.mx;
+        float pdy = py - p.my;
+        pg = p.pglow * exp(-(pdx * pdx + pdy * pdy) / (pr * pr));
+    }
+
+    // ── two-sided specular rim + inner glow ──
+    float l2 = sqrt(p.lx * p.lx + p.ly * p.ly);
+    float2 ln = l2 > 1e-6f ? float2(p.lx, p.ly) / l2 : float2(0.0f);
+    float facing = grad.x * ln.x + grad.y * ln.y;
+    float fpos = sat(facing);
+    float fneg = sat(-facing);
+    float key_side = fpos * fpos * fpos;
+    float far_side = fneg * fneg * fneg * 0.55f;
     float rim_fall = exp(-depth / p.rimw);
-    float facing = sat(0.5f + 0.5f * (grad.x * p.lx + grad.y * p.ly));
-    float rim_term = p.rim * rim_fall * (0.06f + 0.94f * facing) * (0.30f + fres);
-    float sheen_fall = exp(-depth / (p.rimw * 7.0f));
-    float sheen = p.rim * 0.16f * sheen_fall * facing * facing;
+    float rim_term = p.rim * rim_fall * (0.16f + key_side + far_side) * (1.0f + 2.0f * pg);
+    float glow_fall = exp(-depth / (bev * 0.42f));
+    float glow_term = p.glow * glow_fall * (0.30f + 0.70f * fpos + 0.35f * fneg) * (1.0f + pg);
+    float face_pg = pg * 0.10f;
 
-    float sxp = px - p.cx;
-    float syp = py - p.cy;
-    float along = sxp * 0.82f + syp * 0.57f;
-    float span = p.hw * 0.84f + p.hh * 0.84f;
-    float streak = 1.0f - sat(fabs(along / span));
-    float sface = p.sheen * streak * streak * streak;
-
+    float add = rim_term + glow_term + face_pg;
     float3 col = trans + refl + float3(lit * 0.94f, lit * 0.98f, lit * 1.04f)
-               + float3(rim_term + sheen)
+               + float3(add, add, add * 1.03f)
                + float3(sface, sface * 1.02f, sface * 1.06f);
-    // Output stays LINEAR. The framebuffer is linear light and applies its own
-    // tone map and sRGB encode at present time; tone mapping here and
-    // linearising again on composite loses energy and the panel comes out dim.
+    // Output stays LINEAR (the framebuffer tone maps at present time).
     out[o] = col.x;
     out[o + 1] = col.y;
     out[o + 2] = col.z;

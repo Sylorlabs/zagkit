@@ -152,9 +152,11 @@ pub fn from_f32_bits(bits: i32) f64 {
 // ── parameter block ────────────────────────────────────────────────────────
 //
 // Field order mirrors `struct P` in render/metal/glass.metal, which carries the
-// same warning comment. 33 lanes: 6 ints then 27 floats.
+// same warning comment. 54 lanes, all f32: the frame/box geometry, the
+// original material, then the W6 terms (tint, vibrancy, adaptation, glow,
+// pointer light, smooth union).
 
-pub fn params_lanes() i32 { return 35; }
+pub fn params_lanes() i32 { return 54; }
 
 // Store one 32-bit lane as four little-endian bytes into a byte buffer.
 // Everything crossing a GPU buffer boundary goes through here (or through the
@@ -187,29 +189,55 @@ pub fn params_fill(dst: @borrows_mut *u8, fb_w: i32, fb_h: i32,
     lane(dst, 9, f32_bits(cy));
     lane(dst, 10, f32_bits(hw));
     lane(dst, 11, f32_bits(hh));
-    lane(dst, 12, f32_bits(g.expn));
-    lane(dst, 13, f32_bits(g.bevel));
-    lane(dst, 14, f32_bits(g.thickness));
-    lane(dst, 15, f32_bits(g.ior));
-    lane(dst, 16, f32_bits(g.refr));
-    lane(dst, 17, f32_bits(g.dispersion));
-    lane(dst, 18, f32_bits(g.absorb));
-    lane(dst, 19, f32_bits(g.gain));
-    lane(dst, 20, f32_bits(g.sheen));
-    lane(dst, 21, f32_bits(g.rim));
-    lane(dst, 22, f32_bits(g.rim_w));
-    lane(dst, 23, f32_bits(g.spec));
-    lane(dst, 24, f32_bits(g.rough));
-    lane(dst, 25, f32_bits(g.refl));
-    lane(dst, 26, f32_bits(g.inner_ao));
-    lane(dst, 27, f32_bits(g.edge_dark));
-    lane(dst, 28, f32_bits(g.lx));
-    lane(dst, 29, f32_bits(g.ly));
-    lane(dst, 30, f32_bits(g.lz));
-    lane(dst, 31, f32_bits(g.fx));
-    lane(dst, 32, f32_bits(g.fy));
-    lane(dst, 33, f32_bits(g.fz));
-    lane(dst, 34, f32_bits(g.fill));
+    // Slot 12 is the corner radius; 13 the superellipse exponent it replaces
+    // when radius is 0. Both travel so the kernel picks the shape the CPU did.
+    // Slot 12 is the corner radius, 13 the superellipse exponent it replaces
+    // when the radius is 0. Both travel, so the kernel picks the same outline
+    // the CPU did rather than assuming one.
+    lane(dst, 12, f32_bits(g.radius));
+    lane(dst, 13, f32_bits(g.expn));
+    lane(dst, 14, f32_bits(g.bevel));
+    lane(dst, 15, f32_bits(g.thickness));
+    lane(dst, 16, f32_bits(g.ior));
+    lane(dst, 17, f32_bits(g.refr));
+    lane(dst, 18, f32_bits(g.dispersion));
+    lane(dst, 19, f32_bits(g.absorb));
+    lane(dst, 20, f32_bits(g.gain));
+    lane(dst, 21, f32_bits(g.sheen));
+    lane(dst, 22, f32_bits(g.rim));
+    lane(dst, 23, f32_bits(g.rim_w));
+    lane(dst, 24, f32_bits(g.spec));
+    lane(dst, 25, f32_bits(g.rough));
+    lane(dst, 26, f32_bits(g.refl));
+    lane(dst, 27, f32_bits(g.inner_ao));
+    lane(dst, 28, f32_bits(g.edge_dark));
+    lane(dst, 29, f32_bits(g.lx));
+    lane(dst, 30, f32_bits(g.ly));
+    lane(dst, 31, f32_bits(g.lz));
+    lane(dst, 32, f32_bits(g.fx));
+    lane(dst, 33, f32_bits(g.fy));
+    lane(dst, 34, f32_bits(g.fz));
+    lane(dst, 35, f32_bits(g.fill));
+    // W6. The tint used to be hard-coded in the kernel, so the `warm` knob
+    // changed the CPU picture and not the GPU one.
+    lane(dst, 36, f32_bits(g.tint.x));
+    lane(dst, 37, f32_bits(g.tint.y));
+    lane(dst, 38, f32_bits(g.tint.z));
+    lane(dst, 39, f32_bits(g.vib));
+    lane(dst, 40, f32_bits(g.adapt));
+    lane(dst, 41, f32_bits(g.glow));
+    lane(dst, 42, f32_bits(g.mx));
+    lane(dst, 43, f32_bits(g.my));
+    lane(dst, 44, f32_bits(g.pglow));
+    lane(dst, 45, f32_bits(g.uk));
+    lane(dst, 46, f32_bits(g.ax));
+    lane(dst, 47, f32_bits(g.ay));
+    lane(dst, 48, f32_bits(g.aw));
+    lane(dst, 49, f32_bits(g.ah));
+    lane(dst, 50, f32_bits(g.bx));
+    lane(dst, 51, f32_bits(g.by));
+    lane(dst, 52, f32_bits(g.bw));
+    lane(dst, 53, f32_bits(g.bh));
 }
 
 // ── shader ─────────────────────────────────────────────────────────────────

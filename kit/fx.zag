@@ -406,19 +406,189 @@ fn fx_box_v(src: *u8, dst: *u8, sw: i32, x0: i32, x1: i32, y0: i32, y1: i32, rad
     }
 }
 
+// Liquid glass on the 8-bit kit surface: the same material as
+// render/glass.zag, cut down to what an sRGB8 surface can carry. Inside a
+// rounded rect (radius `radius` pt) the backdrop is frosted, bent through a
+// convex lens along the rim (Snell through a circular fillet, so content is
+// magnified toward the edge), saturated (vibrancy), adapted to light/dark,
+// tinted by `tint` at `alpha`, and lit with a two-sided specular rim and a
+// soft inner glow. Outside the rounded rect nothing is touched (the old sheet
+// blurred its whole bounding rectangle, square corners and all).
+fn fx_sqrt(v: f64) f64 {
+    if (v <= 0.0) { return 0.0; }
+    let g: f64 = v;
+    if (g > 1.0) { g = v * 0.5; }
+    let k: i32 = 0;
+    while (k < 14) { g = 0.5 * (g + v / g); k = k + 1; }
+    return g;
+}
+
+fn fx_sat(v: f64) f64 { if (v < 0.0) { return 0.0; } if (v > 1.0) { return 1.0; } return v; }
+
+fn fx_exp_neg(x: f64) f64 {
+    // e^-x for x >= 0, by squaring a short series: smooth and exact enough
+    // for a falloff that ends in an 8-bit value.
+    if (x > 30.0) { return 0.0; }
+    let y: f64 = x / 16.0;
+    let e: f64 = 1.0 - y + y * y / 2.0 - y * y * y / 6.0 + y * y * y * y / 24.0;
+    let k: i32 = 0;
+    while (k < 4) { e = e * e; k = k + 1; }
+    return e;
+}
+
+// Bilinear sample of one channel of the blurred copy, clamped to the region.
+fn fx_samp(b: *u8, sw: i32, x0: i32, y0: i32, x1: i32, y1: i32, fx: f64, fy: f64, ch: i32) f64 {
+    let ux: f64 = fx - 0.5;
+    let uy: f64 = fy - 0.5;
+    let ix: i32 = ux as i32;
+    let iy: i32 = uy as i32;
+    if (ux < 0.0) { ix = ix - 1; }
+    if (uy < 0.0) { iy = iy - 1; }
+    let tx: f64 = ux - (ix as f64);
+    let ty: f64 = uy - (iy as f64);
+    let ax: i32 = imin(x1 - 1, imax(x0, ix));
+    let bx: i32 = imin(x1 - 1, imax(x0, ix + 1));
+    let ay: i32 = imin(y1 - 1, imax(y0, iy));
+    let by: i32 = imin(y1 - 1, imax(y0, iy + 1));
+    let c00: f64 = b[(ay * sw + ax) * 3 + ch] as f64;
+    let c10: f64 = b[(ay * sw + bx) * 3 + ch] as f64;
+    let c01: f64 = b[(by * sw + ax) * 3 + ch] as f64;
+    let c11: f64 = b[(by * sw + bx) * 3 + ch] as f64;
+    let top: f64 = c00 + (c10 - c00) * tx;
+    let bot: f64 = c01 + (c11 - c01) * tx;
+    return top + (bot - top) * ty;
+}
+
 fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, alpha: i32) void {
     let s: *Surface = ui.s;
     let x0: i32 = imax(imax(0, s.clx0), dx(ui, x)); let x1: i32 = imin(imin(s.w, s.clx1), dx(ui, x + w));
     let y0: i32 = imax(imax(0, s.cly0), dv(ui, y)); let y1: i32 = imin(imin(s.h, s.cly1), dv(ui, y + h));
     if (x1 - x0 < 2 || y1 - y0 < 2) { return; }
+    let sc: f64 = ui.sc as f64;
     let rad: i32 = imax(1, (radius * ui.sc) / 2);
-    let tmp: *u8 = surf_scratch(s, 1, s.w * s.h * 3 + 64);
-    // the scratch mirrors the surface layout; only the region is touched
+    let plane: i32 = s.w * s.h * 3;
+    // Slot 1 scratch, two planes: [0] blur ping-pong then the blurred copy,
+    // [1] the untouched original region.
+    let tmp: *u8 = surf_scratch(s, 1, plane * 2 + 64);
+    let org: *u8 = tmp + plane;
+    let yy: i32 = y0;
+    while (yy < y1) {
+        let o: i32 = (yy * s.w + x0) * 3;
+        let n: i32 = (x1 - x0) * 3;
+        let k: i32 = 0;
+        while (k < n) { org[o + k] = s.px[o + k]; k = k + 1; }
+        yy = yy + 1;
+    }
     fx_box_h(s.px, tmp, s.w, x0, x1, y0, y1, rad);
     fx_box_v(tmp, s.px, s.w, x0, x1, y0, y1, rad);
     fx_box_h(s.px, tmp, s.w, x0, x1, y0, y1, rad);
     fx_box_v(tmp, s.px, s.w, x0, x1, y0, y1, rad);
-    if (alpha > 0) { fill_rect(s, x0, y0, x1 - x0, y1 - y0, tint, alpha); }
+    // Blurred region -> tmp; original back into the surface.
+    yy = y0;
+    while (yy < y1) {
+        let o: i32 = (yy * s.w + x0) * 3;
+        let n: i32 = (x1 - x0) * 3;
+        let k: i32 = 0;
+        while (k < n) { tmp[o + k] = s.px[o + k]; s.px[o + k] = org[o + k]; k = k + 1; }
+        yy = yy + 1;
+    }
+
+    // Shape, in device pixels.
+    let fx0: f64 = dxf(ui, x as f64);
+    let fy0: f64 = (dv(ui, y)) as f64;
+    let hw: f64 = (w as f64) * sc * 0.5;
+    let hh: f64 = (h as f64) * sc * 0.5;
+    let cx: f64 = fx0 + hw;
+    let cy: f64 = fy0 + hh;
+    let rr: f64 = fmin((radius as f64) * sc, fmin(hw, hh));
+    let bev: f64 = fmin(14.0 * sc, fmin(hw, hh) * 0.85);
+    let thick: f64 = bev * 1.15;
+    let rg: f64 = fmin(fmax(rr, bev), fmin(hw, hh));
+    let tr: f64 = ((tint >> 16) & 255) as f64;
+    let tg: f64 = ((tint >> 8) & 255) as f64;
+    let tb: f64 = (tint & 255) as f64;
+    let ta: f64 = (alpha as f64) / 255.0 * 0.55;
+    let eta: f64 = 1.0 / 1.5;
+    let lxn: f64 = -0.494;
+    let lyn: f64 = -0.870;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            // rounded-box distance (exact), gradient from a box rounded by >= bevel
+            let qx: f64 = fx_abs(fx - cx) - (hw - rr);
+            let qy: f64 = fx_abs(fy - cy) - (hh - rr);
+            let mx: f64 = fmax(qx, 0.0);
+            let my: f64 = fmax(qy, 0.0);
+            let d: f64 = fx_sqrt(mx * mx + my * my) + fmin(fmax(qx, qy), 0.0) - rr;
+            let cov: f64 = fx_sat(0.5 - d);
+            if (cov > 0.0) {
+                let gqx: f64 = fx_abs(fx - cx) - (hw - rg);
+                let gqy: f64 = fx_abs(fy - cy) - (hh - rg);
+                let gmx: f64 = fmax(gqx, 0.0);
+                let gmy: f64 = fmax(gqy, 0.0);
+                let gxs: f64 = 1.0; if (fx < cx) { gxs = -1.0; }
+                let gys: f64 = 1.0; if (fy < cy) { gys = -1.0; }
+                let gx: f64 = 0.0;
+                let gy: f64 = 0.0;
+                let gl: f64 = fx_sqrt(gmx * gmx + gmy * gmy);
+                if (gl > 1e-9) { gx = gmx / gl * gxs; gy = gmy / gl * gys; }
+                else if (gqx > gqy) { gx = gxs; } else { gy = gys; }
+                let depth: f64 = fmin(-d, bev * 8.0);
+                let u: f64 = fx_sat(depth / bev);
+                let q: f64 = 1.0 - u;
+                let dh: f64 = q / fx_sqrt(fmax(1.0 - q * q, 0.0001));
+                let slope: f64 = thick * dh / bev;
+                let nz: f64 = 1.0 / fx_sqrt(slope * slope + 1.0);
+                let nl: f64 = slope * nz;
+                let kk: f64 = fmax(1.0 - eta * eta * (1.0 - nz * nz), 0.0);
+                let tk: f64 = fx_sqrt(kk) - eta * nz;
+                let tanr: f64 = (tk * nl) / fmax(eta + tk * nz, 0.05);
+                let disp: f64 = thick * tanr;
+                let sx: f64 = fx - gx * disp;
+                let sy: f64 = fy - gy * disp;
+                let ds: f64 = 0.10 * fx_sat(tanr * 1.2);
+                let cr: f64 = fx_samp(tmp, s.w, x0, y0, x1, y1, fx - gx * disp * (1.0 - ds), fy - gy * disp * (1.0 - ds), 0);
+                let cg: f64 = fx_samp(tmp, s.w, x0, y0, x1, y1, sx, sy, 1);
+                let cb: f64 = fx_samp(tmp, s.w, x0, y0, x1, y1, fx - gx * disp * (1.0 + ds), fy - gy * disp * (1.0 + ds), 2);
+                // vibrancy + adaptive contrast (sRGB domain)
+                let lum: f64 = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+                cr = lum + (cr - lum) * 1.35;
+                cg = lum + (cg - lum) * 1.35;
+                cb = lum + (cb - lum) * 1.35;
+                let l01: f64 = lum / 255.0;
+                let lift: f64 = 22.0 * fx_sat(1.0 - l01 / 0.45);
+                let dim: f64 = 1.0 - 0.08 * fx_sat((l01 - 0.55) / 0.45);
+                cr = cr * dim + lift; cg = cg * dim + lift; cb = cb * dim + lift;
+                // tint
+                cr = cr + (tr - cr) * ta; cg = cg + (tg - cg) * ta; cb = cb + (tb - cb) * ta;
+                // two-sided specular rim + inner glow, key light from the top-left
+                let facing: f64 = gx * lxn + gy * lyn;
+                let fp: f64 = fx_sat(facing);
+                let fn2: f64 = fx_sat(-facing);
+                let rim: f64 = 255.0 * 0.85 * fx_exp_neg(depth / (1.1 * sc))
+                             * (0.16 + fp * fp * fp + 0.55 * fn2 * fn2 * fn2);
+                let glow: f64 = 255.0 * 0.10 * fx_exp_neg(depth / (bev * 0.42))
+                              * (0.30 + 0.70 * fp + 0.35 * fn2);
+                let edk: f64 = 1.0 - 0.06 * fx_exp_neg(depth / (bev * 0.30));
+                cr = cr * edk + rim + glow; cg = cg * edk + rim + glow; cb = cb * edk + rim + glow;
+                let o: i32 = (py * s.w + px) * 3;
+                let br: f64 = s.px[o] as f64;
+                let bg: f64 = s.px[o + 1] as f64;
+                let bb: f64 = s.px[o + 2] as f64;
+                let vr: f64 = br + (cr - br) * cov;
+                let vg: f64 = bg + (cg - bg) * cov;
+                let vb: f64 = bb + (cb - bb) * cov;
+                s.px[o] = (fmin(255.0, fmax(0.0, vr)) + 0.5) as u8;
+                s.px[o + 1] = (fmin(255.0, fmax(0.0, vg)) + 0.5) as u8;
+                s.px[o + 2] = (fmin(255.0, fmax(0.0, vb)) + 0.5) as u8;
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
 }
 
 // ----------------------------------------------------------- skeleton ------
