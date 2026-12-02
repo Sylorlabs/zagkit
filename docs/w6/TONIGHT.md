@@ -68,3 +68,4 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - The dark device group reads cooler grey than the indigo frost
 - Verify the live window at 120 Hz with the glass window + morph (someone has to look at it)
 - w5_bake worst=92 with glass in the bake (passes tolerance; investigate CPU/GPU rim drift)
+- 2026-12-02: polish loop 4: light-bevel double edge gone (inner dark line fades on edges away from the light), w5_bake drift 92 -> 23 (the CPU window glass now draws in paint_shadowed order), Apply fades via neutral (no teal), indigo device group, lighter light-theme shadows. Remaining: dark dock lip, grey-mauve switch group, live 120 Hz still unverified by eye.

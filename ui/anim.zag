@@ -127,3 +127,17 @@ pub fn mix_oklab(a: m.V3, b: m.V3, t: f64) m.V3 {
     let lb: m.V3 = to_oklab(b);
     return from_oklab(m.v3(m.mix_d(la.x, lb.x, t), m.mix_d(la.y, lb.y, t), m.mix_d(la.z, lb.z, t)));
 }
+
+// Mix two colours in OKLab through a neutral: the chroma dips by `dip` at the
+// midpoint (4t(1-t)). A straight OKLab line between two distant hues crosses
+// every hue between them — blue to green passes a distinct teal, a third
+// colour that reads as a glitch — so a state change between two hues fades
+// down through a soft grey of the mixed lightness and back up instead.
+pub fn mix_oklab_via_neutral(a: m.V3, b: m.V3, t: f64, dip: f64) m.V3 {
+    if (t <= 0.0) { return a; }
+    if (t >= 1.0) { return b; }
+    let la: m.V3 = to_oklab(a);
+    let lb: m.V3 = to_oklab(b);
+    let k: f64 = 1.0 - dip * 4.0 * t * (1.0 - t);
+    return from_oklab(m.v3(m.mix_d(la.x, lb.x, t), m.mix_d(la.y, lb.y, t) * k, m.mix_d(la.z, lb.z, t) * k));
+}

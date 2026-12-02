@@ -336,7 +336,11 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float lt = (depth - p.rimw * 1.6f) / (p.rimw * 1.1f);
     float lline = exp(-lt * lt);
     // The ring only over genuinely bright backdrops (see glass.zag).
-    float lring = smoothstep(0.50f, 0.92f, lum0) * p.adapt;
+    // Fades on the edges turned away from the key light (see glass.zag).
+    float rl2 = sqrt(p.lx * p.lx + p.ly * p.ly);
+    float rface = rl2 > 1e-6f ? (grad.x * p.lx + grad.y * p.ly) / rl2 : 0.0f;
+    float rfar = smoothstep(0.15f, 0.80f, sat(-rface));
+    float lring = smoothstep(0.50f, 0.92f, lum0) * p.adapt * (1.0f - 0.85f * rfar);
     float lshade = 1.0f - light * 0.25f * lband - lring * 0.50f * lline;
 
     // ── vibrancy + adaptive contrast ──

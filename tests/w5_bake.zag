@@ -13,6 +13,13 @@
 // Tolerance is the same as tests/w5_frame.zag's: the CPU uses an approximate
 // sqrt and f64, the GPU exact intrinsics and f32, so the two agree well under one
 // 8-bit code.
+//
+// Expected worst: ~23e-4, on a few antialiased pixels of the artwork's domed
+// hills (the CPU's approximate sqrt on a curved edge); everything else is
+// under 20e-4. It was 92e-4 when the glass window joined the bake because the
+// CPU path drew the window's shadow before snapshotting (so its frost blurred
+// its own shadow into a darker rim); demo/centre.zag now uses
+// glass.paint_shadowed, the GPU's order. `at` and `over_20e-4` locate drift.
 
 @import("std:rt")
 @import("../core/math.zag") as m
@@ -90,7 +97,10 @@ fn main() i32 {
 
     // ── compare ──
     let worst: f64 = 0.0;
+    let wx: i32 = 0;
+    let wy: i32 = 0;
     let over: i32 = 0;
+    let over_q: i32 = 0;
     let y: i32 = 0;
     while (y < h) {
         let x: i32 = 0;
@@ -102,8 +112,9 @@ fn main() i32 {
             let gb: f64 = f32_at(gf, o + 8);
             let d: f64 = m.max_d(m.abs_d(gr - c.x),
                                  m.max_d(m.abs_d(gg2 - c.y), m.abs_d(gb - c.z)));
-            if (d > worst) { worst = d; }
+            if (d > worst) { worst = d; wx = x; wy = y; }
             if (d > 0.02) { over = over + 1; }
+            if (d > 0.002) { over_q = over_q + 1; }
             x = x + 1;
         }
         y = y + 1;
@@ -113,7 +124,10 @@ fn main() i32 {
     _zag_print(" fills="); print_i32(gp.fills(&gpu));
     _zag_print(" glyphs="); print_i32(gp.glyph_runs(&gpu));
     _zag_println("");
-    _zag_print("worst="); _zag_println(_zag_i64_to_str((worst * 10000.0) as i64));
+    _zag_print("worst="); _zag_print(_zag_i64_to_str((worst * 10000.0) as i64));
+    _zag_print(" at="); print_i32(wx); _zag_print(","); print_i32(wy);
+    _zag_print(" over_20e-4="); print_i32(over_q);
+    _zag_println("");
     _zag_print("pixels_over_tolerance="); _zag_println(_zag_i64_to_str(over as i64));
 
     if (gp.bakes(&gpu) < 1) {

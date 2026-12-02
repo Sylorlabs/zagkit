@@ -335,7 +335,11 @@ void main() {
     float lt = (depth - p.rimw * 1.6) / (p.rimw * 1.1);
     float lline = exp(-lt * lt);
     // The ring only over genuinely bright backdrops (see glass.zag).
-    float lring = smoothstep(0.50, 0.92, lum0) * p.adapt;
+    // Fades on the edges turned away from the key light (see glass.zag).
+    float rl2 = sqrt(p.lx * p.lx + p.ly * p.ly);
+    float rface = rl2 > 1e-6 ? (grad.x * p.lx + grad.y * p.ly) / rl2 : 0.0;
+    float rfar = smoothstep(0.15, 0.80, sat(-rface));
+    float lring = smoothstep(0.50, 0.92, lum0) * p.adapt * (1.0 - 0.85 * rfar);
     float lshade = 1.0 - light * 0.25 * lband - lring * 0.50 * lline;
 
     // ── vibrancy + adaptive contrast ──

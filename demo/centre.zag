@@ -259,6 +259,16 @@ fn tmix(t: f64, dr: f64, dg: f64, db: f64, lr: f64, lg: f64, lb: f64) m.V3 {
     return anim.mix_oklab(srgb(dr, dg, db), srgb(lr, lg, lb), t);
 }
 
+// The device group's fill. On the glass window the dark fill is a lifted
+// indigo of the frost's own hue: the old slate grey (0.150, 0.145, 0.190) at
+// 46% replaced half the frost with grey, so the group read as a cooler,
+// desaturated slab beside the violet Now Playing card. The solid window keeps
+// the slate it was tuned with.
+fn group_fill(k: f64) m.V3 {
+    if (GLASS_WINDOW() != 0) { return tmix(k, 0.175, 0.162, 0.285, 1.0, 1.0, 1.0); }
+    return tmix(k, 0.150, 0.145, 0.190, 1.0, 1.0, 1.0);
+}
+
 // ── the wallpaper ──────────────────────────────────────────────────────────
 
 // Dark: an aurora — a deep indigo field with soft colour lights placed so each
@@ -375,8 +385,11 @@ fn window_glass(fb: @borrows_mut *hdr.Fb, k: f64) void {
         cmds.glass_cmd(fb, gl, 1, 0.0, 18.0, 56.0, sa, 8.0, sa * 0.35);
         return;
     }
-    glass.shadow(gl, fb, 0.0, 18.0, 56.0, sa, 8.0, sa * 0.35);
-    glass.paint(gl, fb);
+    // Snapshot, then shadow, then blur: the order glass_cmd(shadow_on = 1)
+    // runs on the GPU. shadow() before paint() let the CPU frost blur its own
+    // shadow into a darker rim ~20 px deep, which was the whole of w5_bake's
+    // CPU/GPU drift (worst 92e-4) once the window went into the bake.
+    glass.paint_shadowed(gl, fb, 0.0, 18.0, 56.0, sa, 8.0, sa * 0.35);
 }
 
 pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
@@ -421,7 +434,8 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     let ax: f64 = nx + S5();
     let ay: f64 = ny + S5();
     let asz: f64 = nh - S5() * 2.0;
-    ui.soft_shadow(fb, ax, ay, asz, asz, R_ART(), 10.0, 6.0, m.mix_d(0.30, 0.20, k));
+    // Light: a grey halo round the art on the pale rose card read as dirt.
+    ui.soft_shadow(fb, ax, ay, asz, asz, R_ART(), m.mix_d(10.0, 8.0, k), m.mix_d(6.0, 4.0, k), m.mix_d(0.30, 0.11, k));
     artwork(fb, ax, ay, asz);
 
     let tx: f64 = ax + asz + S5();
@@ -463,7 +477,7 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     draw.fill_box(fb, col_x() - 1.0, group_y() - 1.0, col_w() + 2.0, gh + 2.0, R_GROUP() + 1.0,
                   anim.mix_oklab(p.*.white, p.*.black, k), m.mix_d(0.05, 0.06, k));
     draw.fill_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(),
-                  tmix(k, 0.150, 0.145, 0.190, 1.0, 1.0, 1.0), m.mix_d(inner_a(0.72, 0.46), inner_a(0.92, 0.70), k));
+                  group_fill(k), m.mix_d(inner_a(0.72, 0.46), inner_a(0.92, 0.70), k));
     // Separators start at the text column (after the icon) and stop short of the
     // trailing edge — inside the group, never across a corner.
     let r: i32 = 1;
@@ -642,7 +656,10 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
         gl = glass.glass_merge(gl, dcx - bw * 0.5, tcy - bh * 0.5, bw, bh, 4.0 + 10.0 * amt);
     }
     gl = glass.glass_pointer(gl, c.*.mx, c.*.my, hot * 0.6);
-    let _g: i32 = glass_draw(gpu, fb, gl, 1.5, 8.0, 0.22);
+    // Lighter and tighter on the light glass: at 0.22 / 8 pt the thumb sat in
+    // a grey crescent on the pale track (a smudge at 1:1, not a lift).
+    let _g: i32 = glass_draw(gpu, fb, gl, m.mix_d(1.5, 1.0, p.*.lt), m.mix_d(8.0, 5.0, p.*.lt),
+                             m.mix_d(0.22, 0.09, p.*.lt));
 
     // A flat wash makes the thumb read as *selected*; no specular line along
     // its top — with one it read as a boiled sweet.
@@ -797,10 +814,12 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // Footer: a hairline, a status line and a compact trailing Apply. The
     // button turns green with a check while its confirmation shows — the colour
     // eases there in OKLab on a spring instead of switching in one frame — and
-    // the status line says what happened.
+    // the status line says what happened. The ease dips through a neutral at
+    // its midpoint (anim.mix_oklab_via_neutral): a straight blue-green line
+    // showed a teal "Apply" for several frames on the way back.
     draw.fill_box(fb, content_x(), footer_sep_y() - 0.5, content_w(), 1.0, 0.0, pp_v.ink, ui.ia(&pp_v, 0.12));
     let ok: f64 = ui.pulse_k(c, ID_APPLIED(), (app.*.apply_flash > 0.0) as f64, 300.0, 34.0);
-    let okc: m.V3 = anim.mix_oklab(pp_v.accent, srgb(0.14, 0.70, 0.36), m.saturate(ok));
+    let okc: m.V3 = anim.mix_oklab_via_neutral(pp_v.accent, srgb(0.14, 0.70, 0.36), m.saturate(ok), 0.85);
     let fy: f64 = apply_btn_y() + apply_btn_h() * 0.5 + 5.0;
     if (app.*.apply_flash > 0.0) {
         let _f0: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Saved to 2 displays", pp_v.dim, ui.ta(&pp_v, A_SECONDARY()));

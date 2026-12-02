@@ -583,7 +583,15 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     // a ring at the band's ramp read as a line drawn on, not as glass.
     let lt: f64 = (depth - g.rim_w * 1.6) / (g.rim_w * 1.1);
     let lline: f64 = m.exp_d(0.0 - lt * lt);
-    let lring: f64 = m.smoothstep(0.50, 0.92, lum0) * g.adapt;
+    // The ring is shade on the inner wall below the key-lit rim, so it fades
+    // on the edges turned away from the light: under a bottom edge the drop
+    // shadow already draws the dark, and a ring there made shadow, rim, ring
+    // read as a grey double edge (the light panel's bottom).
+    let rl2: f64 = m.len2(g.lx, g.ly);
+    let rface: f64 = 0.0;
+    if (rl2 > 1e-6) { rface = (fgx * g.lx + fgy * g.ly) / rl2; }
+    let rfar: f64 = m.smoothstep(0.15, 0.80, m.saturate(0.0 - rface));
+    let lring: f64 = m.smoothstep(0.50, 0.92, lum0) * g.adapt * (1.0 - 0.85 * rfar);
     let lshade: f64 = 1.0 - light * 0.25 * lband - lring * 0.50 * lline;
 
     // ── vibrancy + adaptive contrast ──
