@@ -83,7 +83,7 @@ pub fn R_ICON() f64 { return 8.0; }
 // Text tiers (alpha over the palette's text colours):
 pub fn A_PRIMARY() f64 { return 0.96; }
 pub fn A_SECONDARY() f64 { return 0.70; }
-pub fn A_TERTIARY() f64 { return 0.52; }
+pub fn A_TERTIARY() f64 { return 0.56; }
 
 // Row heights.
 pub fn ROW_LIST() f64 { return 56.0; }
@@ -163,8 +163,10 @@ pub fn slider_inset() f64 { return 26.0; }
 // Staging the GPU needs for the panel's backdrop (the panel plus its blur and
 // refraction reach) and for its own box, in device pixels. The hosts size the
 // GPU from these, so a heavier blur cannot overflow into the CPU fallback.
-pub fn stage_bg_px(sc: f64) i32 { return hdr.fb_px(620, sc) * hdr.fb_px(780, sc); }
-pub fn stage_out_px(sc: f64) i32 { return hdr.fb_px(560, sc) * hdr.fb_px(560, sc); }
+// The glass window (648x560 pt, blur 24) is the largest: its box plus
+// glass.snap_reach (~61 pt) each side.
+pub fn stage_bg_px(sc: f64) i32 { return hdr.fb_px(800, sc) * hdr.fb_px(800, sc); }
+pub fn stage_out_px(sc: f64) i32 { return hdr.fb_px(680, sc) * hdr.fb_px(600, sc); }
 
 // The dock: five 52 pt icons, 12 pt apart, 12 pt of glass around them,
 // centred on the canvas and 20 pt below the window.
@@ -223,7 +225,14 @@ pub fn theme_target(app: @borrows *App) f64 {
 
 // Step the shown theme toward the setting; returns it, snapped to the ends.
 pub fn theme_step(c: @borrows_mut *ui.Ctx, app: @borrows_mut *App) f64 {
-    let t: f64 = m.saturate(ui.pulse_k(c, ID_THEME(), theme_target(app), 64.0, 16.0));
+    let sp: f64 = m.saturate(ui.pulse_k(c, ID_THEME(), theme_target(app), 64.0, 16.0));
+    // Surfaces pass the mid-tones quickly: the spring is remapped by a
+    // symmetric S (slope 2.6 at the middle), so the frames where every surface
+    // is mid-grey — and no text can contrast with it — are as few as possible.
+    let pa: f64 = m.pow_d(sp, 2.6);
+    let pb: f64 = m.pow_d(1.0 - sp, 2.6);
+    let t: f64 = sp;
+    if (pa + pb > 0.0) { t = pa / (pa + pb); }
     if (t < 0.0015) { t = 0.0; }
     if (t > 0.9985) { t = 1.0; }
     app.*.theme = t;
@@ -231,11 +240,16 @@ pub fn theme_step(c: @borrows_mut *ui.Ctx, app: @borrows_mut *App) f64 {
 }
 
 // The palette the UI is drawn in at theme `t`.
-pub fn pal_at(t: f64) ui.Pal { return ui.palette_mix(t); }
+// The window's text crosses where the window glass passes the contrast
+// midpoint; the panel starts as a mid-tone smoky glass, so its text has to
+// cross earlier (see ui.palette_mix_c). Measured on the 300-frame tour.
+pub fn C_WINDOW() f64 { return 0.38; }
+pub fn C_PANEL() f64 { return 0.24; }
+pub fn pal_at(t: f64) ui.Pal { return ui.palette_mix_c(t, C_WINDOW()); }
 
 // The static layer at theme `t`: wallpaper, then the window.
 pub fn bake(fb: @borrows_mut *hdr.Fb, t: f64, ty: @borrows *tp.Type) void {
-    let p: ui.Pal = ui.palette_mix(t);
+    let p: ui.Pal = pal_at(t);
     wallpaper_t(fb, t);
     window_chrome(fb, &p, ty);
 }
@@ -285,6 +299,10 @@ pub fn wallpaper_t(fb: @borrows_mut *hdr.Fb, t: f64) void {
         draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.50, 0.92, 0.84), 0.26 * k, 1.8);
         draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.78, 0.66, 1.00), 0.20 * k, 2.0);
         draw.glow(fb, 920.0, 140.0, 300.0, srgb(1.00, 1.00, 1.00), 0.10 * k, 2.2);
+        // The left margin: a cool sky light low on the left and a warm rose one
+        // high up, so the strip beside the window is a gradient, not flat lavender.
+        draw.glow(fb, -60.0, 470.0, 460.0, srgb(0.56, 0.86, 1.00), 0.26 * k, 1.8);
+        draw.glow(fb, -40.0, 120.0, 340.0, srgb(1.00, 0.72, 0.86), 0.16 * k, 2.0);
     }
 
     // Film grain is the one texture kept: it stops the gradient banding.
@@ -326,12 +344,51 @@ fn device_icon(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, ty: @borrows *tp.T
 
 // ── the window, baked (it does not move) ───────────────────────────────────
 
+// The window is frosted glass, the same material family as the panel and the
+// dock. It is baked with the static layer (recorded as one glass command and
+// resolved by the GPU bake), so it costs nothing per frame; only the morph's
+// re-bakes pay for it.
+pub fn GLASS_WINDOW() i32 { return 1; }
+
+// An inner surface's alpha: opaque-ish on the solid window, thinner on the
+// glass one, so cards read as tinted glass layers, not slabs set into it.
+fn inner_a(solid: f64, glassy: f64) f64 {
+    if (GLASS_WINDOW() != 0) { return glassy; }
+    return solid;
+}
+
+fn window_glass(fb: @borrows_mut *hdr.Fb, k: f64) void {
+    let gl: glass.Glass = surface_glass(win_x(), win_y(), win_w(), win_h(), R_WINDOW(), 6.0, 8.0, 24.0);
+    gl.refl = 0.04;
+    gl.glow = 0.03;
+    // Dark: denser smoke than the panel — the window carries the most text, so
+    // its frost sits darker and calmer (legibility 1, low vibrancy and gain).
+    // Light: the glass's own milk, denser than the panel's.
+    gl.legibility = 1.0 - k;
+    gl.vib = m.mix_d(0.85, 1.10, k);
+    gl.gain = m.mix_d(0.27, 1.02, k);
+    gl.adapt = m.mix_d(0.10, 0.60, k);
+    gl.rim = m.mix_d(0.16, 0.50, k);
+    gl.milk = 0.82 * k;
+    let sa: f64 = m.mix_d(0.46, 0.11, k);
+    if (hdr.fb_recording(fb)) {
+        cmds.glass_cmd(fb, gl, 1, 0.0, 18.0, 56.0, sa, 8.0, sa * 0.35);
+        return;
+    }
+    glass.shadow(gl, fb, 0.0, 18.0, 56.0, sa, 8.0, sa * 0.35);
+    glass.paint(gl, fb);
+}
+
 pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                  ty: @borrows *tp.Type) void {
     let wx: f64 = win_x();
     let wy: f64 = win_y();
     let k: f64 = p.*.lt;
-    ui.window_direct(fb, wx, wy, win_w(), win_h(), R_WINDOW(), 0.90, k);
+    if (GLASS_WINDOW() != 0) {
+        window_glass(fb, k);
+    } else {
+        ui.window_direct(fb, wx, wy, win_w(), win_h(), R_WINDOW(), 0.90, k);
+    }
 
     // Window controls: the three standard lights, 12 pt, 20 pt apart.
     draw.fill_circle(fb, wx + 22.0, wy + 22.0, 6.0, srgb(1.00, 0.37, 0.34), 1.0);
@@ -341,12 +398,12 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     // Header: display title, caption subtitle, and a sync status on the right.
     let _e: f64 = text.draw(fb, &ty.*.title, col_x(), title_base(), "Control Centre", p.*.text, A_PRIMARY());
     let _e2: f64 = text.draw(fb, &ty.*.body, col_x(), subtitle_base(), "Display, devices and media",
-                             p.*.dim, A_SECONDARY());
+                             p.*.dim, ui.ta(p, A_SECONDARY()));
     let st: []u8 = "Synced 2 min ago";
     let sw: f64 = text.width(&ty.*.caption, st);
     let sx: f64 = col_r() - sw;
     draw.fill_circle(fb, sx - 10.0, title_base() - 13.5, 3.5, srgb(0.20, 0.80, 0.36), 1.0);
-    let _e3: f64 = text.draw(fb, &ty.*.caption, sx, title_base() - 9.0, st, p.*.dim, A_SECONDARY());
+    let _e3: f64 = text.draw(fb, &ty.*.caption, sx, title_base() - 9.0, st, p.*.dim, ui.ta(p, A_SECONDARY()));
 
     // ── Now Playing ──
     // A card tinted by its artwork: the art's colour bleeds into the card from
@@ -360,7 +417,7 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                   anim.mix_oklab(p.*.white, p.*.black, k), m.mix_d(0.06, 0.05, k));
     draw.hgrad_box(fb, nx, ny, nw, nh, R_CARD(),
                    tmix(k, 0.215, 0.140, 0.330, 0.950, 0.890, 0.990),
-                   tmix(k, 0.125, 0.118, 0.165, 0.995, 0.995, 1.000), m.mix_d(0.94, 1.0, k));
+                   tmix(k, 0.125, 0.118, 0.165, 0.995, 0.995, 1.000), m.mix_d(inner_a(0.94, 0.62), inner_a(1.0, 0.80), k));
     let ax: f64 = nx + S5();
     let ay: f64 = ny + S5();
     let asz: f64 = nh - S5() * 2.0;
@@ -369,9 +426,9 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
 
     let tx: f64 = ax + asz + S5();
     let tr: f64 = nx + nw - S5();
-    let _m1: f64 = text.draw(fb, &ty.*.label, tx, ny + 38.0, "Now playing", p.*.dim, A_TERTIARY() + 0.08);
+    let _m1: f64 = text.draw(fb, &ty.*.label, tx, ny + 38.0, "Now playing", p.*.dim, ui.ta(p, A_TERTIARY() + 0.08));
     let _m2: f64 = text.draw(fb, &ty.*.head, tx, ny + 60.0, "Liquid Motion", p.*.text, A_PRIMARY());
-    let _m3: f64 = text.draw(fb, &ty.*.body, tx, ny + 80.0, "Zagkit Sessions", p.*.dim, A_SECONDARY());
+    let _m3: f64 = text.draw(fb, &ty.*.body, tx, ny + 80.0, "Zagkit Sessions", p.*.dim, ui.ta(p, A_SECONDARY()));
     // Scrubber: elapsed and remaining at either end of one track, and a small
     // knob at the play head so the bar reads as a position, not a meter.
     let tby: f64 = ny + nh - S5() - 6.0;
@@ -379,12 +436,12 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     let t1: []u8 = "-2:26";
     let w0: f64 = text.width(&ty.*.small, t0);
     let w1: f64 = text.width(&ty.*.small, t1);
-    let _m4: f64 = text.draw(fb, &ty.*.small, tx, tby + 4.5, t0, p.*.dim, A_TERTIARY());
-    text.draw_right(fb, &ty.*.small, tx, tr - tx, tby + 4.5, t1, p.*.dim, A_TERTIARY());
+    let _m4: f64 = text.draw(fb, &ty.*.small, tx, tby + 4.5, t0, p.*.dim, ui.ta(p, A_TERTIARY()));
+    text.draw_right(fb, &ty.*.small, tx, tr - tx, tby + 4.5, t1, p.*.dim, ui.ta(p, A_TERTIARY()));
     let bx0: f64 = tx + w0 + S3();
     let bx1: f64 = tr - w1 - S3();
     let head: f64 = bx0 + (bx1 - bx0) * 0.41;
-    draw.fill_box(fb, bx0, tby - 1.5, bx1 - bx0, 3.0, 1.5, p.*.ink, 0.20 * p.*.ink_a);
+    draw.fill_box(fb, bx0, tby - 1.5, bx1 - bx0, 3.0, 1.5, p.*.ink, ui.ia(p, 0.20));
     draw.fill_box(fb, bx0, tby - 1.5, head - bx0, 3.0, 1.5, p.*.text, 0.88);
     ui.soft_shadow(fb, head - 4.5, tby - 4.5, 9.0, 9.0, 4.5, 2.0, 1.0, 0.25);
     draw.fill_circle(fb, head, tby, 4.5, p.*.text, 1.0);
@@ -400,18 +457,18 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     icons.draw(fb, &ty.*.icons, icons.I_BACK(), pcx - 46.0, pcy, p.*.text, 0.82);
 
     // ── Devices ──
-    let _d0: f64 = text.draw(fb, &ty.*.label, col_x(), dev_label_base(), "Devices", p.*.dim, A_SECONDARY() + 0.10);
-    text.draw_right(fb, &ty.*.caption, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, A_TERTIARY());
+    let _d0: f64 = text.draw(fb, &ty.*.label, col_x(), dev_label_base(), "Devices", p.*.dim, ui.ta(p, A_SECONDARY() + 0.10));
+    text.draw_right(fb, &ty.*.caption, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, ui.ta(p, A_TERTIARY()));
     let gh: f64 = ROW_LIST() * 4.0;
     draw.fill_box(fb, col_x() - 1.0, group_y() - 1.0, col_w() + 2.0, gh + 2.0, R_GROUP() + 1.0,
                   anim.mix_oklab(p.*.white, p.*.black, k), m.mix_d(0.05, 0.06, k));
     draw.fill_box(fb, col_x(), group_y(), col_w(), gh, R_GROUP(),
-                  tmix(k, 0.150, 0.145, 0.190, 1.0, 1.0, 1.0), m.mix_d(0.72, 0.92, k));
+                  tmix(k, 0.150, 0.145, 0.190, 1.0, 1.0, 1.0), m.mix_d(inner_a(0.72, 0.46), inner_a(0.92, 0.70), k));
     // Separators start at the text column (after the icon) and stop short of the
     // trailing edge — inside the group, never across a corner.
     let r: i32 = 1;
     while (r < 4) {
-        draw.fill_box(fb, col_x() + 60.0, row_y(r) - 0.5, col_w() - 60.0, 1.0, 0.0, p.*.ink, 0.09 * p.*.ink_a);
+        draw.fill_box(fb, col_x() + 60.0, row_y(r) - 0.5, col_w() - 60.0, 1.0, 0.0, p.*.ink, ui.ia(p, 0.09));
         r = r + 1;
     }
 }
@@ -544,8 +601,9 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     // container language on the panel) and the thumb a clearly lighter raised
     // lens: selection reads by value, not by a faint outline.
     let r: f64 = h * 0.5;
-    draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(p.*.ink, p.*.black, p.*.lt),
-                  m.mix_d(0.075 + hot * 0.02, 0.085 - hot * 0.01, p.*.lt));
+    // On the milky light glass the track is a gamma-weighted dark wash (ia), so
+    // it reads as a recess at the same weight as on the dark glass.
+    draw.fill_box(fb, x, y, w, h, r, p.*.ink, ui.ia(p, m.mix_d(0.075, 0.085, p.*.lt) + hot * 0.02));
 
     let inset: f64 = 3.0;
     let seg: f64 = (w - inset * 2.0) / 3.0;
@@ -600,7 +658,7 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     while (i < 3) {
         let cx: f64 = x + inset + seg * (i as f64);
         let d: f64 = m.saturate(m.abs_d((i as f64) - cur));
-        let al: f64 = 0.66 + (1.0 - d) * 0.34;
+        let al: f64 = ui.ta(p, 0.74 + (1.0 - d) * 0.26);
         if (i == 0) {
             ui.label_center(c, fb, a, cx, seg, by, "Light", p.*.text, al);
         } else if (i == 1) {
@@ -645,6 +703,9 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
         r = r + 1;
     }
 
+    // The panel's controls draw in a palette whose text crosses at the
+    // panel's own midpoint.
+    let pp_v: ui.Pal = ui.palette_mix_c(lt, C_PANEL());
     // ── 2. the floating Display panel ──
     // Liquid glass, 28 pt corners. A thin, crisp lens (10 pt bevel) and a
     // heavy frost: at 24 pt the aurora behind it averages into one soft wash
@@ -673,17 +734,17 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // still refracts — a painted white veil over the whole panel hid it.
     pg.milk = 0.70 * lt;
     if (ph > 0.002) { pg = glass.glass_pointer(pg, c.*.mx, c.*.my, ph * 0.30); }
-    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, m.mix_d(0.40, 0.22, lt));
+    let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, m.mix_d(0.40, 0.14, lt));
 
-    let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", p.*.text, A_PRIMARY());
+    let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", pp_v.text, A_PRIMARY());
 
     let _l0: f64 = text.draw(fb, &ty.*.label, content_x(), seg_label_base(), "Appearance",
-                             p.*.dim, A_SECONDARY() + 0.10);
+                             pp_v.dim, ui.ta(&pp_v, A_SECONDARY() + 0.10));
     // Mutable values go through plain locals and are written back: taking the
     // address of a field through a borrowed pointer is a *shared* borrow in
     // edition 2027, and the widget needs to write.
     let appearance: i32 = app.*.appearance;
-    let _seg_changed: i32 = segmented_liquid(c, fb, gpu, p, &ty.*.body_med, content_x(), seg_y(),
+    let _seg_changed: i32 = segmented_liquid(c, fb, gpu, &pp_v, &ty.*.body_med, content_x(), seg_y(),
                                              content_w(), seg_h(), &appearance);
     app.*.appearance = appearance;
 
@@ -696,21 +757,21 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let plen: i32 = fmt_pct(pv, a_small_scratch);
     let pct: []u8 = a_small_scratch[0..plen];
     let bright: f64 = app.*.brightness;
-    ui.slider_row(c, fb, p, 8, &ty.*.body, content_x(), slider_y(), content_w(), slider_h(), ins,
+    ui.slider_row(c, fb, &pp_v, 8, &ty.*.body, content_x(), slider_y(), content_w(), slider_h(), ins,
                   "Brightness", &bright, pct);
     if (bright != app.*.brightness) { app.*.brightness = bright; }
-    icons.draw(fb, &ty.*.icons, icons.I_SUN_LO(), content_x() + 8.0, slider_y() + gcy, p.*.text, 0.72);
-    icons.draw(fb, &ty.*.icons, icons.I_SUN_HI(), content_x() + content_w() - 9.0, slider_y() + gcy, p.*.text, 0.72);
+    icons.draw(fb, &ty.*.icons, icons.I_SUN_LO(), content_x() + 8.0, slider_y() + gcy, pp_v.text, 0.72);
+    icons.draw(fb, &ty.*.icons, icons.I_SUN_HI(), content_x() + content_w() - 9.0, slider_y() + gcy, pp_v.text, 0.72);
 
     let vv: i32 = (app.*.volume * 100.0 + 0.5) as i32;
     let vlen: i32 = fmt_pct(vv, a_small_scratch);
     let vpct: []u8 = a_small_scratch[0..vlen];
     let vol: f64 = app.*.volume;
-    ui.slider_row(c, fb, p, 20, &ty.*.body, content_x(), slider2_y(), content_w(), slider_h(), ins,
+    ui.slider_row(c, fb, &pp_v, 20, &ty.*.body, content_x(), slider2_y(), content_w(), slider_h(), ins,
                   "Sound", &vol, vpct);
     if (vol != app.*.volume) { app.*.volume = vol; }
-    icons.draw(fb, &ty.*.icons, icons.I_SPK(), content_x() + 8.0, slider2_y() + gcy, p.*.text, 0.72);
-    icons.draw(fb, &ty.*.icons, icons.I_SPK_HI(), content_x() + content_w() - 9.0, slider2_y() + gcy, p.*.text, 0.72);
+    icons.draw(fb, &ty.*.icons, icons.I_SPK(), content_x() + 8.0, slider2_y() + gcy, pp_v.text, 0.72);
+    icons.draw(fb, &ty.*.icons, icons.I_SPK_HI(), content_x() + content_w() - 9.0, slider2_y() + gcy, pp_v.text, 0.72);
 
     // Comfort: two switches in one inset group, each with its glyph, and one
     // separator between them that starts at the label column.
@@ -719,45 +780,45 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // The platter: a faint white wash on the dark glass, a brighter white
     // module on the light glass (Control Centre's light modules), mixed.
     draw.fill_box(fb, content_x(), gy, content_w(), th * 2.0, R_GROUP(),
-                  anim.mix_oklab(p.*.ink, p.*.white, lt), m.mix_d(0.075, 0.55, lt));
+                  anim.mix_oklab(pp_v.ink, pp_v.white, lt), m.mix_d(0.075, 0.55, lt));
     draw.fill_box(fb, content_x() + 48.0, gy + th - 0.5, content_w() - 48.0, 1.0, 0.0,
-                  p.*.ink, 0.09 * p.*.ink_a);
-    if (ui.toggle_row(c, fb, p, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), th, 48.0,
+                  pp_v.ink, ui.ia(&pp_v, 0.09));
+    if (ui.toggle_row(c, fb, &pp_v, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), th, 48.0,
                       "Night Shift", app.*.night) != 0) {
         app.*.night = 1 - app.*.night;
     }
-    if (ui.toggle_row(c, fb, p, 16, &ty.*.body, content_x(), toggle2_y(), content_w(), th, 48.0,
+    if (ui.toggle_row(c, fb, &pp_v, 16, &ty.*.body, content_x(), toggle2_y(), content_w(), th, 48.0,
                       "True Tone", app.*.truetone) != 0) {
         app.*.truetone = 1 - app.*.truetone;
     }
-    icons.draw(fb, &ty.*.icons, icons.I_MOON(), content_x() + 25.0, toggle1_y() + th * 0.5, p.*.text, 0.80);
-    icons.draw(fb, &ty.*.icons, icons.I_TONE(), content_x() + 25.0, toggle2_y() + th * 0.5, p.*.text, 0.80);
+    icons.draw(fb, &ty.*.icons, icons.I_MOON(), content_x() + 25.0, toggle1_y() + th * 0.5, pp_v.text, 0.80);
+    icons.draw(fb, &ty.*.icons, icons.I_TONE(), content_x() + 25.0, toggle2_y() + th * 0.5, pp_v.text, 0.80);
 
     // Footer: a hairline, a status line and a compact trailing Apply. The
     // button turns green with a check while its confirmation shows — the colour
     // eases there in OKLab on a spring instead of switching in one frame — and
     // the status line says what happened.
-    draw.fill_box(fb, content_x(), footer_sep_y() - 0.5, content_w(), 1.0, 0.0, p.*.ink, 0.12 * p.*.ink_a);
+    draw.fill_box(fb, content_x(), footer_sep_y() - 0.5, content_w(), 1.0, 0.0, pp_v.ink, ui.ia(&pp_v, 0.12));
     let ok: f64 = ui.pulse_k(c, ID_APPLIED(), (app.*.apply_flash > 0.0) as f64, 300.0, 34.0);
-    let okc: m.V3 = anim.mix_oklab(p.*.accent, srgb(0.14, 0.70, 0.36), m.saturate(ok));
+    let okc: m.V3 = anim.mix_oklab(pp_v.accent, srgb(0.14, 0.70, 0.36), m.saturate(ok));
     let fy: f64 = apply_btn_y() + apply_btn_h() * 0.5 + 5.0;
     if (app.*.apply_flash > 0.0) {
-        let _f0: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Saved to 2 displays", p.*.dim, A_SECONDARY());
+        let _f0: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Saved to 2 displays", pp_v.dim, ui.ta(&pp_v, A_SECONDARY()));
     } else {
-        let _f1: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Applies to 2 displays", p.*.dim, A_SECONDARY());
+        let _f1: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Applies to 2 displays", pp_v.dim, ui.ta(&pp_v, A_SECONDARY()));
     }
     let clicked: i32 = 0;
     if (app.*.apply_flash > 0.0) {
-        clicked = ui.pill_button(c, fb, p, 24, &ty.*.body_med, apply_btn_x(), apply_btn_y(), apply_btn_w(), apply_btn_h(),
-                                 "Applied", okc, 1.0, p.*.white, 20.0);
+        clicked = ui.pill_button(c, fb, &pp_v, 24, &ty.*.body_med, apply_btn_x(), apply_btn_y(), apply_btn_w(), apply_btn_h(),
+                                 "Applied", okc, 1.0, pp_v.white, 20.0);
         let cw: f64 = text.width(&ty.*.body_med, "Applied");
         icons.draw(fb, &ty.*.icons, icons.I_CHECK(), apply_btn_x() + (apply_btn_w() - cw - 20.0) * 0.5 + 6.0,
-                   apply_btn_y() + apply_btn_h() * 0.5, p.*.white, 1.0);
+                   apply_btn_y() + apply_btn_h() * 0.5, pp_v.white, 1.0);
         app.*.apply_flash = app.*.apply_flash - c.*.dt * 0.8;
         if (app.*.apply_flash < 0.0) { app.*.apply_flash = 0.0; }
     } else {
-        clicked = ui.pill_button(c, fb, p, 24, &ty.*.body_med, apply_btn_x(), apply_btn_y(), apply_btn_w(), apply_btn_h(),
-                                 "Apply", okc, 1.0, p.*.white, 0.0);
+        clicked = ui.pill_button(c, fb, &pp_v, 24, &ty.*.body_med, apply_btn_x(), apply_btn_y(), apply_btn_w(), apply_btn_h(),
+                                 "Apply", okc, 1.0, pp_v.white, 0.0);
     }
     if (clicked != 0) {
         app.*.applied = 1;
@@ -795,11 +856,11 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     dg.rim = 0.12;
     dg.refl = 0.05;
     dg.glow = 0.02;
-    dg.milk = 0.55 * lt;
+    dg.milk = 0.66 * lt;
     dg.rim = m.mix_d(0.12, 0.40, lt);
     dg = glass.glass_press(dg, m.max_d(dprs, 0.0) * 0.35);
     if (dh > 0.002) { dg = glass.glass_pointer(dg, c.*.mx, c.*.my, dh * 0.5); }
-    let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 8.0, 28.0, 0.30);
+    let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 8.0, 28.0, m.mix_d(0.30, 0.15, lt));
     let base: f64 = dock_y() + s0;     // icons stand on one baseline
     let ix: f64 = shelf_x + dock_pad();
     let e: i32 = 0;
@@ -807,7 +868,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
         let kk: f64 = ui.pulse_val(c, 61 + e * 3);
         let si: f64 = s0 * kk;
         let ip: f64 = ui.pulse_k(c, 62 + e * 3, (c.*.active == 60 + e * 3) as f64, 600.0, 34.0);
-        dock_tile(fb, p, ty, e, ix, base - si, si, kk, ip);
+        dock_tile(fb, p, ty, e, ix, base - si, si, kk, ip, lt);
         // Running apps get a dot under the icon.
         if (e == 0 || e == 1 || e == 4) {
             draw.fill_circle(fb, ix + si * 0.5, dock_top() + dock_h() - 5.0, 2.0, p.*.ink, 0.62 * p.*.ink_a);
@@ -820,9 +881,10 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
 // One dock icon at size `s` (magnification `k`), dimmed and pressed in by
 // `press`. The mark is a vector glyph baked at the nearest of eleven sizes.
 fn dock_tile(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal, ty: @borrows *tp.Type, d: i32,
-             x: f64, y: f64, s: f64, k: f64, press: f64) void {
+             x: f64, y: f64, s: f64, k: f64, press: f64, lt: f64) void {
     let r: f64 = s * 0.2237;
-    ui.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 3.0 * k, 0.24);
+    // Lighter in the light theme: a grey halo on milky glass reads as dirt.
+    ui.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 3.0 * k, m.mix_d(0.24, 0.15, lt));
     draw.vgrad_box(fb, x, y, s, s, r, dock_top_c(d), dock_bot_c(d), 1.0, 1.0);
     icons.draw(fb, &ty.*.icons, icons.dock_id(d, k), x + s * 0.5, y + s * 0.5, p.*.white, 1.0);
     if (press > 0.01) {

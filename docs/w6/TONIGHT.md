@@ -59,3 +59,12 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 5. Picking Light should switch the theme live; the light wallpaper and panel edge are weak
 6. Kit: stair-step corners on the fx-gallery glass card; the kit glass still uses a box blur; the tab bar isn't glass
 - 2026-12-02: design loop 2: footer pill Apply button, OKLab colour blends, a live Light/Dark/Auto morph (palette in OKLab, a pastel light wallpaper, milky light glass, GPU re-bake per morph frame), two header tiers, a hairline dock rim, a dusk-lake album art, a 300-frame tour. Glass loop 2 checkpointed mid-flight (milk param, half-res blur in progress). Renders: frame.png, frame-light.jpg, theme-morph.jpg.
+- 2026-12-02: glass loop 2 done (b632119): bevel grey band fixed, half/quarter-res blur (window 15.9 -> 5.2 ms), milky light glass.
+- 2026-12-02: design loop 3: light text contrast 1.8 -> 5.3-7.1:1 (ui.ta/ui.ia), dock smudge removed, the morph keeps text readable (worst frame 3.7:1 at 30 fps), the app window is now frosted glass baked into the static layer (no per-frame cost), tests/w5_bake uses the app's stage sizes.
+
+## Next loop candidates
+- Light panel bevel shows a faint grey double edge at the bottom (glass)
+- The Apply colour passes through teal on the green->blue return
+- The dark device group reads cooler grey than the indigo frost
+- Verify the live window at 120 Hz with the glass window + morph (someone has to look at it)
+- w5_bake worst=92 with glass in the bake (passes tolerance; investigate CPU/GPU rim drift)

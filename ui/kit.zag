@@ -72,6 +72,35 @@ pub struct Pal {
     // How light the appearance is, 0 (dark) .. 1 (light). Fractional while the
     // theme cross-fades; `light` is just this rounded, for binary choices.
     lt: f64,
+    // How far the *text* colours have crossed to the light set, 0..1. Text
+    // crosses on its own short curve (palette_mix_c), so this leads or lags
+    // `lt`; `ta` keys the tier alphas off it so colour and alpha flip together.
+    tk: f64,
+    // Near its crossing the text is momentarily promoted: every tier goes to
+    // full strength in the primary colour, 0..1 (1 at the crossing). The
+    // surface is mid-tone there and only full-strength text keeps 4.5:1.
+    tb: f64,
+}
+
+// A text tier's alpha in the current appearance. Text blends in linear light:
+// light text at 0.52 over a dark surface reads as a clear tertiary (~5:1), but
+// near-black text at 0.52 over white lands at ~2:1, because the linear midpoint
+// is perceptually pale. The light appearance therefore pulls every tier toward
+// opaque (0.70 -> 0.93, 0.52 -> 0.88), keeping their order; the tiers are
+// carried there mostly by the `dim` colour, and every informational line
+// stays above 4.5:1.
+pub fn ta(p: @borrows *Pal, a: f64) f64 {
+    return a + (1.0 - a) * m.max_d(0.76 * p.*.tk, p.*.tb);
+}
+
+// A chrome alpha (hairlines, tracks, chevrons) in `ink` for the current
+// appearance. White over black blends as intended; dark ink over a light
+// surface needs about twice the linear alpha to read at the same weight
+// (alpha 0.09 of near-black over white is ~1.08:1 — invisible). This is the
+// gamma-equivalent alpha: what `a` would give if it were blended in sRGB.
+pub fn ia(p: @borrows *Pal, a: f64) f64 {
+    let g: f64 = 1.0 - m.pow_d(m.saturate(1.0 - a * 0.9), 2.2);
+    return m.mix_d(a, g, p.*.lt);
 }
 
 pub fn palette() Pal {
@@ -91,6 +120,8 @@ pub fn palette() Pal {
         .ink = m.v3(1.0, 1.0, 1.0),
         .ink_a = 1.0,
         .lt = 0.0,
+        .tk = 0.0,
+        .tb = 0.0,
     };
 }
 
@@ -99,7 +130,7 @@ pub fn palette() Pal {
 pub fn palette_light() Pal {
     return Pal{
         .text = m.v3(lin(0.075), lin(0.075), lin(0.095)),
-        .dim = m.v3(lin(0.30), lin(0.30), lin(0.35)),
+        .dim = m.v3(lin(0.255), lin(0.255), lin(0.30)),
         .faint = m.v3(lin(0.48), lin(0.48), lin(0.53)),
         .accent = m.v3(lin(0.0), lin(0.48), lin(1.0)),
         .warn = m.v3(lin(1.0), lin(0.58), lin(0.0)),
@@ -110,13 +141,24 @@ pub fn palette_light() Pal {
         .ink = m.v3(lin(0.10), lin(0.10), lin(0.16)),
         .ink_a = 0.78,
         .lt = 1.0,
+        .tk = 1.0,
+        .tb = 0.0,
     };
 }
 
 // The palette part-way between dark (t = 0) and light (t = 1): every colour
 // mixed in OKLab, so the morph passes through clean neutrals instead of the
 // brown-grey a linear RGB fade gives text and the accent.
-pub fn palette_mix(t: f64) Pal {
+pub fn palette_mix(t: f64) Pal { return palette_mix_c(t, 0.5); }
+
+// The same, with the text crossing centred at `c`: text and the surface under
+// it run in opposite directions, so the text must flip at the moment *its*
+// surface passes the contrast midpoint (where white and near-black text read
+// equally well), and flip fast. A wide shared crossing leaves every label the
+// same grey as its surface for a few frames. Each surface crosses at its own
+// point (an opaque window later than a glass panel that starts mid-grey), so
+// each draws with a palette crossed at its own `c`.
+pub fn palette_mix_c(t: f64, c: f64) Pal {
     let d: Pal = palette();
     let l: Pal = palette_light();
     let k: f64 = m.saturate(t);
@@ -124,15 +166,16 @@ pub fn palette_mix(t: f64) Pal {
     if (k >= 1.0) { return l; }
     let lt_i: i32 = 0;
     if (k >= 0.5) { lt_i = 1; }
-    // Text crosses on a steeper curve than the surfaces. Text and the surface
-    // under it run in opposite directions, so at a shared midpoint both would
-    // be the same grey and every label would vanish for a tenth of a second;
-    // crossing in the middle third keeps the dip to a frame or two.
-    let kt: f64 = m.smoothstep(0.32, 0.68, k);
+    // Text flips almost at once, at its surface's contrast midpoint (see
+    // above), and around the flip every tier is promoted to full-strength
+    // primary (`tb`), so no frame shows grey text on a grey surface.
+    let kt: f64 = m.smoothstep(c - 0.015, c + 0.015, k);
+    let tb: f64 = 1.0 - m.smoothstep(0.0, 0.36, m.abs_d(k - c));
+    let tx: m.V3 = anim.mix_oklab(d.text, l.text, kt);
     return Pal{
-        .text = anim.mix_oklab(d.text, l.text, kt),
-        .dim = anim.mix_oklab(d.dim, l.dim, kt),
-        .faint = anim.mix_oklab(d.faint, l.faint, kt),
+        .text = tx,
+        .dim = anim.mix_oklab(anim.mix_oklab(d.dim, l.dim, kt), tx, tb),
+        .faint = anim.mix_oklab(anim.mix_oklab(d.faint, l.faint, kt), tx, tb),
         .accent = anim.mix_oklab(d.accent, l.accent, k),
         .warn = anim.mix_oklab(d.warn, l.warn, k),
         .danger = anim.mix_oklab(d.danger, l.danger, k),
@@ -142,6 +185,8 @@ pub fn palette_mix(t: f64) Pal {
         .ink = anim.mix_oklab(d.ink, l.ink, k),
         .ink_a = m.mix_d(d.ink_a, l.ink_a, k),
         .lt = k,
+        .tk = kt,
+        .tb = tb,
     };
 }
 
@@ -620,7 +665,7 @@ pub fn slider_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *P
 
     let ty: f64 = y + 15.0;
     label(c, fb, a, x, ty, title, p.*.text, 0.96);
-    label_right(c, fb, a, x, w, ty, pct, p.*.dim, 0.80);
+    label_right(c, fb, a, x, w, ty, pct, p.*.dim, ta(p, 0.80));
 
     let kr: f64 = 11.0;
     let tx: f64 = x + inset;
@@ -787,13 +832,13 @@ pub fn list_row(c: @borrows_mut *Ctx, fb: @borrows_mut *hdr.Fb, p: @borrows *Pal
     if (wash > 0.002) { draw.fill_box(fb, x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.*.ink, wash * p.*.ink_a); }
     let cy: f64 = y + h * 0.5;
     label(c, fb, a, x + lead, cy - 3.0, title, p.*.text, 0.96);
-    label(c, fb, a_small, x + lead, cy + 15.0, sub, p.*.dim, 0.70);
-    label_right(c, fb, a_trail, x, w - 36.0, cy + 5.5, trail, p.*.dim, 0.72);
+    label(c, fb, a_small, x + lead, cy + 15.0, sub, p.*.dim, ta(p, 0.70));
+    label_right(c, fb, a_trail, x, w - 36.0, cy + 5.5, trail, p.*.dim, ta(p, 0.72));
     // Chevron: two strokes meeting at a point, brighter and nudged on hover.
     let chx: f64 = x + w - 20.0 + hot * 2.0;
     let ca: f64 = 0.30 + 0.40 * hot;
-    draw.capsule(fb, chx - 2.5, cy - 4.5, chx + 2.0, cy, 0.85, p.*.ink, ca * p.*.ink_a);
-    draw.capsule(fb, chx + 2.0, cy, chx - 2.5, cy + 4.5, 0.85, p.*.ink, ca * p.*.ink_a);
+    draw.capsule(fb, chx - 2.5, cy - 4.5, chx + 2.0, cy, 0.85, p.*.ink, ia(p, ca));
+    draw.capsule(fb, chx + 2.0, cy, chx - 2.5, cy + 4.5, 0.85, p.*.ink, ia(p, ca));
     if ((f & 4) != 0) { return 1; }
     return 0;
 }
