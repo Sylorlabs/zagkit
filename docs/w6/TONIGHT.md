@@ -29,7 +29,7 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - [x] 3. Real typography: Inter Medium and SemiBold atlases, GPOS kerning, font lookup that doesn't depend on the current folder
 - [x] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
 - [x] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
-- [ ] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
+- [x] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
 - [ ] 7. Design review passes (after 3, 5 and 6)
 - [ ] 8. Kit stack (iPhone galleries) to the same bar
 
@@ -47,3 +47,4 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - 2026-12-02: layout fixes (the stray box was the Apply glow drawn at 1x; 32pt panel overlap; recessed segmented track) + motion (springs substepped at 1/240 s, liquid segmented thumb with glass_merge, pointer specular, dock magnification). Contact sheet: motion-contact.jpg. Glass polish (Gaussian blur, shadow fix, legibility) committed in its in-progress state; all gates pass.
 - Design follow-ups from self-critique: the panel's left edge still shows a window strip; magenta contrast is about 4:1; the segmented thumb is a little candy-like; dock magnification 1.32x could drop to 1.25x; the toggle colour fade goes muddy; a panel blur above 18 overflows the GPU staging buffer and falls back to the CPU.
 - Build trap: delete a binary before rebuilding over one that just ran, otherwise macOS kills the next run (exit 137).
+- 2026-12-02: glass polish finished. Its final state is in 12008fc: separable Gaussian (CPU/GPU bit-exact), no shadow slab, legibility (1.0 = about 5.2:1 white text), merged shadows, light-backdrop edge, Vulkan shader regenerated. Gaps: big blurs are costly (needs a half-res blur), no milky light-mode tint.
