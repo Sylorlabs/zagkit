@@ -873,6 +873,16 @@ pub fn shadow_px(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
 // is what makes stacked glass correct: the second panel's snapshot contains the
 // first panel's output.
 
+// How far beyond its outline a panel snapshots the backdrop, in device pixels:
+// the largest refraction offset, plus 4 sigma of blur (2 x the radius; the
+// Gaussian's weight past that is 3e-5, so the snapshot's clamped edge never
+// shows), plus dispersion slop. It was 8 sigma: for a whole-window panel that
+// was 0.8 Mpx of snapshot, copy and downsample for nothing. render/gpu.zag's
+// `panel_layout` uses this function, so both paths cut the same region.
+pub fn snap_reach(g: Glass) f64 {
+    return g.thickness * g.refr * 0.42 * 1.9 + g.blur * 2.0 + 6.0;
+}
+
 pub fn paint(g0: Glass, fb: @borrows_mut *hdr.Fb) void {
     paint_px(glass_scale(g0, hdr.fb_scale(fb)), fb);
 }
@@ -880,7 +890,7 @@ pub fn paint(g0: Glass, fb: @borrows_mut *hdr.Fb) void {
 // As `paint`, with the Glass already in device pixels.
 pub fn paint_px(g: Glass, fb: @borrows_mut *hdr.Fb) void {
     // Snapshot reach: max refraction offset + blur kernel + dispersion slop.
-    let reach: f64 = g.thickness * g.refr * 0.42 * 1.9 + g.blur * 4.0 + 6.0;
+    let reach: f64 = snap_reach(g);
     let x0: i32 = m.floor_d(g.x - reach) as i32;
     let y0: i32 = m.floor_d(g.y - reach) as i32;
     let x1: i32 = m.ceil_d(g.x + g.w + reach) as i32;
@@ -927,7 +937,7 @@ pub fn paint_shadowed(g0: Glass, fb: @borrows_mut *hdr.Fb, dx0: f64, dy0: f64,
     let contact_r: f64 = contact_r0 * sc;
     // Must equal render/gpu.zag's `panel_layout` reach: the blur clamps at the
     // snapshot's edge, so a different region is a different picture.
-    let reach: f64 = g.thickness * g.refr * 0.42 * 1.9 + g.blur * 4.0 + 6.0;
+    let reach: f64 = snap_reach(g);
     let x0: i32 = m.floor_d(g.x - reach) as i32;
     let y0: i32 = m.floor_d(g.y - reach) as i32;
     let x1: i32 = m.ceil_d(g.x + g.w + reach) as i32;
