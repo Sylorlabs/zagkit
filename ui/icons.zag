@@ -1,0 +1,636 @@
+// ui/icons.zag — vector icons, rasterized once into a glyph atlas.
+//
+// The demo's icons used to be assembled at draw time from rounded boxes and
+// capsules: a "forward" glyph was four capsules meeting at a point, which reads
+// as a pair of chevrons, and a pair of headphones was five sticks. This file
+// draws them the way an icon font does instead: each icon is a set of filled
+// vector shapes (lines, cubic curves, arcs, rounded triangles) on a 24-unit
+// design grid, rasterized with exact horizontal span coverage and 16 sub-rows
+// per pixel, and packed into an ordinary `text.Atlas`.
+//
+// Because the result IS a text atlas, an icon is drawn exactly like a glyph:
+// one `text.draw` of a one-byte string, tinted by any colour, on the CPU path
+// and the GPU glyph kernel alike (they read the same bytes, so the two paths
+// agree), at no per-frame cost.
+//
+// Shapes combine by coverage: `union` (a + b - ab) or `cut` (b punches a hole),
+// so a keyboard is a slab with its keys cut out and the tile's own gradient
+// shows through, as in a real app icon.
+//
+// SIZES. A glyph is baked at one size, so the dock's marks — which magnify
+// with the icon under the pointer — are baked at DOCK_STEPS() sizes from 1.0x
+// to 1.25x and the nearest one is drawn (2.5% steps, under a device pixel).
+//
+//   let ia: text.Atlas = icons.atlas_new(sc);     // ui/type.zag owns it (slot 7)
+//   icons.draw(fb, &ia, icons.I_PLAY(), cx, cy, colour, alpha);   // centred
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/text.zag") as text
+
+// ── the catalogue ──────────────────────────────────────────────────────────
+
+pub fn I_PLAY() i32 { return 0; }
+pub fn I_PAUSE() i32 { return 1; }
+pub fn I_BACK() i32 { return 2; }
+pub fn I_FWD() i32 { return 3; }
+pub fn I_DISPLAY() i32 { return 4; }
+pub fn I_HEADPHONES() i32 { return 5; }
+pub fn I_KEYBOARD() i32 { return 6; }
+pub fn I_TRACKPAD() i32 { return 7; }
+pub fn I_SUN_LO() i32 { return 8; }
+pub fn I_SUN_HI() i32 { return 9; }
+pub fn I_SPK() i32 { return 10; }
+pub fn I_SPK_HI() i32 { return 11; }
+pub fn I_MOON() i32 { return 12; }
+pub fn I_TONE() i32 { return 13; }
+pub fn I_CHECK() i32 { return 14; }
+fn N_SMALL() i32 { return 15; }
+
+// Dock marks: 5 apps x DOCK_STEPS sizes, from id 20.
+pub fn DOCK_STEPS() i32 { return 11; }
+pub fn DOCK_BASE() i32 { return 20; }
+pub fn DOCK_MAX_K() f64 { return 1.25; }
+// The dock mark's design box at 1x, in points (its 24-unit grid spans this).
+pub fn DOCK_BOX() f64 { return 34.0; }
+
+// The id of dock app `d`'s mark nearest magnification `k`.
+pub fn dock_id(d: i32, k: f64) i32 {
+    let t: f64 = (k - 1.0) / (DOCK_MAX_K() - 1.0) * ((DOCK_STEPS() - 1) as f64);
+    let si: i32 = (t + 0.5) as i32;
+    if (si < 0) { si = 0; }
+    if (si > DOCK_STEPS() - 1) { si = DOCK_STEPS() - 1; }
+    return DOCK_BASE() + d * DOCK_STEPS() + si;
+}
+
+// Design box of each small icon, in points.
+fn small_box(id: i32) f64 {
+    if (id <= I_PAUSE()) { return 20.0; }        // inside the 44 pt play disc
+    if (id <= I_FWD()) { return 22.0; }
+    if (id <= I_TRACKPAD()) { return 22.0; }     // on a 32 pt device tile
+    if (id == I_SUN_HI() || id == I_SPK_HI()) { return 20.0; }
+    if (id == I_CHECK()) { return 18.0; }
+    return 17.0;
+}
+
+// One byte per icon: id 0 is '!' (33), so ids stay clear of the space glyph.
+pub fn str(id: i32) []u8 {
+    let all: []u8 = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let i: i32 = id;
+    if (i < 0) { i = 0; }
+    if (i > 93) { i = 93; }
+    return all[i..i + 1];
+}
+
+// Draw icon `id` centred on (cx, cy) in points.
+pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, id: i32, cx: f64, cy: f64,
+            col: m.V3, alpha: f64) void {
+    let _e: f64 = text.draw(fb, a, cx, cy, str(id), col, alpha);
+}
+
+// ── the workspace: one f64 buffer, so every helper takes a single pointer ──
+//
+//   [0] edges  [1] px per unit  [2] origin x  [3] origin y
+//   [4] pen x  [5] pen y        [6] subpath start x  [7] start y
+//   [8] cell w [9] cell h
+//   edges   from E0, 4 lanes each (x0 y0 x1 y1, device px)
+//   xs      crossings, 2 lanes each (x, winding)
+//   acc     this shape's coverage, MAXC x MAXC
+//   cov     the icon's coverage so far, MAXC x MAXC
+
+fn MAXC() i32 { return 128; }
+fn ECAP() i32 { return 4000; }
+fn XCAP() i32 { return 256; }
+fn SS() i32 { return 16; }
+fn E0() i32 { return 16; }
+fn X0() i32 { return E0() + ECAP() * 4; }
+fn A0() i32 { return X0() + XCAP() * 2; }
+fn C0() i32 { return A0() + MAXC() * MAXC(); }
+fn WS_LANES() i32 { return C0() + MAXC() * MAXC(); }
+
+fn edge(w: @borrows_mut *f64, x0: f64, y0: f64, x1: f64, y1: f64) void {
+    let n: i32 = w[0] as i32;
+    if (n >= ECAP()) { return; }
+    if (y0 == y1) { return; }     // horizontal edges cross no scanline
+    let o: i32 = E0() + n * 4;
+    w[o] = x0;
+    w[o + 1] = y0;
+    w[o + 2] = x1;
+    w[o + 3] = y1;
+    w[0] = (n + 1) as f64;
+}
+
+fn px(w: @borrows *f64, u: f64) f64 { return w[2] + u * w[1]; }
+fn py(w: @borrows *f64, u: f64) f64 { return w[3] + u * w[1]; }
+
+fn mv(w: @borrows_mut *f64, ux: f64, uy: f64) void {
+    let x: f64 = px(w, ux);
+    let y: f64 = py(w, uy);
+    w[4] = x; w[5] = y; w[6] = x; w[7] = y;
+}
+
+fn lnp(w: @borrows_mut *f64, x: f64, y: f64) void {
+    edge(w, w[4], w[5], x, y);
+    w[4] = x;
+    w[5] = y;
+}
+
+fn ln(w: @borrows_mut *f64, ux: f64, uy: f64) void {
+    lnp(w, px(w, ux), py(w, uy));
+}
+
+// A cubic Bézier from the pen, flattened to 20 segments (an icon's curves are
+// small; 20 keeps the error far under a sub-row).
+fn cu(w: @borrows_mut *f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) void {
+    let ax: f64 = w[4];
+    let ay: f64 = w[5];
+    let bx: f64 = px(w, x1);
+    let by: f64 = py(w, y1);
+    let cx: f64 = px(w, x2);
+    let cy: f64 = py(w, y2);
+    let dx: f64 = px(w, x3);
+    let dy: f64 = py(w, y3);
+    let i: i32 = 1;
+    while (i <= 20) {
+        let t: f64 = (i as f64) / 20.0;
+        let s: f64 = 1.0 - t;
+        let k0: f64 = s * s * s;
+        let k1: f64 = 3.0 * s * s * t;
+        let k2: f64 = 3.0 * s * t * t;
+        let k3: f64 = t * t * t;
+        lnp(w, ax * k0 + bx * k1 + cx * k2 + dx * k3, ay * k0 + by * k1 + cy * k2 + dy * k3);
+        i = i + 1;
+    }
+}
+
+fn cl(w: @borrows_mut *f64) void {
+    lnp(w, w[6], w[7]);
+}
+
+// Rasterize the edges collected so far (nonzero winding) and combine them into
+// the icon: op 0 = union, op 1 = cut.
+fn fill(w: @borrows_mut *f64, op: i32) void {
+    let cw: i32 = w[8] as i32;
+    let ch: i32 = w[9] as i32;
+    let ne: i32 = w[0] as i32;
+    let wgt: f64 = 1.0 / (SS() as f64);
+    let row: i32 = 0;
+    while (row < ch) {
+        let s: i32 = 0;
+        while (s < SS()) {
+            let sy: f64 = (row as f64) + ((s as f64) + 0.5) * wgt;
+            // Gather crossings, insertion-sorted by x.
+            let nx: i32 = 0;
+            let e: i32 = 0;
+            while (e < ne) {
+                let o: i32 = E0() + e * 4;
+                let y0: f64 = w[o + 1];
+                let y1: f64 = w[o + 3];
+                let lo: f64 = m.min_d(y0, y1);
+                let hi: f64 = m.max_d(y0, y1);
+                if (sy >= lo && sy < hi && nx < XCAP()) {
+                    let x0: f64 = w[o];
+                    let x1: f64 = w[o + 2];
+                    let x: f64 = x0 + (sy - y0) * (x1 - x0) / (y1 - y0);
+                    let wd: f64 = 1.0;
+                    if (y1 < y0) { wd = 0.0 - 1.0; }
+                    let j: i32 = nx;
+                    while (j > 0 && w[X0() + (j - 1) * 2] > x) {
+                        w[X0() + j * 2] = w[X0() + (j - 1) * 2];
+                        w[X0() + j * 2 + 1] = w[X0() + (j - 1) * 2 + 1];
+                        j = j - 1;
+                    }
+                    w[X0() + j * 2] = x;
+                    w[X0() + j * 2 + 1] = wd;
+                    nx = nx + 1;
+                }
+                e = e + 1;
+            }
+            // Walk the spans where the winding is nonzero.
+            let wind: f64 = 0.0;
+            let start: f64 = 0.0;
+            let k: i32 = 0;
+            while (k < nx) {
+                let x: f64 = w[X0() + k * 2];
+                let before: f64 = wind;
+                wind = wind + w[X0() + k * 2 + 1];
+                if (before == 0.0 && wind != 0.0) { start = x; }
+                if (before != 0.0 && wind == 0.0) {
+                    span(w, row, cw, start, x, wgt);
+                }
+                k = k + 1;
+            }
+            s = s + 1;
+        }
+        row = row + 1;
+    }
+    // Combine and clear.
+    let i: i32 = 0;
+    while (i < cw * ch) {
+        let a: f64 = m.saturate(w[A0() + i]);
+        let c: f64 = w[C0() + i];
+        if (op == 0) {
+            w[C0() + i] = c + a - c * a;
+        } else {
+            w[C0() + i] = c * (1.0 - a);
+        }
+        w[A0() + i] = 0.0;
+        i = i + 1;
+    }
+    w[0] = 0.0;
+}
+
+// Exact horizontal coverage of [x0, x1) on one sub-row.
+fn span(w: @borrows_mut *f64, row: i32, cw: i32, xa: f64, xb: f64, wgt: f64) void {
+    let x0: f64 = m.clamp_d(xa, 0.0, cw as f64);
+    let x1: f64 = m.clamp_d(xb, 0.0, cw as f64);
+    if (x1 <= x0) { return; }
+    let base: i32 = A0() + row * cw;
+    let i0: i32 = m.floor_d(x0) as i32;
+    let i1: i32 = m.floor_d(x1) as i32;
+    if (i0 == i1) {
+        w[base + i0] = w[base + i0] + (x1 - x0) * wgt;
+        return;
+    }
+    w[base + i0] = w[base + i0] + ((i0 + 1) as f64 - x0) * wgt;
+    let i: i32 = i0 + 1;
+    while (i < i1) {
+        w[base + i] = w[base + i] + wgt;
+        i = i + 1;
+    }
+    if (i1 < cw) {
+        w[base + i1] = w[base + i1] + (x1 - (i1 as f64)) * wgt;
+    }
+}
+
+// ── shapes, in design units ───────────────────────────────────────────────
+
+fn KAPPA() f64 { return 0.5522847; }
+
+fn rrect(w: @borrows_mut *f64, x: f64, y: f64, ww: f64, h: f64, r0: f64, op: i32) void {
+    let r: f64 = m.min_d(r0, m.min_d(ww, h) * 0.5);
+    let q: f64 = r * (1.0 - KAPPA());
+    mv(w, x + r, y);
+    ln(w, x + ww - r, y);
+    cu(w, x + ww - q, y, x + ww, y + q, x + ww, y + r);
+    ln(w, x + ww, y + h - r);
+    cu(w, x + ww, y + h - q, x + ww - q, y + h, x + ww - r, y + h);
+    ln(w, x + r, y + h);
+    cu(w, x + q, y + h, x, y + h - q, x, y + h - r);
+    ln(w, x, y + r);
+    cu(w, x, y + q, x + q, y, x + r, y);
+    cl(w);
+    fill(w, op);
+}
+
+fn ellipse(w: @borrows_mut *f64, cx: f64, cy: f64, rx: f64, ry: f64, rot: f64, op: i32) void {
+    let cr: f64 = m.cos_d(rot);
+    let sr: f64 = m.sin_d(rot);
+    let n: i32 = 72;
+    let i: i32 = 0;
+    while (i <= n) {
+        let t: f64 = m.tau() * (i as f64) / (n as f64);
+        let ex: f64 = m.cos_d(t) * rx;
+        let ey: f64 = m.sin_d(t) * ry;
+        let ux: f64 = cx + ex * cr - ey * sr;
+        let uy: f64 = cy + ex * sr + ey * cr;
+        if (i == 0) { mv(w, ux, uy); } else { ln(w, ux, uy); }
+        i = i + 1;
+    }
+    cl(w);
+    fill(w, op);
+}
+
+fn circle(w: @borrows_mut *f64, cx: f64, cy: f64, r: f64, op: i32) void {
+    ellipse(w, cx, cy, r, r, 0.0, op);
+}
+
+// A straight stroke with round caps.
+fn line(w: @borrows_mut *f64, x0: f64, y0: f64, x1: f64, y1: f64, sw: f64, op: i32) void {
+    let dx: f64 = x1 - x0;
+    let dy: f64 = y1 - y0;
+    let l: f64 = m.sqrt_d(dx * dx + dy * dy);
+    if (l > 0.0001) {
+        let nx: f64 = 0.0 - dy / l * sw * 0.5;
+        let ny: f64 = dx / l * sw * 0.5;
+        mv(w, x0 + nx, y0 + ny);
+        ln(w, x1 + nx, y1 + ny);
+        ln(w, x1 - nx, y1 - ny);
+        ln(w, x0 - nx, y0 - ny);
+        cl(w);
+        fill(w, op);
+    }
+    circle(w, x0, y0, sw * 0.5, op);
+    circle(w, x1, y1, sw * 0.5, op);
+}
+
+// An arc stroke from angle a0 to a1 (radians, y down), round caps.
+fn arc(w: @borrows_mut *f64, cx: f64, cy: f64, r: f64, a0: f64, a1: f64, sw: f64, op: i32) void {
+    let n: i32 = 48;
+    let ro: f64 = r + sw * 0.5;
+    let ri: f64 = r - sw * 0.5;
+    let i: i32 = 0;
+    while (i <= n) {
+        let t: f64 = a0 + (a1 - a0) * (i as f64) / (n as f64);
+        let ux: f64 = cx + m.cos_d(t) * ro;
+        let uy: f64 = cy + m.sin_d(t) * ro;
+        if (i == 0) { mv(w, ux, uy); } else { ln(w, ux, uy); }
+        i = i + 1;
+    }
+    let j: i32 = n;
+    while (j >= 0) {
+        let t: f64 = a0 + (a1 - a0) * (j as f64) / (n as f64);
+        ln(w, cx + m.cos_d(t) * ri, cy + m.sin_d(t) * ri);
+        j = j - 1;
+    }
+    cl(w);
+    fill(w, op);
+    circle(w, cx + m.cos_d(a0) * r, cy + m.sin_d(a0) * r, sw * 0.5, op);
+    circle(w, cx + m.cos_d(a1) * r, cy + m.sin_d(a1) * r, sw * 0.5, op);
+}
+
+// A triangle with its corners rounded by `r`: the inner triangle plus a round
+// stroke of width 2r along its edges (the Minkowski sum with a disc).
+fn tri(w: @borrows_mut *f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, r: f64) void {
+    mv(w, ax, ay);
+    ln(w, bx, by);
+    ln(w, cx, cy);
+    cl(w);
+    fill(w, 0);
+    line(w, ax, ay, bx, by, r * 2.0, 0);
+    line(w, bx, by, cx, cy, r * 2.0, 0);
+    line(w, cx, cy, ax, ay, r * 2.0, 0);
+}
+
+// ── the icons ─────────────────────────────────────────────────────────────
+
+fn paint_small(w: @borrows_mut *f64, id: i32) void {
+    if (id == I_PLAY()) {
+        tri(w, 8.0, 5.5, 8.0, 18.5, 19.0, 12.0, 1.6);
+    } else if (id == I_PAUSE()) {
+        rrect(w, 6.0, 4.5, 4.4, 15.0, 1.5, 0);
+        rrect(w, 13.6, 4.5, 4.4, 15.0, 1.5, 0);
+    } else if (id == I_FWD()) {
+        tri(w, 3.6, 7.2, 3.6, 16.8, 11.4, 12.0, 1.2);
+        tri(w, 12.4, 7.2, 12.4, 16.8, 20.2, 12.0, 1.2);
+    } else if (id == I_BACK()) {
+        tri(w, 20.4, 7.2, 20.4, 16.8, 12.6, 12.0, 1.2);
+        tri(w, 11.6, 7.2, 11.6, 16.8, 3.8, 12.0, 1.2);
+    } else if (id == I_DISPLAY()) {
+        rrect(w, 2.5, 4.0, 19.0, 13.0, 2.6, 0);
+        rrect(w, 4.3, 5.8, 15.4, 9.4, 1.0, 1);
+        rrect(w, 10.6, 16.5, 2.8, 3.2, 0.3, 0);
+        rrect(w, 7.2, 19.0, 9.6, 1.8, 0.9, 0);
+    } else if (id == I_HEADPHONES()) {
+        arc(w, 12.0, 13.0, 8.0, m.pi(), m.tau(), 1.9, 0);
+        rrect(w, 3.0, 12.6, 5.2, 8.2, 2.3, 0);
+        rrect(w, 15.8, 12.6, 5.2, 8.2, 2.3, 0);
+    } else if (id == I_KEYBOARD()) {
+        rrect(w, 2.0, 6.0, 20.0, 12.4, 2.4, 0);
+        let i: i32 = 0;
+        while (i < 5) {
+            let kx: f64 = 4.6 + (i as f64) * 3.1;
+            rrect(w, kx, 8.4, 2.3, 2.1, 0.5, 1);
+            rrect(w, kx, 11.4, 2.3, 2.1, 0.5, 1);
+            i = i + 1;
+        }
+        rrect(w, 7.6, 14.5, 8.8, 1.8, 0.9, 1);
+    } else if (id == I_TRACKPAD()) {
+        rrect(w, 3.0, 4.5, 18.0, 15.0, 3.2, 0);
+        rrect(w, 4.8, 6.3, 14.4, 11.4, 1.6, 1);
+    } else if (id == I_SUN_LO() || id == I_SUN_HI()) {
+        let big: f64 = 0.0;
+        if (id == I_SUN_HI()) { big = 1.0; }
+        let cr: f64 = 3.4 + big * 0.8;
+        let r0: f64 = 6.2 + big * 0.6;
+        let r1: f64 = 7.6 + big * 2.0;
+        let sw: f64 = 1.7 + big * 0.2;
+        circle(w, 12.0, 12.0, cr, 0);
+        let i: i32 = 0;
+        while (i < 8) {
+            let t: f64 = m.tau() * (i as f64) / 8.0;
+            let c: f64 = m.cos_d(t);
+            let s: f64 = m.sin_d(t);
+            line(w, 12.0 + c * r0, 12.0 + s * r0, 12.0 + c * r1, 12.0 + s * r1, sw, 0);
+            i = i + 1;
+        }
+    } else if (id == I_SPK() || id == I_SPK_HI()) {
+        let sx: f64 = 0.0;
+        if (id == I_SPK_HI()) { sx = 0.0 - 2.5; }
+        // The body: a box and a cone, rounded by a thin stroke.
+        mv(w, sx + 4.0, 9.2);
+        ln(w, sx + 7.4, 9.2);
+        ln(w, sx + 11.6, 5.4);
+        ln(w, sx + 11.6, 18.6);
+        ln(w, sx + 7.4, 14.8);
+        ln(w, sx + 4.0, 14.8);
+        cl(w);
+        fill(w, 0);
+        line(w, sx + 4.0, 9.2, sx + 4.0, 14.8, 1.4, 0);
+        line(w, sx + 11.6, 5.4, sx + 11.6, 18.6, 1.4, 0);
+        line(w, sx + 7.4, 9.2, sx + 11.6, 5.4, 1.4, 0);
+        line(w, sx + 7.4, 14.8, sx + 11.6, 18.6, 1.4, 0);
+        line(w, sx + 4.0, 9.2, sx + 7.4, 9.2, 1.4, 0);
+        line(w, sx + 4.0, 14.8, sx + 7.4, 14.8, 1.4, 0);
+        if (id == I_SPK_HI()) {
+            arc(w, sx + 12.0, 12.0, 4.2, 0.0 - 0.85, 0.85, 1.7, 0);
+            arc(w, sx + 12.0, 12.0, 8.0, 0.0 - 0.85, 0.85, 1.7, 0);
+        } else {
+            arc(w, 12.0, 12.0, 4.2, 0.0 - 0.85, 0.85, 1.7, 0);
+        }
+    } else if (id == I_MOON()) {
+        circle(w, 12.0, 12.0, 8.0, 0);
+        circle(w, 16.6, 8.0, 6.8, 1);
+    } else if (id == I_TONE()) {
+        circle(w, 12.0, 12.0, 8.6, 0);
+        circle(w, 12.0, 12.0, 6.9, 1);
+        // The left half, filled.
+        mv(w, 12.0, 4.0);
+        ln(w, 12.0, 20.0);
+        cu(w, 7.6, 20.0, 4.0, 16.4, 4.0, 12.0);
+        cu(w, 4.0, 7.6, 7.6, 4.0, 12.0, 4.0);
+        cl(w);
+        fill(w, 0);
+    } else if (id == I_CHECK()) {
+        line(w, 5.0, 12.5, 9.8, 17.2, 2.6, 0);
+        line(w, 9.8, 17.2, 19.0, 7.0, 2.6, 0);
+    }
+}
+
+// Dock marks on the same grid, filled, as an app icon's white symbol.
+fn paint_dock(w: @borrows_mut *f64, d: i32) void {
+    if (d == 0) {
+        // Files: a folder with a sloped tab.
+        rrect(w, 2.5, 4.5, 8.8, 5.0, 1.6, 0);
+        mv(w, 8.0, 4.5);
+        ln(w, 10.4, 4.5);
+        ln(w, 13.2, 7.2);
+        ln(w, 8.0, 7.2);
+        cl(w);
+        fill(w, 0);
+        rrect(w, 2.5, 6.8, 19.0, 13.2, 2.4, 0);
+    } else if (d == 1) {
+        // Music: a beamed pair of notes.
+        ellipse(w, 7.4, 17.4, 3.4, 2.7, 0.0 - 0.38, 0);
+        ellipse(w, 16.6, 15.4, 3.4, 2.7, 0.0 - 0.38, 0);
+        rrect(w, 9.2, 5.6, 1.9, 12.0, 0.6, 0);
+        rrect(w, 18.4, 3.6, 1.9, 12.0, 0.6, 0);
+        mv(w, 9.2, 5.6);
+        ln(w, 20.3, 3.0);
+        ln(w, 20.3, 6.6);
+        ln(w, 9.2, 9.2);
+        cl(w);
+        fill(w, 0);
+    } else if (d == 2) {
+        // Notes: a page with ruled lines cut out.
+        rrect(w, 4.5, 2.8, 15.0, 18.4, 2.8, 0);
+        rrect(w, 7.6, 7.6, 8.8, 1.7, 0.85, 1);
+        rrect(w, 7.6, 11.2, 8.8, 1.7, 0.85, 1);
+        rrect(w, 7.6, 14.8, 5.6, 1.7, 0.85, 1);
+    } else if (d == 3) {
+        // Settings: a gear with eight rounded teeth and a bore.
+        circle(w, 12.0, 12.0, 7.4, 0);
+        let i: i32 = 0;
+        while (i < 8) {
+            let t: f64 = m.tau() * (i as f64) / 8.0;
+            let c: f64 = m.cos_d(t);
+            let s: f64 = m.sin_d(t);
+            // A tooth: a short thick stroke from the body outward.
+            line(w, 12.0 + c * 6.0, 12.0 + s * 6.0, 12.0 + c * 8.4, 12.0 + s * 8.4, 3.4, 0);
+            i = i + 1;
+        }
+        circle(w, 12.0, 12.0, 3.2, 1);
+    } else {
+        // Messages: a round bubble with a tail.
+        ellipse(w, 12.0, 11.2, 9.6, 7.9, 0.0, 0);
+        mv(w, 6.4, 15.0);
+        cu(w, 6.4, 17.2, 5.4, 19.0, 3.6, 20.2);
+        cu(w, 6.6, 20.4, 9.0, 19.2, 10.6, 17.4);
+        cl(w);
+        fill(w, 0);
+    }
+}
+
+// ── the atlas ─────────────────────────────────────────────────────────────
+
+fn begin_cell(w: @borrows_mut *f64, cpx: i32, box_px: f64) void {
+    w[0] = 0.0;
+    w[1] = box_px / 24.0;
+    w[2] = ((cpx as f64) - box_px) * 0.5;
+    w[3] = ((cpx as f64) - box_px) * 0.5;
+    w[8] = cpx as f64;
+    w[9] = cpx as f64;
+    let i: i32 = 0;
+    while (i < cpx * cpx) {
+        w[C0() + i] = 0.0;
+        w[A0() + i] = 0.0;
+        i = i + 1;
+    }
+}
+
+// Copy the finished cell into the atlas at (ax, ay) and write glyph `gi`'s
+// metrics so text.draw centres it on the pen.
+fn emit(w: @borrows *f64, data: @borrows_mut *u8, met: @borrows_mut *f64, gi: i32,
+        cpx: i32, ax: i32, ay: i32) void {
+    let y: i32 = 0;
+    while (y < cpx) {
+        let x: i32 = 0;
+        while (x < cpx) {
+            let c: f64 = m.saturate(w[C0() + y * cpx + x]);
+            data[(ay + y) * text.atlas_width() + ax + x] = (c * 255.0 + 0.5) as u8;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let mb: i32 = gi * text.metric_lanes();
+    met[mb] = cpx as f64;
+    met[mb + 2] = ax as f64;
+    met[mb + 3] = ay as f64;
+    met[mb + 4] = cpx as f64;
+    met[mb + 5] = cpx as f64;
+    met[mb + 6] = (0 - cpx / 2) as f64;
+    met[mb + 7] = (0 - cpx / 2) as f64;
+}
+
+// Bake every icon at device scale `sc` into a fresh atlas (slot 7).
+pub fn atlas_new(sc: f64) text.Atlas {
+    let first: i32 = 32;
+    let count: i32 = 95;
+    let lanes: i32 = text.metric_lanes();
+    let met: *f64 = _zag_malloc(count * lanes * 8) as *f64;
+    let i: i32 = 0;
+    while (i < count * lanes) { met[i] = 0.0; i = i + 1; }
+    let kern: *f64 = _zag_malloc(count * count * 8) as *f64;
+    i = 0;
+    while (i < count * count) { kern[i] = 0.0; i = i + 1; }
+    let aw: i32 = text.atlas_width();
+    let ah: i32 = text.atlas_height();
+    let data: *u8 = _zag_malloc(aw * ah) as *u8;
+    i = 0;
+    while (i < aw * ah) { data[i] = 0; i = i + 1; }
+    let ws: *f64 = _zag_malloc(WS_LANES() * 8) as *f64;
+    i = 0;
+    while (i < WS_LANES()) { ws[i] = 0.0; i = i + 1; }
+
+    // Shelf packing with a 2 px gutter.
+    let cx: i32 = 1;
+    let cy: i32 = 1;
+    let shelf: i32 = 0;
+    let ok: i32 = 1;
+    let n: i32 = N_SMALL() + 5 * DOCK_STEPS();
+    let k: i32 = 0;
+    while (k < n) {
+        let id: i32 = k;
+        let box_pt: f64 = 0.0;
+        if (k < N_SMALL()) {
+            box_pt = small_box(id);
+        } else {
+            let dk: i32 = k - N_SMALL();
+            let d: i32 = dk / DOCK_STEPS();
+            let si: i32 = dk - d * DOCK_STEPS();
+            id = DOCK_BASE() + dk;
+            let kk: f64 = 1.0 + (DOCK_MAX_K() - 1.0) * (si as f64) / ((DOCK_STEPS() - 1) as f64);
+            box_pt = DOCK_BOX() * kk;
+        }
+        let box_px: f64 = box_pt * sc;
+        let cpx: i32 = (m.ceil_d(box_px) as i32) + 2;
+        if (cpx > MAXC()) { cpx = MAXC(); box_px = (MAXC() - 2) as f64; }
+        if (cx + cpx + 1 > aw) {
+            cx = 1;
+            cy = cy + shelf + 2;
+            shelf = 0;
+        }
+        if (cy + cpx + 1 > ah) {
+            ok = 0;
+        } else {
+            begin_cell(ws, cpx, box_px);
+            if (k < N_SMALL()) {
+                paint_small(ws, id);
+            } else {
+                paint_dock(ws, (k - N_SMALL()) / DOCK_STEPS());
+            }
+            emit(ws, data, met, id + 1, cpx, cx, cy);
+            cx = cx + cpx + 2;
+            if (cpx > shelf) { shelf = cpx; }
+        }
+        k = k + 1;
+    }
+    _zag_free(ws as *i8);
+
+    return text.Atlas{
+        .data = data,
+        .met = met,
+        .kern = kern,
+        .first = first,
+        .count = count,
+        .size = 24.0,
+        .scale = sc,
+        .nph = 1,
+        .slot = 7,
+        .ascent = 0.0,
+        .descent = 0.0,
+        .leading = 0.0,
+        .ok = ok,
+    };
+}

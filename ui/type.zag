@@ -15,13 +15,14 @@
 // One call each way, shared by the offline renderer and the live window:
 //
 //   let ty: tp.Type = tp.type_new(sc);          // sc = device scale
-//   tp.type_upload(&gpu, &ty);                  // assigns GPU slots 0..6 (1 = ok)
+//   tp.type_upload(&gpu, &ty);                  // assigns GPU slots 0..7 (1 = ok)
 //   ... pass &ty to centre.app_draw / window_chrome ...
 //   tp.type_free(&ty);
 
 @import("std:rt")
 @import("../render/text.zag") as text
 @import("../render/gpu.zag") as gp
+@import("icons.zag") as ic
 
 @resource
 pub struct Type {
@@ -35,6 +36,9 @@ pub struct Type {
     label: text.Atlas,
     caption: text.Atlas,
     small: text.Atlas,
+    // Not type: the vector icons (ui/icons.zag), baked into a glyph atlas so
+    // they draw through the same path as text. GPU slot 7.
+    icons: text.Atlas,
 }
 
 pub fn type_new(scale: f64) Type {
@@ -47,6 +51,7 @@ pub fn type_new(scale: f64) Type {
         .label = text.atlas_new_scaled("Inter SemiBold", 13.0, scale),
         .caption = text.atlas_new_scaled("Inter", 13.0, scale),
         .small = text.atlas_new_scaled("Inter", 12.0, scale),
+        .icons = ic.atlas_new(scale),
     };
     text.set_slot(&t.title, 0);
     text.set_slot(&t.head, 1);
@@ -64,7 +69,7 @@ pub fn type_ok(t: @borrows *Type) bool {
            text.is_ok(&t.*.small);
 }
 
-// Upload every atlas to its GPU slot. Returns 1 when all seven went up.
+// Upload every atlas to its GPU slot. Returns 1 when all eight went up.
 pub fn type_upload(g: @borrows_mut *gp.Gpu, t: @borrows *Type) i32 {
     let ok: i32 = 1;
     if (gp.atlas_upload(g, 0, text.atlas_data(&t.*.title) as *u8) != 1) { ok = 0; }
@@ -74,6 +79,7 @@ pub fn type_upload(g: @borrows_mut *gp.Gpu, t: @borrows *Type) i32 {
     if (gp.atlas_upload(g, 4, text.atlas_data(&t.*.label) as *u8) != 1) { ok = 0; }
     if (gp.atlas_upload(g, 5, text.atlas_data(&t.*.caption) as *u8) != 1) { ok = 0; }
     if (gp.atlas_upload(g, 6, text.atlas_data(&t.*.small) as *u8) != 1) { ok = 0; }
+    if (gp.atlas_upload(g, 7, text.atlas_data(&t.*.icons) as *u8) != 1) { ok = 0; }
     return ok;
 }
 
@@ -86,4 +92,5 @@ pub fn type_free(t: @consumes *Type) void {
     text.atlas_free(&t.*.label);
     text.atlas_free(&t.*.caption);
     text.atlas_free(&t.*.small);
+    text.atlas_free(&t.*.icons);
 }

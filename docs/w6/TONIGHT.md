@@ -30,8 +30,8 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - [x] 4. Live window at 120 Hz: present straight to the CAMetalLayer drawable, display-link pacing
 - [x] 5. Motion: springs, a liquid segmented thumb, specular that follows the pointer, press squish, dock magnification
 - [x] 6. Glass polish: Gaussian-quality blur, a legibility parameter, merged shadow, light theme
-- [ ] 7. Design review passes (after 3, 5 and 6)
-- [ ] 8. Kit stack (iPhone galleries) to the same bar
+- [x] 7. Design review passes (after 3, 5 and 6)
+- [x] 8. Kit stack (iPhone galleries) to the same bar
 
 ## Known issues
 - Compiler/runtime: `_zag_malloc` with a size that isn't a multiple of 8 corrupts the heap ("corrupt allocator free list"). `*i32` uses an 8-byte stride on this backend.
@@ -49,3 +49,12 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - Build trap: delete a binary before rebuilding over one that just ran, otherwise macOS kills the next run (exit 137).
 - 2026-12-02: glass polish finished. Its final state is in 12008fc: separable Gaussian (CPU/GPU bit-exact), no shadow slab, legibility (1.0 = about 5.2:1 white text), merged shadows, light-backdrop edge, Vulkan shader regenerated. Gaps: big blurs are costly (needs a half-res blur), no milky light-mode tint.
 - 2026-12-02: kit stack pass: visible elevation (two-layer shadow + lift + edge light), TPDF-dithered gradients, antialiased corner borders, mono SVGs in the text colour, avatars, a Paper accent at 4.6:1. Log in KIT-REVIEW.md; renders kit-style.jpg and kit-fx.jpg. Remaining: white on the dark-theme accent is 2.9:1 (a brand decision); the kit's glass still uses a box blur.
+- 2026-12-02: review + fix loop (REVIEW.md): 15 defects fixed: smoky dark glass panel (no overlap, 40pt margins), vector icon atlas ui/icons.zag, a Sound slider, flat Apply button, lighter shadows, 1.25x dock, staging sizes from centre.stage_*_px (blur 24 on the GPU), light appearance via `zagapp light`.
+
+## Next loop (ranked, from REVIEW.md and the kit review)
+1. A faint grey band on the glass bevel (render/glass.zag)
+2. Glass window: needs a half-res blur for cost first
+3. The Apply button is the heaviest element
+4. Toggle colour blend in OKLab
+5. Picking Light should switch the theme live; the light wallpaper and panel edge are weak
+6. Kit: stair-step corners on the fx-gallery glass card; the kit glass still uses a box blur; the tab bar isn't glass

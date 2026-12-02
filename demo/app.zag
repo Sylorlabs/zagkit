@@ -9,6 +9,7 @@
 //     -o /tmp/zagapp
 //   /tmp/zagapp still  /tmp/still.png          # one frame
 //   /tmp/zagapp frames /tmp/frames 0 240 3     # every 3rd frame of an interaction
+//   /tmp/zagapp light  /tmp/light.png           # one frame, light appearance
 
 @import("std:rt")
 @import("../core/math.zag") as m
@@ -75,8 +76,9 @@ fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
 // Staging caps, in pixels: the panel's sample region and its own box. Sized once
 // so a frame never allocates.
 // All are in device pixels, so they grow with the square of the scale.
-fn BG_PX(sc: f64) i32 { return hdr.fb_px(700, sc) * hdr.fb_px(520, sc); }
-fn OUT_PX(sc: f64) i32 { return hdr.fb_px(560, sc) * hdr.fb_px(400, sc); }
+// The panel's caps come from the UI, which knows its own blur and size.
+fn BG_PX(sc: f64) i32 { return appui.stage_bg_px(sc); }
+fn OUT_PX(sc: f64) i32 { return appui.stage_out_px(sc); }
 // The shadow's box. It is clamped to the frame (a shadow outside the framebuffer
 // is discarded anyway), so one frame's worth is its upper bound and the card's
 // shadow — wider than the window it belongs to — fits.
@@ -102,7 +104,9 @@ fn main() i32 {
     let pw: i32 = hdr.fb_px(appui.W(), sc);
     let ph: i32 = hdr.fb_px(appui.H(), sc);
 
+    // "light" renders a still in the light appearance.
     let p: ui.Pal = ui.palette();
+    if (_zag_strcmp(mode, "light")) { p = ui.palette_light(); }
     let ty: tp.Type = tp.type_new(sc);
 
     // The static layer. It is baked after the GPU opens: recorded and resolved by
