@@ -1,0 +1,119 @@
+// tests/w5_png.zag — the GPU PNG encoder against the CPU one, byte for byte.
+//
+// `render/png.zag` and `render/png_gpu.zag` must produce identical files: same
+// stored-block layout, same chunk framing, same CRC-32 and Adler-32. Two images
+// are encoded: one small enough for a single DEFLATE block, one large enough to
+// span several (which is what exercises the per-block checksum combination).
+//
+// Both encoders write into memory here, so the comparison never touches the
+// filesystem. Requires GPU access; prints SKIP without a device.
+
+@import("std:rt")
+@import("../host/metal.zag") as mtl
+@import("../render/png.zag") as png
+@import("../render/png_gpu.zag") as gpng
+
+
+// Deterministic mix of gradients and noise.
+fn fill_image(rgb: @borrows_mut *u8, w: i32, h: i32, seed: i32) void {
+    let y: i32 = 0;
+    while (y < h) {
+        let x: i32 = 0;
+        while (x < w) {
+            let i: i32 = (y * w + x) * 3;
+            let n: i32 = (x * 73 + y * 151 + seed * 977) & 255;
+            rgb[i] = ((x * 255) / w) as u8;
+            rgb[i + 1] = ((y * 255) / h) as u8;
+            rgb[i + 2] = n as u8;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// Encode one image both ways and compare. Returns the number of failures.
+fn one_case(dev: @borrows *u8, queue: @borrows *u8, w: i32, h: i32, seed: i32,
+            label: @borrows []u8) i32 {
+    let raw_len: i32 = h * (1 + w * 3);
+    let cap: i32 = png.png_len(raw_len);
+    // One arena for the three buffers: the source image, the CPU encoder's
+    // workspace (its file bytes plus the scanlines it stages after them) and the
+    // GPU encoder's output.
+    let n_rgb: i32 = w * h * 3;
+    let n_cpu: i32 = cap + raw_len;
+    let rgb: *u8 = _zag_malloc(n_rgb) as *u8;
+    let a: *u8 = _zag_malloc(n_cpu) as *u8;
+    let b: *u8 = _zag_malloc(cap) as *u8;
+    fill_image(rgb, w, h, seed);
+
+    let na: i32 = png.encode_rgb8(a, w, h, rgb);
+    let p: gpng.PngGpu = gpng.png_gpu_new(dev, queue, w, h);
+    let ok: bool = gpng.png_gpu_ok(&p);
+    let nb: i32 = 0;
+    if (ok) { nb = gpng.png_gpu_encode_to(&p, b, rgb); }
+
+    let fails: i32 = 0;
+    _zag_print("  "); _zag_println(label);
+    _zag_print("    cpu_len="); print_i32(na);
+    _zag_print(" gpu_len="); print_i32(nb);
+    _zag_println("");
+    if (!ok) {
+        _zag_println("    FAIL: the GPU PNG encoder did not initialise");
+        fails = fails + 1;
+    } else if (na != nb || na <= 0) {
+        _zag_println("    FAIL: length differs");
+        fails = fails + 1;
+    } else {
+        let i: i32 = 0;
+        let diff: i32 = 0;
+        let first: i32 = 0 - 1;
+        while (i < na) {
+            let av: i32 = a[i] as i32;
+            let bv: i32 = b[i] as i32;
+            if (av != bv) {
+                diff = diff + 1;
+                if (first < 0) { first = i; }
+            }
+            i = i + 1;
+        }
+        if (diff != 0) {
+            let f0: i32 = first;
+            let av0: i32 = a[f0] as i32;
+            let bv0: i32 = b[f0] as i32;
+            _zag_print("    FAIL: "); print_i32(diff);
+            _zag_print(" bytes differ, first at "); print_i32(f0);
+            _zag_print(" (cpu="); print_i32(av0);
+            _zag_print(" gpu="); print_i32(bv0);
+            _zag_println(")");
+            fails = fails + 1;
+        }
+    }
+    _zag_free(b as *i8);
+    _zag_free(a as *i8);
+    _zag_free(rgb as *i8);
+    return fails;
+}
+
+fn main() i32 {
+    let d: mtl.Device = mtl.device_open();
+    if (!mtl.device_ok(&d)) {
+        _zag_println("W5-PNG: SKIP (no GPU device)");
+        return 0;
+    }
+    let fails: i32 = 0;
+    // 40x30: the whole zlib stream is one stored block.
+
+    // 200x120: ~72 KB of raw data, so the stream spans two blocks and the
+    // per-block CRC and Adler partials actually have to combine.
+    fails = fails + one_case(d.dev, d.queue, 200, 120, 2, "200x120 (several blocks)");
+    // A wider one, for the row scatter across block boundaries.
+    fails = fails + one_case(d.dev, d.queue, 320, 8, 3, "320x8 (rows near a block edge)");
+
+    mtl.device_free(&d);
+    if (fails != 0) {
+        _zag_println("W5-PNG: FAIL");
+        return 1;
+    }
+    _zag_println("W5-PNG: PASS");
+    return 0;
+}

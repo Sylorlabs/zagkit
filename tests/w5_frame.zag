@@ -1,0 +1,184 @@
+// tests/w5_frame.zag — the whole frame, GPU against the CPU, pixel for pixel.
+//
+// `render/gpu.zag`'s frame path draws into a linear f32 framebuffer on the GPU
+// and only sends the encoded RGB8 back; the CPU path rasterizes the same
+// primitives in host memory. Both are driven by the *same* scene function here,
+// so the only difference between the two images is where the per-pixel work ran.
+//
+// Every primitive the app uses is in the scene: rounded boxes, circles, vertical
+// and horizontal gradients, capsules, radial and box glows, a glass panel with
+// its shadow, and text from a real system atlas. The comparison is per channel
+// over the whole frame, and it also proves the GPU did the work rather than
+// falling back: the counters below must be non-zero.
+//
+// Tolerance: the CPU uses an approximate sqrt (`core/math.zag`'s `sqrt_fast`)
+// and f64 throughout, the GPU exact intrinsics and f32. Differences are well
+// under one 8-bit code, which is what the threshold allows.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/text.zag") as text
+@import("../render/glass.zag") as glass
+@import("../render/cmds.zag") as cmds
+@import("../render/gpu.zag") as gp
+
+fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+
+// The scene. Called once with the CPU framebuffer and once against a recording
+// target; the primitives decide for themselves which way to draw.
+fn scene(fb: @borrows_mut *hdr.Fb, at: @borrows *text.Atlas,
+         g: @borrows_mut *gp.Gpu) void {
+    draw.vgrad_box(fb, 0.0, 0.0, 400.0, 300.0, 0.0,
+                   m.v3(lin(0.10), lin(0.12), lin(0.20)),
+                   m.v3(lin(0.02), lin(0.03), lin(0.06)), 1.0, 2.0);
+    draw.glow(fb, 90.0, 60.0, 140.0, m.v3(1.0, 0.6, 0.3), 0.30, 2.5);
+    draw.hgrad_box(fb, 30.0, 40.0, 200.0, 90.0, 14.0,
+                   m.v3(lin(0.62), lin(0.36), lin(0.86)),
+                   m.v3(lin(0.20), lin(0.55), lin(0.72)), 0.85);
+    // A second radial glow, this one tighter: two different falloffs.
+    draw.glow(fb, 300.0, 60.0, 60.0, m.v3(lin(0.40), lin(0.90), lin(0.80)), 0.45, 3.0);
+    draw.fill_box(fb, 40.0, 150.0, 120.0, 16.0, 8.0, m.v3(1.0, 1.0, 1.0), 0.30);
+    draw.fill_circle(fb, 230.0, 160.0, 22.0, m.v3(lin(0.95), lin(0.45), lin(0.35)), 0.95);
+    draw.capsule(fb, 60.0, 200.0, 150.0, 240.0, 3.0, m.v3(1.0, 0.85, 0.4), 0.9);
+    let _t: f64 = text.draw(fb, at, 40.0, 120.0, "Zagkit frame", m.v3(1.0, 1.0, 1.0), 0.95);
+    let _t2: f64 = text.draw(fb, at, 250.0, 160.0, "GPU 42%", m.v3(0.9, 0.95, 1.0), 0.7);
+    let gl: glass.Glass = glass.glass_default(120.0, 130.0, 220.0, 130.0);
+    gl.bevel = 22.0;
+    gl.thickness = 26.0;
+    gl.blur = 5.0;
+    gl.tint = m.v3(0.86, 0.94, 1.0);
+    let _used: i32 = gp.panel_fx(g, fb, gl, 0.0, 18.0, 40.0, 0.45, 10.0, 0.30);
+}
+
+fn main() i32 {
+    let w: i32 = 400;
+    let h: i32 = 300;
+    let at: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
+    if (!text.is_ok(&at)) {
+        _zag_println("W5-FRAME: SKIP (no font)");
+        text.atlas_free(&at);
+        return 0;
+    }
+    text.set_slot(&at, 0);
+
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h * 2, w * h, w * h, w * h * 4);
+    if (!gp.is_gpu(&gpu)) {
+        _zag_println("W5-FRAME: SKIP (no GPU)");
+        gp.close(&gpu);
+        text.atlas_free(&at);
+        return 0;
+    }
+
+    // ── the CPU reference ──
+    let cpu: hdr.Fb = hdr.fb_new(w, h);
+    hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
+    scene(&cpu, &at, &gpu);
+
+    // ── the GPU frame ──
+    let fails: i32 = 0;
+    let rec: hdr.Fb = hdr.fb_new(w, h);
+    hdr.fb_clear(&rec, 0.0, 0.0, 0.0);
+    if (gp.fbg_begin(&gpu, w, h) == 0) {
+        _zag_println("  FAIL: no GPU framebuffer");
+        fails = fails + 1;
+    }
+    let aok: i32 = gp.atlas_upload(&gpu, 0, text.atlas_data(&at) as *u8);
+    if (aok == 0 || gp.fbg_upload(&gpu, &rec) == 0) {
+        _zag_println("  FAIL: could not upload the background/atlas");
+        fails = fails + 1;
+    }
+    cmds.reset(&rec);
+    cmds.glyph_reset(&rec);
+    cmds.copy_bg(&rec);
+    hdr.fb_set_record(&rec, 1);
+    scene(&rec, &at, &gpu);
+    hdr.fb_set_record(&rec, 0);
+    let n: i32 = gp.fbg_resolve(&gpu, &rec);
+    if (n == 0) {
+        _zag_println("  FAIL: the command list did not resolve on the GPU");
+        fails = fails + 1;
+    }
+
+    let gf: *u8 = _zag_malloc(w * h * 12) as *u8;
+    gp.fbg_read(&gpu, gf, w * h);
+
+    // ── compare ──
+    let worst: f64 = 0.0;
+    let over: i32 = 0;
+    let y: i32 = 0;
+    while (y < h) {
+        let x: i32 = 0;
+        while (x < w) {
+            let c: m.V3 = hdr.fb_get(&cpu, x, y);
+            let o: i32 = (y * w + x) * 12;
+            let gr: f64 = f32_at(gf, o);
+            let gg2: f64 = f32_at(gf, o + 4);
+            let gb: f64 = f32_at(gf, o + 8);
+            let d: f64 = m.max_d(m.abs_d(gr - c.x),
+                                 m.max_d(m.abs_d(gg2 - c.y), m.abs_d(gb - c.z)));
+            if (d > worst) { worst = d; }
+            if (d > 0.02) { over = over + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    _zag_print("cmds="); print_i32(n);
+    _zag_print(" fills="); print_i32(gp.fills(&gpu));
+    _zag_print(" glyphs="); print_i32(gp.glyph_runs(&gpu));
+    _zag_print(" panels="); print_i32(gp.panels(&gpu));
+    _zag_println("");
+    _zag_print("worst="); _zag_println(_zag_i64_to_str((worst * 10000.0) as i64));
+    _zag_print("pixels_over_tolerance="); _zag_println(_zag_i64_to_str(over as i64));
+
+    if (gp.fills(&gpu) < 6 || gp.glyph_runs(&gpu) < 2 || gp.panels(&gpu) < 1) {
+        _zag_println("  FAIL: the GPU did not draw every primitive kind");
+        fails = fails + 1;
+    }
+    if (worst > 0.02) {
+        _zag_println("  FAIL: the GPU frame differs from the CPU frame");
+        fails = fails + 1;
+    }
+
+    _zag_free(gf as *i8);
+    hdr.fb_free(&rec);
+    hdr.fb_free(&cpu);
+    gp.close(&gpu);
+    text.atlas_free(&at);
+    if (fails != 0) {
+        _zag_println("W5-FRAME: FAIL");
+        return 1;
+    }
+    _zag_println("W5-FRAME: PASS");
+    return 0;
+}
+
+fn le32(mem: @borrows *u8, off: i32) i32 {
+    let b0: i32 = mem[off] as i32;
+    let b1: i32 = mem[off + 1] as i32;
+    let b2: i32 = mem[off + 2] as i32;
+    let b3: i32 = mem[off + 3] as i32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn f32_at(mem: @borrows *u8, off: i32) f64 {
+    let bits: i32 = le32(mem, off);
+    return from_bits(bits);
+}
+
+// Local, because gg.from_f32_bits carries no borrow contract and an owned buffer
+// cannot reach it. Same exact conversion.
+fn from_bits(bits: i32) f64 {
+    let s: i32 = (bits >> 31) & 1;
+    let e: i32 = (bits >> 23) & 255;
+    let mm: i32 = bits & 8388607;
+    let sgn: f64 = 1.0;
+    if (s != 0) { sgn = 0.0 - 1.0; }
+    if (e == 0) {
+        if (mm == 0) { return 0.0; }
+        return sgn * (mm as f64) * m.powi_d(2.0, 0 - 149);
+    }
+    let mant: f64 = 1.0 + (mm as f64) / 8388608.0;
+    return sgn * mant * m.powi_d(2.0, e - 127);
+}

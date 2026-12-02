@@ -138,14 +138,34 @@ fn zlib_stored_write(buf: @borrows_mut *u8, at: i32, src: i32, raw_len: i32) i32
 // Returns 0 on success, -1 on a bad size or a failed write.
 pub fn write_rgb8(path: @borrows []u8, w: i32, h: i32, rgb: @borrows *u8) i32 {
     if (w <= 0 || h <= 0) { return 0 - 1; }
+    let stride: i32 = w * 3;
+    let raw_len: i32 = h * (1 + stride);
+    let z_len: i32 = zlib_stored_len(raw_len);
+    let total: i32 = 57 + z_len;
+    let mem: *u8 = _zag_malloc(total + raw_len) as *u8;
+    let n: i32 = encode_rgb8(mem, w, h, rgb);
+    let rc: i32 = 0 - 1;
+    if (n > 0) { rc = _zag_write_file(path, mem[0..n]); }
+    _zag_free(mem as *i8);
+    if (rc != 0) { return 0 - 1; }
+    return 0;
+}
+
+// Encode into a caller's buffer, which must hold `png_len(raw_len) + raw_len`
+// bytes: the scanlines are staged after the file bytes in the same arena.
+// Returns the file length, or 0 on a bad size.
+// This is the half of `write_rgb8`
+// that does the work; the GPU encoder mirrors it so the two can be compared
+// without touching the filesystem.
+pub fn encode_rgb8(mem: @borrows_mut *u8, w: i32, h: i32, rgb: @borrows *u8) i32 {
+    if (w <= 0 || h <= 0) { return 0; }
 
     let stride: i32 = w * 3;
     let raw_len: i32 = h * (1 + stride);
     let z_len: i32 = zlib_stored_len(raw_len);
     // 8 signature + 25 IHDR + (12 + z_len) IDAT + 12 IEND
-    let total: i32 = 8 + 25 + 12 + z_len + 12;
+    let total: i32 = 57 + z_len;
 
-    let mem: *u8 = _zag_malloc(total + raw_len) as *u8;
     let scan: i32 = total;
 
     let y: i32 = 0;
@@ -184,8 +204,10 @@ pub fn write_rgb8(path: @borrows []u8, w: i32, h: i32, rgb: @borrows *u8) i32 {
     let after_idat: i32 = chunk_seal(mem, after_ihdr, 1, idat_len);
     let after_iend: i32 = chunk_seal(mem, after_idat, 2, 0);
 
-    let rc: i32 = _zag_write_file(path, mem[0..after_iend]);
-    _zag_free(mem as *i8);
-    if (rc != 0) { return 0 - 1; }
-    return 0;
+    return after_iend;
+}
+
+// Bytes `encode_rgb8` writes for a given size.
+pub fn png_len(raw_len: i32) i32 {
+    return 57 + zlib_stored_len(raw_len);
 }

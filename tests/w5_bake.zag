@@ -1,0 +1,183 @@
+// tests/w5_bake.zag — the baked background, GPU against the CPU, pixel for pixel.
+//
+// The wallpaper and the window chrome used to be rasterized on the host once at
+// startup and uploaded. Now the same draws are *recorded* and resolved by the
+// frame executor, and every frame starts from a GPU copy of the result.
+//
+// This fixture bakes the real control-centre background (demo/centre.zag) both
+// ways and compares the images: the CPU's f64 framebuffer against the GPU's
+// linear f32 one, per channel, over the whole frame. It also proves the bake ran
+// on the GPU rather than falling back — `gp.bakes` must be non-zero — and that
+// the copy every frame starts from carries the same pixels.
+//
+// Tolerance is the same as tests/w5_frame.zag's: the CPU uses an approximate
+// sqrt and f64, the GPU exact intrinsics and f32, so the two agree well under one
+// 8-bit code.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/text.zag") as text
+@import("../render/cmds.zag") as cmds
+@import("../render/gpu.zag") as gp
+@import("../ui/kit.zag") as ui
+@import("../demo/centre.zag") as appui
+
+fn main() i32 {
+    let w: i32 = appui.W();
+    let h: i32 = appui.H();
+    let p: ui.Pal = ui.palette();
+    let a_title: text.Atlas = text.atlas_new("SF Pro Display", 26.0);
+    let a_body: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
+    let a_small: text.Atlas = text.atlas_new("SF Pro Text", 12.0);
+    if (!text.is_ok(&a_title) || !text.is_ok(&a_body) || !text.is_ok(&a_small)) {
+        _zag_println("W5-BAKE: SKIP (no font)");
+        text.atlas_free(&a_title);
+        text.atlas_free(&a_body);
+        text.atlas_free(&a_small);
+        return 0;
+    }
+    text.set_slot(&a_title, 0);
+    text.set_slot(&a_body, 1);
+    text.set_slot(&a_small, 2);
+
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), 700 * 520, 560 * 400, w * h, w * h);
+    if (!gp.is_gpu(&gpu)) {
+        _zag_println("W5-BAKE: SKIP (no GPU)");
+        gp.close(&gpu);
+        text.atlas_free(&a_title);
+        text.atlas_free(&a_body);
+        text.atlas_free(&a_small);
+        return 0;
+    }
+
+    // ── the CPU reference: the bake the app used to do on the host ──
+    let cpu: hdr.Fb = hdr.fb_new(w, h);
+    hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
+    appui.wallpaper(&cpu);
+    appui.window_chrome(&cpu, &p, &a_title, &a_body, &a_small);
+
+    // ── the GPU bake ──
+    let fails: i32 = 0;
+    let rec: hdr.Fb = hdr.fb_new(w, h);
+    hdr.fb_clear(&rec, 0.0, 0.0, 0.0);
+    if (gp.fbg_begin(&gpu, w, h) == 0) {
+        _zag_println("  FAIL: no GPU framebuffer");
+        fails = fails + 1;
+    }
+    let a0: i32 = gp.atlas_upload(&gpu, 0, text.atlas_data(&a_title) as *u8);
+    let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
+    let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
+    if (a0 == 0 || a1 == 0 || a2 == 0) {
+        _zag_println("  FAIL: could not upload the text atlases");
+        fails = fails + 1;
+    }
+    cmds.reset(&rec);
+    cmds.glyph_reset(&rec);
+    hdr.fb_set_record(&rec, 1);
+    appui.wallpaper(&rec);
+    appui.window_chrome(&rec, &p, &a_title, &a_body, &a_small);
+    hdr.fb_set_record(&rec, 0);
+    let ncmd: i32 = cmds.count(&rec);
+    if (gp.fbg_bake(&gpu, &rec) == 0) {
+        _zag_println("  FAIL: the background did not bake on the GPU");
+        fails = fails + 1;
+    }
+
+    // Every frame starts from `bg_g` via one copy command, so resolve one and
+    // compare that: it is the image the app actually draws on top of.
+    cmds.reset(&rec);
+    cmds.glyph_reset(&rec);
+    cmds.copy_bg(&rec);
+    if (gp.fbg_resolve(&gpu, &rec) == 0) {
+        _zag_println("  FAIL: the background copy did not resolve");
+        fails = fails + 1;
+    }
+
+    let gf: *u8 = _zag_malloc(w * h * 12) as *u8;
+    gp.fbg_read(&gpu, gf, w * h);
+
+    // ── compare ──
+    let worst: f64 = 0.0;
+    let over: i32 = 0;
+    let y: i32 = 0;
+    while (y < h) {
+        let x: i32 = 0;
+        while (x < w) {
+            let c: m.V3 = hdr.fb_get(&cpu, x, y);
+            let o: i32 = (y * w + x) * 12;
+            let gr: f64 = f32_at(gf, o);
+            let gg2: f64 = f32_at(gf, o + 4);
+            let gb: f64 = f32_at(gf, o + 8);
+            let d: f64 = m.max_d(m.abs_d(gr - c.x),
+                                 m.max_d(m.abs_d(gg2 - c.y), m.abs_d(gb - c.z)));
+            if (d > worst) { worst = d; }
+            if (d > 0.02) { over = over + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    _zag_print("bake_cmds="); print_i32(ncmd);
+    _zag_print(" bakes="); print_i32(gp.bakes(&gpu));
+    _zag_print(" fills="); print_i32(gp.fills(&gpu));
+    _zag_print(" glyphs="); print_i32(gp.glyph_runs(&gpu));
+    _zag_println("");
+    _zag_print("worst="); _zag_println(_zag_i64_to_str((worst * 10000.0) as i64));
+    _zag_print("pixels_over_tolerance="); _zag_println(_zag_i64_to_str(over as i64));
+
+    if (gp.bakes(&gpu) < 1) {
+        _zag_println("  FAIL: the bake did not run on the GPU");
+        fails = fails + 1;
+    }
+    if (ncmd < 8) {
+        _zag_println("  FAIL: the background recorded almost nothing");
+        fails = fails + 1;
+    }
+    if (worst > 0.02) {
+        _zag_println("  FAIL: the GPU bake differs from the CPU bake");
+        fails = fails + 1;
+    }
+
+    _zag_free(gf as *i8);
+    hdr.fb_free(&rec);
+    hdr.fb_free(&cpu);
+    gp.close(&gpu);
+    text.atlas_free(&a_title);
+    text.atlas_free(&a_body);
+    text.atlas_free(&a_small);
+    if (fails != 0) {
+        _zag_println("W5-BAKE: FAIL");
+        return 1;
+    }
+    _zag_println("W5-BAKE: PASS");
+    return 0;
+}
+
+fn le32(mem: @borrows *u8, off: i32) i32 {
+    let b0: i32 = mem[off] as i32;
+    let b1: i32 = mem[off + 1] as i32;
+    let b2: i32 = mem[off + 2] as i32;
+    let b3: i32 = mem[off + 3] as i32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn f32_at(mem: @borrows *u8, off: i32) f64 {
+    let bits: i32 = le32(mem, off);
+    return from_bits(bits);
+}
+
+// Local, for the reason tests/w5_frame.zag keeps its own: gg.from_f32_bits
+// carries no borrow contract and an owned buffer cannot reach it.
+fn from_bits(bits: i32) f64 {
+    let s: i32 = (bits >> 31) & 1;
+    let e: i32 = (bits >> 23) & 255;
+    let mm: i32 = bits & 8388607;
+    let sgn: f64 = 1.0;
+    if (s != 0) { sgn = 0.0 - 1.0; }
+    if (e == 0) {
+        if (mm == 0) { return 0.0; }
+        return sgn * (mm as f64) * m.powi_d(2.0, 0 - 149);
+    }
+    let mant: f64 = 1.0 + (mm as f64) / 8388608.0;
+    return sgn * mant * m.powi_d(2.0, e - 127);
+}

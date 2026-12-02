@@ -118,6 +118,21 @@ kernel void copy_px(device const float *src [[buffer(0)]],
     dst[i + 2] = src[i + 2];
 }
 
+// Zero the framebuffer. A baked background starts from nothing on both paths —
+// the CPU reference starts from a cleared f64 framebuffer — so this is what makes
+// the two comparable, and what a frame that does not copy `bg_g` needs.
+kernel void clear_px(device float *fb [[buffer(0)]],
+                     constant Geo &g [[buffer(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x);
+    int y = int(gid.y);
+    if (x >= int(g.w) || y >= int(g.h)) return;
+    int i = (y * int(g.w) + x) * 3;
+    fb[i] = 0.0f;
+    fb[i + 1] = 0.0f;
+    fb[i + 2] = 0.0f;
+}
+
 // Copy a framebuffer region into a flat 3-lane buffer: the backdrop the material
 // samples. Replaces `hdr.fb_snap` plus the host upload.
 struct Snap {
@@ -393,6 +408,26 @@ struct EG {
 // Tone map and sRGB-encode the GPU framebuffer straight to RGB8. This is the
 // GPU-side twin of render/metal/encode.metal, which reads the f64 host buffer;
 // this one reads the f32 framebuffer where it already lives.
+// The same encode, straight to the RGBA8 a bitmap context wants. The window host
+// used to expand RGB to RGBA pixel by pixel before presenting — 792k iterations a
+// frame — and this is the kernel that took that over.
+kernel void encode_fbg_rgba(device const float *fb [[buffer(0)]],
+                            device uchar *dst [[buffer(1)]],
+                            constant EG &e [[buffer(2)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    int x = int(gid.x);
+    int y = int(gid.y);
+    if (x >= int(e.w) || y >= int(e.h)) return;
+    int i = y * int(e.w) + x;
+    int s = i * 3;
+    float3 m = tonemap(float3(fb[s], fb[s + 1], fb[s + 2]));
+    int o = i * 4;
+    dst[o] = uchar(uint(clamp(srgb(m.x) * 255.0f + 0.5f, 0.0f, 255.0f)));
+    dst[o + 1] = uchar(uint(clamp(srgb(m.y) * 255.0f + 0.5f, 0.0f, 255.0f)));
+    dst[o + 2] = uchar(uint(clamp(srgb(m.z) * 255.0f + 0.5f, 0.0f, 255.0f)));
+    dst[o + 3] = 255u;
+}
+
 kernel void encode_fbg(device const float *fb [[buffer(0)]],
                        device uchar *dst [[buffer(1)]],
                        constant EG &e [[buffer(2)]],

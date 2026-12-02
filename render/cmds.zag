@@ -36,20 +36,23 @@ pub fn cmd_bytes() i32 { return hdr.rec_bytes(); }
 //
 // Must match the `kind` switch in render/metal/compose.metal.
 
-pub fn k_copy_bg() i32 { return 1; }
-pub fn k_glass() i32 { return 2; }
-pub fn k_box() i32 { return 3; }
-pub fn k_circle() i32 { return 4; }
-pub fn k_vgrad() i32 { return 5; }
-pub fn k_hgrad() i32 { return 6; }
-pub fn k_capsule() i32 { return 7; }
-pub fn k_glow() i32 { return 8; }
-pub fn k_glow_box() i32 { return 9; }
-pub fn k_rings() i32 { return 10; }
-pub fn k_bands() i32 { return 11; }
-pub fn k_grain() i32 { return 12; }
-pub fn k_glyph() i32 { return 13; }
-pub fn k_shadow() i32 { return 14; }
+// The fill kinds are the kernel's `kind` values verbatim (0-9), because the
+// command's own lanes are the kernel's struct. The whole-frame commands are far
+// above that range so the executor's dispatch on kind stays readable.
+pub fn k_box() i32 { return 0; }
+pub fn k_circle() i32 { return 1; }
+pub fn k_vgrad() i32 { return 2; }
+pub fn k_hgrad() i32 { return 3; }
+pub fn k_capsule() i32 { return 4; }
+pub fn k_glow() i32 { return 5; }
+pub fn k_glow_box() i32 { return 6; }
+pub fn k_rings() i32 { return 7; }
+pub fn k_bands() i32 { return 8; }
+pub fn k_grain() i32 { return 9; }
+pub fn k_copy_bg() i32 { return 100; }
+pub fn k_glass() i32 { return 101; }
+pub fn k_glyph() i32 { return 102; }
+pub fn k_shadow() i32 { return 103; }
 
 // ── buffer access ─────────────────────────────────────────────────────────
 
@@ -111,21 +114,35 @@ pub fn copy_bg(fb: @borrows_mut *hdr.Fb) void {
     let _i: i32 = record(fb, k_copy_bg());
 }
 
+// ONE lane layout for every fill kind, matching `struct F` in
+// render/metal/compose.metal:
+//
+//   1 x   2 y   3 w   4 h   5 r
+//   6..8  colour 0      9..11 colour 1
+//   12 alpha / gain     13 p0        14 p1
+//
+// Per-kind meaning of the geometry:
+//   box, vgrad, hgrad, glow_box — x, y, top-left and w, h
+//   circle, rings, glow         — x, y = centre, r = radius
+//   capsule                     — (x, y) and (w, h) are the endpoints
+// Keeping one shape is what lets the executor pass a command through without
+// re-packing it, which is where the two sides drifted before.
+
 pub fn box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
            c: m.V3, a: f64) void {
     let i: i32 = record(fb, k_box());
     put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
     put(fb, i, 5, r);
     put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
-    put(fb, i, 9, a);
+    put(fb, i, 12, a);
 }
 
 pub fn circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
               c: m.V3, a: f64) void {
     let i: i32 = record(fb, k_circle());
-    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 3, r);
+    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 5, r);
     put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
-    put(fb, i, 9, a);
+    put(fb, i, 12, a);
 }
 
 pub fn vgrad(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
@@ -154,15 +171,15 @@ pub fn capsule(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, bx: f64, by: f64,
     put(fb, i, 1, ax); put(fb, i, 2, ay); put(fb, i, 3, bx); put(fb, i, 4, by);
     put(fb, i, 5, r);
     put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
-    put(fb, i, 9, a);
+    put(fb, i, 12, a);
 }
 
 pub fn glow(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64, c: m.V3,
             gain: f64, falloff: f64) void {
     let i: i32 = record(fb, k_glow());
-    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 3, r);
+    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 5, r);
     put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
-    put(fb, i, 9, gain); put(fb, i, 10, falloff);
+    put(fb, i, 12, gain); put(fb, i, 13, falloff);
 }
 
 pub fn glow_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
@@ -171,12 +188,12 @@ pub fn glow_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64
     put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
     put(fb, i, 5, r);
     put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
-    put(fb, i, 9, strength); put(fb, i, 10, reach);
+    put(fb, i, 12, strength); put(fb, i, 13, reach);
 }
 
 pub fn rings(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, rmax: f64) void {
     let i: i32 = record(fb, k_rings());
-    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 3, rmax);
+    put(fb, i, 1, cx); put(fb, i, 2, cy); put(fb, i, 5, rmax);
 }
 
 pub fn bands(fb: @borrows_mut *hdr.Fb) void {
@@ -198,9 +215,17 @@ pub fn glyph_run(fb: @borrows_mut *hdr.Fb, offset: i32, n: i32,
     put(fb, i, 8, a);
 }
 
-pub fn glass_cmd(fb: @borrows_mut *hdr.Fb, gl: glass.Glass, shadow_on: i32,
-                 dx: f64, dy: f64, amb_r: f64, amb_a: f64,
-                 con_r: f64, con_a: f64) void {
+// The Glass and the shadow numbers arrive in POINTS; the record holds device
+// pixels (hdr.fb_scale), the same conversion glass.paint/shadow make on the CPU.
+pub fn glass_cmd(fb: @borrows_mut *hdr.Fb, gl0: glass.Glass, shadow_on: i32,
+                 dx0: f64, dy0: f64, amb_r0: f64, amb_a: f64,
+                 con_r0: f64, con_a: f64) void {
+    let sc: f64 = hdr.fb_scale(fb);
+    let gl: glass.Glass = glass.glass_scale(gl0, sc);
+    let dx: f64 = dx0 * sc;
+    let dy: f64 = dy0 * sc;
+    let amb_r: f64 = amb_r0 * sc;
+    let con_r: f64 = con_r0 * sc;
     let i: i32 = record(fb, k_glass());
     put(fb, i, 1, gl.x); put(fb, i, 2, gl.y); put(fb, i, 3, gl.w); put(fb, i, 4, gl.h);
     put(fb, i, 5, gl.expn); put(fb, i, 6, gl.bevel); put(fb, i, 7, gl.thickness);
@@ -210,25 +235,50 @@ pub fn glass_cmd(fb: @borrows_mut *hdr.Fb, gl: glass.Glass, shadow_on: i32,
     put(fb, i, 17, gl.frost);
     put(fb, i, 18, gl.lx); put(fb, i, 19, gl.ly); put(fb, i, 20, gl.lz);
     put(fb, i, 21, gl.spec); put(fb, i, 22, gl.rough); put(fb, i, 23, gl.refl);
-    put(fb, i, 24, gl.fx); put(fb, i, 25, gl.fy); put(fb, i, 26, gl.fz);
+    // W6 (render/glass.zag owns the layout): the fill-light direction lanes
+    // carry vibrancy and the packed adapt/glow pair (the fill direction is
+    // always the default); 41-43 carry the pointer light and the smooth union,
+    // with the union's rectangles in lanes 5/17/26/43 (expn and frost are
+    // unused by a union).
+    put(fb, i, 24, gl.vib);
+    put(fb, i, 25, glass.pack2(gl.adapt * 256.0, gl.glow * 256.0));
+    put(fb, i, 26, 0.0);
+    put(fb, i, 41, glass.pack2(gl.mx, gl.my));
+    put(fb, i, 42, glass.pack2(gl.pglow * 256.0, gl.uk));
+    put(fb, i, 43, 0.0);
+    if (gl.uk > 0.0) {
+        put(fb, i, 5, glass.pack2(gl.bx, gl.by));
+        put(fb, i, 17, glass.pack2(gl.bw, gl.bh));
+        put(fb, i, 26, glass.pack2(gl.ax, gl.ay));
+        put(fb, i, 43, glass.pack2(gl.aw, gl.ah));
+    }
     put(fb, i, 27, gl.fill); put(fb, i, 28, gl.rim); put(fb, i, 29, gl.rim_w);
     put(fb, i, 30, gl.sheen); put(fb, i, 31, gl.inner_ao); put(fb, i, 32, gl.edge_dark);
     put(fb, i, 33, shadow_on as f64);
     put(fb, i, 34, dx); put(fb, i, 35, dy);
     put(fb, i, 36, amb_r); put(fb, i, 37, amb_a);
     put(fb, i, 38, con_r); put(fb, i, 39, con_a);
+    // The outline: an absolute corner radius, or the superellipse when it is 0.
+    put(fb, i, 40, gl.radius);
 }
 
 // A shadow with no panel: `glass.shadow` on its own.
-pub fn shadow_cmd(fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
-                  dx: f64, dy: f64, amb_r: f64, amb_a: f64,
-                  con_r: f64, con_a: f64) void {
+pub fn shadow_cmd(fb: @borrows_mut *hdr.Fb, gl0: glass.Glass,
+                  dx0: f64, dy0: f64, amb_r0: f64, amb_a: f64,
+                  con_r0: f64, con_a: f64) void {
+    let sc: f64 = hdr.fb_scale(fb);
+    let gl: glass.Glass = glass.glass_scale(gl0, sc);
+    let dx: f64 = dx0 * sc;
+    let dy: f64 = dy0 * sc;
+    let amb_r: f64 = amb_r0 * sc;
+    let con_r: f64 = con_r0 * sc;
     let i: i32 = record(fb, k_shadow());
     put(fb, i, 1, gl.x); put(fb, i, 2, gl.y); put(fb, i, 3, gl.w); put(fb, i, 4, gl.h);
     put(fb, i, 5, gl.expn);
     put(fb, i, 6, dx); put(fb, i, 7, dy);
     put(fb, i, 8, amb_r); put(fb, i, 9, amb_a);
     put(fb, i, 10, con_r); put(fb, i, 11, con_a);
+    put(fb, i, 12, gl.radius);
 }
 
 // Rebuild the Glass a `glass_cmd` described.
@@ -245,10 +295,28 @@ pub fn glass_from(fb: @borrows_mut *hdr.Fb, i: i32) glass.Glass {
     gl.lx = lane_at(fb, i, 18); gl.ly = lane_at(fb, i, 19); gl.lz = lane_at(fb, i, 20);
     gl.spec = lane_at(fb, i, 21); gl.rough = lane_at(fb, i, 22);
     gl.refl = lane_at(fb, i, 23);
-    gl.fx = lane_at(fb, i, 24); gl.fy = lane_at(fb, i, 25); gl.fz = lane_at(fb, i, 26);
+    gl.vib = lane_at(fb, i, 24);
+    let ag: f64 = lane_at(fb, i, 25);
+    gl.adapt = glass.unpack_hi(ag) / 256.0; gl.glow = glass.unpack_lo(ag) / 256.0;
+    let pm: f64 = lane_at(fb, i, 41);
+    gl.mx = glass.unpack_hi(pm); gl.my = glass.unpack_lo(pm);
+    let pk: f64 = lane_at(fb, i, 42);
+    gl.pglow = glass.unpack_hi(pk) / 256.0; gl.uk = glass.unpack_lo(pk);
+    if (gl.uk > 0.0) {
+        let l5: f64 = lane_at(fb, i, 5);
+        let l17: f64 = lane_at(fb, i, 17);
+        let l26: f64 = lane_at(fb, i, 26);
+        let l43: f64 = lane_at(fb, i, 43);
+        gl.bx = glass.unpack_hi(l5); gl.by = glass.unpack_lo(l5);
+        gl.bw = glass.unpack_hi(l17); gl.bh = glass.unpack_lo(l17);
+        gl.ax = glass.unpack_hi(l26); gl.ay = glass.unpack_lo(l26);
+        gl.aw = glass.unpack_hi(l43); gl.ah = glass.unpack_lo(l43);
+        gl.expn = 4.5; gl.frost = 0.0;
+    }
     gl.fill = lane_at(fb, i, 27); gl.rim = lane_at(fb, i, 28);
     gl.rim_w = lane_at(fb, i, 29); gl.sheen = lane_at(fb, i, 30);
     gl.inner_ao = lane_at(fb, i, 31); gl.edge_dark = lane_at(fb, i, 32);
+    gl.radius = lane_at(fb, i, 40);
     return gl;
 }
 

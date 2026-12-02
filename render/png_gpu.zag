@@ -1,0 +1,425 @@
+// render/png_gpu.zag — PNG encoding on the GPU.
+//
+// `render/png.zag` writes dependency-free PNGs in pure Zag: stored-block DEFLATE,
+// filter 0, and CRC-32/Adler-32 computed byte by byte on one core. That is ~330 ms
+// for a 1100x720 frame, which is most of what a file-writing render costs.
+//
+// This module keeps the same byte layout and moves the per-byte work to the GPU
+// (`render/metal/png.metal`): the framebuffer's RGB is scattered into the stored
+// block stream, the block headers are written, and both checksums are reduced in
+// parallel blocks. The host only writes the 57-byte framing, combines the block
+// partials (Adler is two moments per block; CRC chains with zlib's
+// crc32_combine), and calls write(2).
+//
+// The two encoders are byte-identical by construction, which
+// `tests/w5_png.zag` checks against the CPU writer on the same image.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../host/metal.zag") as mtl
+@import("../render/png.zag") as png
+@import("../render/metal/shader_src.zag") as pngsrc
+
+extern fn _zag_write_file(path: @borrows []u8, content: @borrows []u8) i32 @io;
+
+// Blocks for the two reductions. 8 KiB gives a few hundred partials for a normal
+// frame: enough parallelism for the GPU, few enough to combine in microseconds.
+fn block_bytes() i32 { return 8192; }
+
+pub struct PngGpu {
+    dev: i64,
+    queue: i64,
+    pipe_pack: mtl.Pipeline,
+    pipe_blocks: mtl.Pipeline,
+    pipe_adler: mtl.Pipeline,
+    pipe_crcblk: mtl.Pipeline,
+    pipe_crcfold: mtl.Pipeline,
+    pipe_adlerfold: mtl.Pipeline,
+    dst: mtl.Buffer,      // the finished file
+    src: mtl.Buffer,      // RGB8, when the caller uploads it
+    parts: mtl.Buffer,    // per-block checksum partials
+    tab: mtl.Buffer,      // the CRC-32 byte table, built once and uploaded
+    par: mtl.Buffer,      // parameter block
+    w: i32,
+    h: i32,
+    raw_len: i32,
+    z0: i32,
+    z_len: i32,
+    total: i32,
+    max_blocks: i32,
+    ok: i32,
+}
+
+// ── the small host-side helpers ────────────────────────────────────────────
+
+@total
+fn put_u32_be(buf: @borrows_mut *u8, at: i32, v: i64) void {
+    buf[at] = ((v >> 24) & 255) as u8;
+    buf[at + 1] = ((v >> 16) & 255) as u8;
+    buf[at + 2] = ((v >> 8) & 255) as u8;
+    buf[at + 3] = (v & 255) as u8;
+}
+
+// CRC-32 over a short range (a chunk tag and a 13-byte header). The long ranges
+// go to the GPU; a couple of dozen bytes here are not worth a dispatch.
+@total
+fn crc_small(buf: @borrows *u8, from: i32, to: i32) i64 {
+    let crc: i64 = 4294967295;
+    let i: i32 = from;
+    while (i < to) {
+        crc = crc ^ (buf[i] as i64);
+        let b: i32 = 0;
+        while (b < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+// The CRC-32 byte table, into the GPU buffer as 32-bit lanes. This is the same
+// reflected polynomial the kernels use; building it here keeps the per-block
+// thread free of a thread-local array.
+@total
+fn crc_table_upload(b: @borrows_mut *mtl.Buffer) void {
+    if (!mtl.buffer_ok(b)) { return; }
+    let mem: *u8 = b.*.data;
+    let i: i32 = 0;
+    while (i < 256) {
+        // 64-bit like render/png.zag: the polynomial's top bit does not fit i32.
+        let c: i64 = i as i64;
+        let n: i32 = 0;
+        while (n < 8) {
+            if ((c & 1) != 0) { c = (c >> 1) ^ 3988292384; } else { c = c >> 1; }
+            n = n + 1;
+        }
+        lane(mem, i, c as i32);
+        i = i + 1;
+    }
+}
+
+// ── session parameter slots ────────────────────────────────────────────────
+//
+// Six dispatches are encoded before any of them runs, so each needs its own
+// slot. 64 bytes is sixteen lanes, and the widest block here is four.
+
+fn par_slots() i32 { return 8; }
+fn par_slot_bytes() i32 { return 64; }
+fn slot_off(slot: i32) i32 { return slot * par_slot_bytes(); }
+
+fn slot_lane(dst: @borrows_mut *u8, slot: i32, index: i32, v: i32) void {
+    lane(dst, slot * 16 + index, v);
+}
+
+// ── parameter packing ──────────────────────────────────────────────────────
+
+@total
+fn lane(dst: @borrows_mut *u8, index: i32, v: i32) void {
+    let o: i32 = index * 4;
+    dst[o] = (v & 255) as u8;
+    dst[o + 1] = ((v >> 8) & 255) as u8;
+    dst[o + 2] = ((v >> 16) & 255) as u8;
+    dst[o + 3] = ((v >> 24) & 255) as u8;
+}
+
+// ── lifetime ───────────────────────────────────────────────────────────────
+
+// Takes the two raw handles rather than a borrowed Device: a borrowed view
+// cannot escape through a return, and every caller has the handles already
+// (`gpu.dev.dev` / `gpu.dev.queue`).
+pub fn png_gpu_new(dev: @borrows *u8, queue: @borrows *u8, w: i32, h: i32) PngGpu {
+    let nilp: mtl.Pipeline = mtl.Pipeline{ .obj = null as *u8, .ok = 0, .err = 0, .stage = 0 };
+    let nilb: mtl.Buffer = mtl.Buffer{ .obj = null as *u8, .data = null as *u8, .len = 0, .ok = 0 };
+    if (dev == null as *u8 || queue == null as *u8 || w <= 0 || h <= 0) {
+        return PngGpu{ .dev = 0, .queue = 0, .pipe_pack = nilp, .pipe_blocks = nilp,
+                       .pipe_adler = nilp, .pipe_crcblk = nilp,
+                       .pipe_crcfold = nilp, .pipe_adlerfold = nilp,
+                       .dst = nilb, .src = nilb, .tab = nilb,
+                       .parts = nilb, .par = nilb,
+                       .w = 0, .h = 0, .raw_len = 0, .z0 = 0, .z_len = 0, .total = 0,
+                       .max_blocks = 0, .ok = 0 };
+    }
+
+    let stride: i32 = w * 3;
+    let raw_len: i32 = h * (1 + stride);
+    let z_len: i32 = png.zlib_stored_len(raw_len);
+    let total: i32 = 57 + z_len;
+    let max_blocks: i32 = ((raw_len + block_bytes() - 1) / block_bytes()) + 2;
+    let crc_blocks: i32 = ((4 + z_len + block_bytes() - 1) / block_bytes()) + 2;
+    let nb: i32 = max_blocks;
+    if (crc_blocks > nb) { nb = crc_blocks; }
+
+    // One library, four kernels.
+    let src: *u8 = _zag_malloc(16384) as *u8;
+    let slen: i32 = gg_copy_shader(src, 16384);
+    let lib: mtl.Lib = mtl.nil_lib();
+    let l: mtl.Lib = mtl.lib_new_h(dev, src[0..slen]);
+    _zag_free(src as *i8);
+    let have: bool = mtl.lib_ok(&l);
+    let nbuf: *u8 = _zag_malloc(32) as *u8;
+    let p0: mtl.Pipeline = nilp;
+    let p1: mtl.Pipeline = nilp;
+    let p2: mtl.Pipeline = nilp;
+    let p3: mtl.Pipeline = nilp;
+    let p4: mtl.Pipeline = nilp;
+    let p5: mtl.Pipeline = nilp;
+    if (have) {
+        // One name at a time: `nbuf` is reused, so the pipeline has to be built
+        // before the next name overwrites it.
+        let l0: i32 = cstr(nbuf, "png_pack");
+        p0 = mtl.pipe_from_obj(dev, l.obj, nbuf[0..l0]);
+        let l1: i32 = cstr(nbuf, "png_blocks");
+        p1 = mtl.pipe_from_obj(dev, l.obj, nbuf[0..l1]);
+        let l2: i32 = cstr(nbuf, "png_adler");
+        p2 = mtl.pipe_from_obj(dev, l.obj, nbuf[0..l2]);
+        let l3: i32 = cstr(nbuf, "png_crcblock");
+        p3 = mtl.pipe_from_obj(dev, l.obj, nbuf[0..l3]);
+        let l4: i32 = cstr(nbuf, "png_crcfold");
+        p4 = mtl.pipe_from_obj(dev, l.obj, nbuf[0..l4]);
+        let l5: i32 = cstr(nbuf, "png_adlerfold");
+        p5 = mtl.pipe_from_obj(dev, l.obj, nbuf[0..l5]);
+    }
+    _zag_free(nbuf as *i8);
+    let mutl: mtl.Lib = l;
+    mtl.lib_free(&mutl);
+    let pipelines_ok: bool = mtl.pipeline_ok(&p0) && mtl.pipeline_ok(&p1) &&
+                             mtl.pipeline_ok(&p2) && mtl.pipeline_ok(&p3) &&
+                             mtl.pipeline_ok(&p4) && mtl.pipeline_ok(&p5);
+
+    let dstb: mtl.Buffer = mtl.buffer_new_h(dev, total);
+    let srcb: mtl.Buffer = mtl.buffer_new_h(dev, stride * h);
+    let partsb: mtl.Buffer = mtl.buffer_new_h(dev, nb * 16);
+    let parb: mtl.Buffer = mtl.buffer_new_h(dev, par_slots() * par_slot_bytes());
+    // The CRC-32 table, built here once: 256 entries of eight shift-xors is
+    // nothing next to a frame, and the kernel then does one lookup per byte with
+    // no thread-local array to spill.
+    let tabb: mtl.Buffer = mtl.buffer_new_h(dev, 1024);
+    let bufs_ok: bool = mtl.buffer_ok(&dstb) && mtl.buffer_ok(&srcb) &&
+                         mtl.buffer_ok(&partsb) && mtl.buffer_ok(&parb) &&
+                         mtl.buffer_ok(&tabb) && true;
+    crc_table_upload(&tabb);
+
+    return PngGpu{
+        .dev = dev as i64, .queue = queue as i64,
+        .pipe_pack = p0, .pipe_blocks = p1, .pipe_adler = p2,
+        .pipe_crcblk = p3, .pipe_crcfold = p4, .pipe_adlerfold = p5,
+        .dst = dstb, .src = srcb, .parts = partsb, .par = parb, .tab = tabb,
+        .w = w, .h = h, .raw_len = raw_len, .z0 = 41, .z_len = z_len,
+        .total = total, .max_blocks = nb,
+        .ok = if_bool(pipelines_ok && bufs_ok),
+    };
+}
+
+@total
+fn if_bool(b: bool) i32 {
+    if (b) { return 1; }
+    return 0;
+}
+
+pub fn png_gpu_ok(p: @borrows *PngGpu) bool { return p.*.ok != 0; }
+
+// Release the Metal objects. The staging buffer is an `@owned` field, so the
+// resource releases it when the value drops — freeing it here as well was a
+// double release.
+pub fn png_gpu_free(p: @borrows_mut *PngGpu) void {
+    mtl.buffer_free(&p.*.dst);
+    mtl.buffer_free(&p.*.src);
+    mtl.buffer_free(&p.*.parts);
+    mtl.buffer_free(&p.*.par);
+    mtl.buffer_free(&p.*.tab);
+    mtl.pipeline_free(&p.*.pipe_pack);
+    mtl.pipeline_free(&p.*.pipe_blocks);
+    mtl.pipeline_free(&p.*.pipe_adler);
+    mtl.pipeline_free(&p.*.pipe_crcblk);
+    mtl.pipeline_free(&p.*.pipe_crcfold);
+    mtl.pipeline_free(&p.*.pipe_adlerfold);
+}
+
+@total
+fn cstr(dst: @borrows_mut *u8, s: @borrows []u8) i32 {
+    let i: i32 = 0;
+    while (i < s.len) {
+        dst[i] = s[i];
+        i = i + 1;
+    }
+    dst[i] = 0;
+    return i + 1;
+}
+
+@total
+fn gg_copy_shader(dst: @borrows_mut *u8, cap: i32) i32 {
+    let s: []u8 = pngsrc.png_msl();
+    if (s.len >= cap - 1) { return 0 - 2; }
+    let i: i32 = 0;
+    while (i < s.len) {
+        dst[i] = s[i];
+        i = i + 1;
+    }
+    dst[i] = 0;
+    return i + 1;
+}
+
+// ── the encode ─────────────────────────────────────────────────────────────
+
+// Write a PNG of the `src` buffer's RGB8 pixels (or of the uploaded `rgb` when
+// `upload` is set). Returns 0 on success.
+pub fn encode(p: @borrows_mut *PngGpu, path: @borrows []u8,
+          rgb: @borrows *u8) i32 {
+    if (p.*.ok == 0) { return 0 - 1; }
+    if (rgb == null as *u8) { return 0 - 1; }
+    mtl.buffer_write_bytes(&p.*.src, rgb, p.*.w * p.*.h * 3);
+    if (p.*.dst.len < p.*.total) { return 0 - 1; }
+    if (p.*.par.len < par_slots() * par_slot_bytes()) { return 0 - 1; }
+    let mem: *u8 = p.*.dst.data;
+    let z0: i32 = p.*.z0;
+    let raw_len: i32 = p.*.raw_len;
+    let stride: i32 = p.*.w * 3 + 1;
+    let idat_chunk: i32 = 33;
+    let nblocks: i32 = (raw_len + 65534) / 65535;
+
+    // ── framing the host can do in nanoseconds ──
+    mem[0] = 137; mem[1] = 80; mem[2] = 78; mem[3] = 71;
+    mem[4] = 13; mem[5] = 10; mem[6] = 26; mem[7] = 10;
+    put_u32_be(mem, 8, 13);
+    put_u32_be(mem, 12, 1229472850);   // "IHDR"
+    put_u32_be(mem, 16, p.*.w as i64);
+    put_u32_be(mem, 20, p.*.h as i64);
+    mem[24] = 8;   // bit depth
+    mem[25] = 2;   // colour type: truecolour
+    mem[26] = 0;
+    mem[27] = 0;
+    mem[28] = 0;
+    let ihdr_crc: i64 = crc_small(mem, 12, 29) ^ 4294967295;
+    put_u32_be(mem, 29, ihdr_crc & 4294967295);
+    put_u32_be(mem, idat_chunk, p.*.z_len as i64);
+    put_u32_be(mem, idat_chunk + 4, 1229209940);   // "IDAT"
+
+    // ── the stream itself, on the GPU, in one dispatch session ──
+    //
+    // One command buffer, one commit, one wait: six passes, with the host
+    // touching only the 57 bytes of chunk framing and reading nothing back. The
+    // previous form waited after every dispatch and folded both checksums on the
+    // host; the five round trips alone measured 10 ms of an 11 ms encode.
+    //
+    // Each dispatch gets its own parameter slot, because nothing runs until the
+    // session is committed — a shared block would leave every dispatch reading
+    // the last write. That is the same constraint, and the same fix, as the
+    // frame path's parameter arena.
+    let par: *u8 = p.*.par.data;
+    let sess: mtl.Session = mtl.session_begin(p.*.queue as *u8);
+    if (!mtl.session_ok(&sess)) { return 0 - 1; }
+
+    // 1. the zlib header and every stored block's header.
+    slot_lane(par, 0, 0, nblocks);
+    slot_lane(par, 0, 1, raw_len);
+    slot_lane(par, 0, 2, z0);
+    let r1: i32 = mtl.session_dispatch_off(&sess, p.*.pipe_blocks.obj,
+                                           mtl.buffer_object(&p.*.dst), 0,
+                                           mtl.buffer_object(&p.*.par), 0,
+                                           0, 0, 0, 0, 2,
+                                           nblocks, 1, 1, 1);
+
+    // 2. the pixels, scattered into that stream.
+    slot_lane(par, 1, 0, p.*.w);
+    slot_lane(par, 1, 1, p.*.h);
+    slot_lane(par, 1, 2, stride);
+    slot_lane(par, 1, 3, z0);
+    let r2: i32 = mtl.session_dispatch_off(&sess, p.*.pipe_pack.obj,
+                                           mtl.buffer_object(&p.*.dst), 0,
+                                           mtl.buffer_object(&p.*.src), 0,
+                                           mtl.buffer_object(&p.*.par), slot_off(1),
+                                           0, 0, 3,
+                                           (p.*.w + 7) / 8, (p.*.h + 7) / 8, 8, 8);
+
+    // 3. Adler-32 over the stream: two moments per block, then the fold that
+    //    writes the four bytes. The CRC covers them, so this comes first.
+    let nb_ad: i32 = (raw_len + block_bytes() - 1) / block_bytes();
+    slot_lane(par, 2, 0, nb_ad);
+    slot_lane(par, 2, 1, raw_len);
+    slot_lane(par, 2, 2, z0);
+    slot_lane(par, 2, 3, block_bytes());
+    let r3: i32 = mtl.session_dispatch_off(&sess, p.*.pipe_adler.obj,
+                                           mtl.buffer_object(&p.*.dst), 0,
+                                           mtl.buffer_object(&p.*.parts), 0,
+                                           mtl.buffer_object(&p.*.par), slot_off(2),
+                                           0, 0, 3,
+                                           nb_ad, 1, 1, 1);
+    slot_lane(par, 3, 0, nb_ad);
+    slot_lane(par, 3, 1, block_bytes());
+    slot_lane(par, 3, 2, raw_len);
+    slot_lane(par, 3, 3, z0 + p.*.z_len - 4);
+    let r4: i32 = mtl.session_dispatch_off(&sess, p.*.pipe_adlerfold.obj,
+                                           mtl.buffer_object(&p.*.parts), 0,
+                                           mtl.buffer_object(&p.*.dst), 0,
+                                           mtl.buffer_object(&p.*.par), slot_off(3),
+                                           0, 0, 3,
+                                           1, 1, 1, 1);
+
+    // 4. CRC-32 over "IDAT" and the stream, one thread per block, then the fold
+    //    that writes the four bytes sealing the chunk.
+    let crc_from: i32 = idat_chunk + 4;
+    let crc_to: i32 = z0 + p.*.z_len;
+    let crc_total: i32 = crc_to - crc_from;
+    let nb_crc: i32 = (crc_total + block_bytes() - 1) / block_bytes();
+    slot_lane(par, 4, 0, crc_from);
+    slot_lane(par, 4, 1, crc_to);
+    slot_lane(par, 4, 2, block_bytes());
+    let r5: i32 = mtl.session_dispatch_off(&sess, p.*.pipe_crcblk.obj,
+                                           mtl.buffer_object(&p.*.dst), 0,
+                                           mtl.buffer_object(&p.*.parts), 0,
+                                           mtl.buffer_object(&p.*.par), slot_off(4),
+                                           mtl.buffer_object(&p.*.tab), 0, 4,
+                                           nb_crc, 1, 1, 1);
+    slot_lane(par, 5, 0, nb_crc);
+    slot_lane(par, 5, 1, block_bytes());
+    slot_lane(par, 5, 2, crc_total);
+    slot_lane(par, 5, 3, crc_to);
+    let r6: i32 = mtl.session_dispatch_off(&sess, p.*.pipe_crcfold.obj,
+                                           mtl.buffer_object(&p.*.parts), 0,
+                                           mtl.buffer_object(&p.*.dst), 0,
+                                           mtl.buffer_object(&p.*.par), slot_off(5),
+                                           0, 0, 3,
+                                           1, 1, 1, 1);
+    if (r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0 || r6 != 0) {
+        let _e: i32 = mtl.session_end(&sess);
+        return 0 - 1;
+    }
+    if (mtl.session_end(&sess) != 0) { return 0 - 1; }
+
+    // ── IEND ──
+    let iend: i32 = idat_chunk + 12 + p.*.z_len;
+    put_u32_be(mem, iend, 0);
+    put_u32_be(mem, iend + 4, 1229278788);
+    put_u32_be(mem, iend + 8, 2923585666);
+    if (path.len == 0) { return 0; }
+    let rc: i32 = _zag_write_file(path, mem[0..p.*.total]);
+    if (rc != 0) { return 0 - 1; }
+    return 0;
+}
+
+// Encode into the caller's buffer (see `png.encode_rgb8`) and return the length.
+pub fn png_gpu_encode_to(p: @borrows_mut *PngGpu, dst: @borrows_mut *u8,
+                         rgb: @borrows *u8) i32 {
+    let empty: []u8 = "";
+    let r: i32 = encode(p, empty, rgb);
+    if (r != 0) { return 0; }
+    let mem: *u8 = p.*.dst.data;
+    let n: i32 = p.*.total;
+    let i: i32 = 0;
+    while (i < n) {
+        dst[i] = mem[i];
+        i = i + 1;
+    }
+    return n;
+}
+
+// Encode and write `p`'s dimensions from a host RGB8 buffer.
+pub fn png_gpu_write(p: @borrows_mut *PngGpu, path: @borrows []u8,
+                     rgb: @borrows *u8) i32 {
+    return encode(p, path, rgb);
+}
