@@ -63,7 +63,8 @@ k_dots(ui, cx, cy, 3.0, ui.th.text2);         // typing / streaming dots
 k_orbit(ui, cx, cy, 20.0, ui.th.accent);      // comet ring around a running avatar
 k_glow(ui, x, y, w, h, r, rgb, 12, 80);       // coloured soft glow outside a shape
 k_aura(ui, cx, cy, 200.0, ui.th.accent, 24);  // ambient radial light (dithered)
-k_backdrop(ui, x, y, w, h, 10, ui.th.s0, 110); // liquid glass + soft shadow over what is drawn
+k_aura_rr(ui, x, y, w, h, r, cx, cy, 200.0, rgb, 24); // same, kept inside a rounded rect (antialiased SDF clip)
+k_backdrop(ui, x, y, w, h, 10, ui.th.s0, 110); // liquid glass + soft shadow over what is drawn (separable Gaussian, sigma = radius/2)
 k_skeleton(ui, x, y, w, h, R_SM);             // loading placeholder with sheen
 k_icon_fx(ui, IC_WRENCH, cx, cy, 18.0, rgb, alpha, rot_deg, scale);
 ```
@@ -124,7 +125,8 @@ k_tabbar(ui, sel, badge_tab);  k_rail(ui, sel, badge_tab, ok);
   - `k_section` draws flat rows with hairlines, not cards.
   - Row icons are plain; there are no coloured tiles.
   - Badges and status tags are neutral, and colour lives only in status dots.
-  - The tab bar has no highlight pill; the selected tab is full-strength text.
+  - The tab bar is a floating glass capsule; the selected tab rides in a glass pill. `ui.tab_glass = 0` gives the old flat bar. `TABBAR_H` is 64 (capsule 56 + float margin).
+- Primary buttons deepen the accent when white would fall under 4.6:1 (`accent_keep`, `accent_deep`): dark periwinkle fills at about 0x5360D8. `th.accent` itself is unchanged for text and icons.
 - Use the accent for the single primary action and for selection. The primary button carries a faint top-lit gradient; secondary buttons sit on `s3` with `border_bright`.
 - Paper deepens periwinkle to `0x5E68E6` so white labels clear 4.5:1.
 - `ui_tab_arg(ui, slot, value)` maps tab slots to app screen ids, so you can show a subset of screens as tabs.

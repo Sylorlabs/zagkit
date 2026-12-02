@@ -75,6 +75,7 @@ struct Ui {
     // k_status_bar and k_home_indicator then draw nothing
     sys_chrome: i32,
     // tab spec for k_tabbar / k_rail (ui_tab): label slice + icon per tab
+    tab_glass: i32,   // 1 (default): k_tabbar is a floating glass capsule; 0: legacy flat bar
     tab_n: i32, tab_lp: *i64, tab_ll: *i32, tab_ic: *i32, tab_png: *i32, tab_arg: *i32,
     sc: i32,
     w: i32, h: i32,
@@ -141,6 +142,7 @@ fn ui_new(dev: i32, th: Theme, fc: *Faces) *Ui {
     ui.assets = assets_new("");
     ui.brand = -1; ui.brand_mono = "Z"; ui.sys_chrome = 0;
     ui.tab_n = 0;
+    ui.tab_glass = 1;
     ui.tab_lp = (_zag_malloc(8 * 8 + 64) as *i64);
     ui.tab_ll = (_zag_malloc(4 * 8 + 64) as *i32);
     ui.tab_ic = (_zag_malloc(4 * 8 + 64) as *i32);
@@ -1016,7 +1018,7 @@ fn ui_tab_icon_draw(ui: *Ui, i: i32, cx: f64, cy: f64, size: f64, rgb: i32) void
     }
     k_icon(ui, ui.tab_ic[i], cx, cy, size, rgb);
 }
-const TABBAR_H: i32 = 52;
+const TABBAR_H: i32 = 64;   // region reserved for the bar (capsule 56 + 4 float margin)
 
 // Phone bottom tab bar (RN AdaptiveShell bottomNav styles): soft accent pill
 // behind the active icon, 10pt labels. Each item is one TAB semantic node.
@@ -1026,10 +1028,41 @@ fn k_tabbar(ui: *Ui, sel: i32, badge_tab: i32) i32 {
     let h: i32 = TABBAR_H + ui.safe_b;
     if (ui.tab_n <= 0) { return 0; }
     let y: i32 = ui.h - h;
-    k_rect(ui, 0, y, ui.w, h, ui.th.s1);
-    k_hair(ui, 0, y, ui.w, ui.th.border);
-    let iw: i32 = ui.w / ui.tab_n;
-    let x0: i32 = (ui.w - iw * ui.tab_n) / 2;
+    let glass: i32 = ui.tab_glass;
+    // capsule geometry (glass) or the full-width bar (legacy)
+    let cw: i32 = ui.w;
+    let cx0: i32 = 0;
+    let cy0: i32 = y;
+    let ch: i32 = TABBAR_H;
+    if (glass != 0) {
+        cw = imin(ui.w - 32, 88 * ui.tab_n + 16);
+        cx0 = (ui.w - cw) / 2;
+        ch = TABBAR_H - 8;
+        cy0 = y + 4;
+    } else {
+        k_rect(ui, 0, y, ui.w, h, ui.th.s1);
+        k_hair(ui, 0, y, ui.w, ui.th.border);
+        cy0 = y + (TABBAR_H - 52) / 2;
+        ch = 52;
+    }
+    let inner: i32 = cw;
+    let ix0: i32 = cx0;
+    if (glass != 0) { inner = cw - 8; ix0 = cx0 + 4; }
+    let iw: i32 = inner / ui.tab_n;
+    let x0: i32 = ix0 + (inner - iw * ui.tab_n) / 2;
+    if (glass != 0) {
+        // the capsule: liquid glass over whatever is behind the bar
+        k_backdrop(ui, cx0, cy0, cw, ch, ch / 2, ui.th.s1, 120);
+        // the selected tab rides in a glass pill (lens + rim over the capsule)
+        let i: i32 = 0;
+        while (i < ui.tab_n) {
+            if (ui.tab_arg[i] == sel) {
+                let px: i32 = x0 + i * iw + 2;
+                k_backdrop(ui, px, cy0 + 4, iw - 4, ch - 8, (ch - 8) / 2, ui.th.text1, 34);
+            }
+            i = i + 1;
+        }
+    }
     let i: i32 = 0;
     while (i < ui.tab_n) {
         let x: i32 = x0 + i * iw;
@@ -1039,13 +1072,17 @@ fn k_tabbar(ui: *Ui, sel: i32, badge_tab: i32) i32 {
         let st: i32 = ST_DEFAULT;
         if (on != 0) { st = ST_SELECTED; }
         st = state_for(ui, 100 + i, st);
-        let fg: i32 = ui.th.text3;
+        let fg: i32 = ui.th.text2;
+        if (glass == 0) { fg = ui.th.text3; }
         if (on != 0) { fg = ui.th.text1; }
         if (st == ST_PRESSED) { fg = mix(fg, ui.th.s1, 600); }
-        ui_tab_icon_draw(ui, i, cx, (y + 18) as f64, 20.0, fg);
-        if (ui.tab_arg[i] == badge_tab) { k_disc(ui, cx + 11.0, (y + 9) as f64, 3.5, ui.th.accent); }
-        k_text_c(ui, ui.fm, ui_tab_label(ui, i), cx, (y + 42) as f64, TY_CAPTION, fg);
-        k_hit(ui, x, y, iw, TABBAR_H, 100 + i, ROLE_TAB, st, ACT_TAB, ui.tab_arg[i], ui_tab_label(ui, i));
+        let iy: i32 = cy0 + 18;
+        let ly: i32 = cy0 + 42;
+        if (glass != 0) { iy = cy0 + 20; ly = cy0 + 43; }
+        ui_tab_icon_draw(ui, i, cx, iy as f64, 20.0, fg);
+        if (ui.tab_arg[i] == badge_tab) { k_disc(ui, cx + 11.0, (iy - 9) as f64, 3.5, ui.th.accent); }
+        k_text_c(ui, ui.fm, ui_tab_label(ui, i), cx, ly as f64, TY_CAPTION, fg);
+        k_hit(ui, x, cy0, iw, ch, 100 + i, ROLE_TAB, st, ACT_TAB, ui.tab_arg[i], ui_tab_label(ui, i));
         i = i + 1;
     }
     return h;
@@ -1452,7 +1489,9 @@ const BTN_QUIET: i32 = 3;
 fn k_button(ui: *Ui, x: i32, y: i32, w: i32, h: i32, label: []u8, variant: i32, state: i32,
             id: i32, act: i32, arg: i32) void {
     let st: i32 = state_for(ui, id, state);
-    let bg: i32 = ui.th.accent;
+    let kp: i32 = accent_keep(ui.th.accent, ui.th.accent_hover, ui.th.on_accent);
+    let bg: i32 = accent_deep(ui.th.accent, kp);
+    let hov: i32 = accent_deep(ui.th.accent_hover, kp);
     let fg: i32 = ui.th.on_accent;
     let line: i32 = -1;
     if (variant == BTN_SECONDARY) { bg = ui.th.s3; fg = ui.th.text1; line = ui.th.border_bright; }
@@ -1467,7 +1506,7 @@ fn k_button(ui: *Ui, x: i32, y: i32, w: i32, h: i32, label: []u8, variant: i32, 
         if (a < 255) { bg = mix(bg, under, (a * 1000) / 255); }
         if (variant == BTN_PRIMARY && st != ST_DISABLED) {
             // a touch of light from above: hover tint at the top, dithered
-            k_grad_rrect(ui, x, y, w, h, rad, mix(ui.th.accent_hover, bg, 450), bg, GRAD_V, 255);
+            k_grad_rrect(ui, x, y, w, h, rad, mix(hov, bg, 450), bg, GRAD_V, 255);
         } else {
             k_rrect(ui, x, y, w, h, rad, bg);
         }

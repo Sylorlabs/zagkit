@@ -302,6 +302,51 @@ fn k_aura(ui: *Ui, cx: f64, cy: f64, radius: f64, rgb: i32, alpha: i32) void {
     }
 }
 
+
+// k_aura clipped to a rounded rect (x, y, w, h, r in pt) with analytic SDF
+// coverage, so the clip edge is antialiased at any device scale. Use this
+// instead of row-wise ui_clip tricks to keep light inside a rounded card.
+fn k_aura_rr(ui: *Ui, x: i32, y: i32, w: i32, h: i32, r: i32,
+             cx: f64, cy: f64, radius: f64, rgb: i32, alpha: i32) void {
+    if (alpha <= 0 || radius <= 0.0) { return; }
+    let s: *Surface = ui.s;
+    let sc: f64 = ui.sc as f64;
+    let dcx: f64 = dxf(ui, cx); let dcy: f64 = dyf(ui, cy);
+    let dr: f64 = radius * sc;
+    let bx0: f64 = dxf(ui, x as f64); let by0: f64 = dyf(ui, y as f64);
+    let hw: f64 = (w as f64) * sc * 0.5; let hh: f64 = (h as f64) * sc * 0.5;
+    let mx: f64 = bx0 + hw; let my: f64 = by0 + hh;
+    let rr: f64 = fmin((r as f64) * sc, fmin(hw, hh));
+    let px0: i32 = imax(imax(s.clx0, (bx0 as i32) - 1), (dcx - dr) as i32);
+    let px1: i32 = imin(imin(s.clx1, (bx0 + 2.0 * hw) as i32 + 2), (dcx + dr) as i32 + 1);
+    let py0: i32 = imax(imax(s.cly0, (by0 as i32) - 1), (dcy - dr) as i32);
+    let py1: i32 = imin(imin(s.cly1, (by0 + 2.0 * hh) as i32 + 2), (dcy + dr) as i32 + 1);
+    let cr: i32 = (rgb >> 16) & 255; let cg: i32 = (rgb >> 8) & 255; let cb: i32 = rgb & 255;
+    let inv: f64 = 1.0 / (dr * dr);
+    let py: i32 = py0;
+    while (py < py1) {
+        let ddy: f64 = (py as f64) + 0.5 - dcy;
+        let px: i32 = px0;
+        while (px < px1) {
+            let ddx: f64 = (px as f64) + 0.5 - dcx;
+            let q: f64 = (ddx * ddx + ddy * ddy) * inv;
+            if (q < 1.0) {
+                let qx: f64 = fx_abs((px as f64) + 0.5 - mx) - (hw - rr);
+                let qy: f64 = fx_abs((py as f64) + 0.5 - my) - (hh - rr);
+                let ox: f64 = fmax(qx, 0.0); let oy: f64 = fmax(qy, 0.0);
+                let d: f64 = fx_sqrt(ox * ox + oy * oy) + fmin(fmax(qx, qy), 0.0) - rr;
+                let cov: f64 = fx_sat(0.5 - d);
+                if (cov > 0.0) {
+                    let t: f64 = 1.0 - q;
+                    blend(s, px, py, cr, cg, cb, fx_dither_a((alpha as f64) * t * t * cov, px, py));
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
 // -------------------------------------------------------------- rings ------
 // expanding, fading ring: "this is live / tap to stop"
 fn k_ping(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32) void {
@@ -350,62 +395,66 @@ fn k_dots(ui: *Ui, cx: f64, cy: f64, r: f64, rgb: i32) void {
 
 // ----------------------------------------------------------- backdrop ------
 // frosted glass: blur what is already drawn under (x, y, w, h), then tint it.
-// Two box passes per axis approximate a Gaussian of `radius` pt.
-fn fx_box_h(src: *u8, dst: *u8, sw: i32, x0: i32, x1: i32, y0: i32, y1: i32, rad: i32) void {
-    let w: i32 = x1 - x0;
-    let y: i32 = y0;
-    let span: i32 = rad * 2 + 1;
-    while (y < y1) {
-        let ch: i32 = 0;
-        while (ch < 3) {
-            let acc: i32 = 0;
-            let k: i32 = -rad;
-            while (k <= rad) {
-                let xx: i32 = imin(w - 1, imax(0, k));
-                acc = acc + (src[((y * sw) + x0 + xx) * 3 + ch] as i32);
-                k = k + 1;
-            }
-            let x: i32 = 0;
-            while (x < w) {
-                dst[((y * sw) + x0 + x) * 3 + ch] = (acc / span) as u8;
-                let xo: i32 = imax(0, x - rad);
-                let xi: i32 = imin(w - 1, x + rad + 1);
-                acc = acc + (src[((y * sw) + x0 + xi) * 3 + ch] as i32) -
-                      (src[((y * sw) + x0 + xo) * 3 + ch] as i32);
-                x = x + 1;
-            }
-            ch = ch + 1;
-        }
-        y = y + 1;
+// A separable Gaussian (sigma = radius / 2, 3 sigma reach, edge-clamped to the
+// region), the same kernel shape as render/hdr.zag fb_blur. Weights are
+// normalised so a flat area stays exactly flat.
+fn fx_gauss_w(sigma: f64, r: i32) *f64 {
+    let wt: *f64 = _zag_malloc((r + 1) * 8) as *f64;
+    let a: f64 = fx_exp_neg(0.5 / (sigma * sigma));
+    let w: f64 = 1.0;
+    let g: f64 = a;
+    let sum: f64 = 1.0;
+    wt[0] = 1.0;
+    let i: i32 = 1;
+    while (i <= r) {
+        w = w * g;
+        g = g * a * a;
+        wt[i] = w;
+        sum = sum + 2.0 * w;
+        i = i + 1;
     }
+    i = 0;
+    while (i <= r) { wt[i] = wt[i] / sum; i = i + 1; }
+    return wt;
 }
 
-fn fx_box_v(src: *u8, dst: *u8, sw: i32, x0: i32, x1: i32, y0: i32, y1: i32, rad: i32) void {
+// One Gaussian pass. horiz != 0: along x, else along y. src -> dst, both with
+// row stride `sw` pixels (3 bytes each), over [x0,x1) x [y0,y1).
+fn fx_gauss(src: *u8, dst: *u8, sw: i32, x0: i32, x1: i32, y0: i32, y1: i32,
+            wt: *f64, r: i32, horiz: i32) void {
+    let w: i32 = x1 - x0;
     let h: i32 = y1 - y0;
-    let span: i32 = rad * 2 + 1;
-    let x: i32 = x0;
-    while (x < x1) {
-        let ch: i32 = 0;
-        while (ch < 3) {
-            let acc: i32 = 0;
-            let k: i32 = -rad;
-            while (k <= rad) {
-                let yy: i32 = imin(h - 1, imax(0, k));
-                acc = acc + (src[(((y0 + yy) * sw) + x) * 3 + ch] as i32);
-                k = k + 1;
+    let n: i32 = w;
+    if (horiz == 0) { n = h; }
+    let y: i32 = 0;
+    while (y < h) {
+        let x: i32 = 0;
+        while (x < w) {
+            let p: i32 = x; if (horiz == 0) { p = y; }
+            let ch: i32 = 0;
+            while (ch < 3) {
+                let acc: f64 = (wt[0] as f64) * (src[(((y0 + y) * sw) + x0 + x) * 3 + ch] as f64);
+                let k: i32 = 1;
+                while (k <= r) {
+                    let pa: i32 = imax(0, p - k);
+                    let pb: i32 = imin(n - 1, p + k);
+                    let ia: i32 = 0; let ib: i32 = 0;
+                    if (horiz != 0) {
+                        ia = (((y0 + y) * sw) + x0 + pa) * 3 + ch;
+                        ib = (((y0 + y) * sw) + x0 + pb) * 3 + ch;
+                    } else {
+                        ia = (((y0 + pa) * sw) + x0 + x) * 3 + ch;
+                        ib = (((y0 + pb) * sw) + x0 + x) * 3 + ch;
+                    }
+                    acc = acc + wt[k] * ((src[ia] as f64) + (src[ib] as f64));
+                    k = k + 1;
+                }
+                dst[(((y0 + y) * sw) + x0 + x) * 3 + ch] = (acc + 0.5) as u8;
+                ch = ch + 1;
             }
-            let y: i32 = 0;
-            while (y < h) {
-                dst[(((y0 + y) * sw) + x) * 3 + ch] = (acc / span) as u8;
-                let yo: i32 = imax(0, y - rad);
-                let yi: i32 = imin(h - 1, y + rad + 1);
-                acc = acc + (src[(((y0 + yi) * sw) + x) * 3 + ch] as i32) -
-                      (src[(((y0 + yo) * sw) + x) * 3 + ch] as i32);
-                y = y + 1;
-            }
-            ch = ch + 1;
+            x = x + 1;
         }
-        x = x + 1;
+        y = y + 1;
     }
 }
 
@@ -468,7 +517,9 @@ fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, a
     let y0: i32 = imax(imax(0, s.cly0), dv(ui, y)); let y1: i32 = imin(imin(s.h, s.cly1), dv(ui, y + h));
     if (x1 - x0 < 2 || y1 - y0 < 2) { return; }
     let sc: f64 = ui.sc as f64;
-    let rad: i32 = imax(1, (radius * ui.sc) / 2);
+    let sig: f64 = fmax(0.6, (radius as f64) * sc * 0.5);
+    let taps: i32 = imax(1, ((sig * 3.0) + 0.999) as i32);
+    let gw: *f64 = fx_gauss_w(sig, taps);
     let plane: i32 = s.w * s.h * 3;
     // Slot 1 scratch, two planes: [0] blur ping-pong then the blurred copy,
     // [1] the untouched original region.
@@ -482,10 +533,9 @@ fn k_backdrop(ui: *Ui, x: i32, y: i32, w: i32, h: i32, radius: i32, tint: i32, a
         while (k < n) { org[o + k] = s.px[o + k]; k = k + 1; }
         yy = yy + 1;
     }
-    fx_box_h(s.px, tmp, s.w, x0, x1, y0, y1, rad);
-    fx_box_v(tmp, s.px, s.w, x0, x1, y0, y1, rad);
-    fx_box_h(s.px, tmp, s.w, x0, x1, y0, y1, rad);
-    fx_box_v(tmp, s.px, s.w, x0, x1, y0, y1, rad);
+    fx_gauss(s.px, tmp, s.w, x0, x1, y0, y1, gw, taps, 1);
+    fx_gauss(tmp, s.px, s.w, x0, x1, y0, y1, gw, taps, 0);
+    _zag_free(gw as *i8);
     // Blurred region -> tmp; original back into the surface.
     yy = y0;
     while (yy < y1) {

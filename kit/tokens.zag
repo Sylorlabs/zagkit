@@ -65,6 +65,47 @@ fn mix(fg: i32, bg: i32, a1000: i32) i32 {
     return (r << 16) | (g << 8) | b;
 }
 
+// Relative luminance (WCAG) of an sRGB colour, with the sRGB curve approximated
+// by a gamma of 2.0 plus a small correction (accurate to ~0.01 of luminance in
+// the range that matters here). Returned in 0..1000.
+fn lum1000(c: i32) i32 {
+    let r: f64 = (ch(c, 16) as f64) / 255.0;
+    let g: f64 = (ch(c, 8) as f64) / 255.0;
+    let b: f64 = (ch(c, 0) as f64) / 255.0;
+    let l: f64 = 0.2126 * r * r * (0.7 + 0.3 * r) + 0.7152 * g * g * (0.7 + 0.3 * g) + 0.0722 * b * b * (0.7 + 0.3 * b);
+    return (l * 1000.0) as i32;
+}
+
+// Deepen a colour for a filled control: scale toward black by `keep`/1000, then
+// push the channels away from their mean by 1.5x so the colour stays vivid
+// instead of going muddy grey-blue. keep >= 1000 returns it untouched.
+fn accent_deep(c: i32, keep: i32) i32 {
+    if (keep >= 1000) { return c; }
+    let r: i32 = (ch(c, 16) * keep) / 1000;
+    let g: i32 = (ch(c, 8) * keep) / 1000;
+    let b: i32 = (ch(c, 0) * keep) / 1000;
+    let m: i32 = (r + g + b) / 3;
+    r = imin(255, imax(0, m + ((r - m) * 3) / 2));
+    g = imin(255, imax(0, m + ((g - m) * 3) / 2));
+    b = imin(255, imax(0, m + ((b - m) * 3) / 2));
+    return (r << 16) | (g << 8) | b;
+}
+
+// The `keep` (per-mille) for accent_deep so that `fg` on the lightest point of
+// the primary-button gradient clears 4.6:1. 1000 = no change: light themes and
+// dark labels already pass. Dark Graphite periwinkle lands near 0x5360D8.
+fn accent_keep(accent: i32, hover: i32, fg: i32) i32 {
+    let lf: i32 = lum1000(fg);
+    if (lf < 500) { return 1000; }
+    let keep: i32 = 1000;
+    while (keep > 500) {
+        let top: i32 = mix(accent_deep(hover, keep), accent_deep(accent, keep), 450);
+        if ((lf + 50) * 1000 >= 4600 * (lum1000(top) + 50)) { return keep; }
+        keep = keep - 10;
+    }
+    return keep;
+}
+
 // presets.ts THEME_PRESETS.kintsugi + gold accent (the app default)
 fn theme_kintsugi() Theme {
     let s1: i32 = 0x141210;
