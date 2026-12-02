@@ -11,6 +11,10 @@
 @import("../render/hdr.zag") as hdr
 @import("../render/cmds.zag") as cmds
 
+// All coordinates and sizes are in POINTS; each primitive converts to pixels
+// once at entry (hdr.fb_scale), before the recording branch, so the CPU and GPU
+// paths agree.
+
 // Local copy of the rounded-rectangle distance so this module does not depend
 // on render/sdf.zag (which the material layer owns).
 fn sdf_box(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, px: f64, py: f64) f64 {
@@ -24,6 +28,8 @@ fn sdf_box(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, px: f64, py: f64) f64 {
 
 pub fn fill_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                 radius: f64, c: m.V3, a: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    x = x * s; y = y * s; w = w * s; h = h * s; radius = radius * s;
     if (hdr.fb_recording(fb)) {
         cmds.box(fb, x, y, w, h, radius, c, a);
         return;
@@ -56,6 +62,8 @@ pub fn fill_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
 
 pub fn fill_circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
                    c: m.V3, a: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    cx = cx * s; cy = cy * s; r = r * s;
     if (hdr.fb_recording(fb)) {
         cmds.circle(fb, cx, cy, r, c, a);
         return;
@@ -86,6 +94,8 @@ pub fn fill_circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
 // linear, >1 keeps the colour near the top longer (the "vignette" look).
 pub fn vgrad_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                  radius: f64, top: m.V3, bottom: m.V3, a: f64, gamma: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    x = x * s; y = y * s; w = w * s; h = h * s; radius = radius * s;
     if (hdr.fb_recording(fb)) {
         cmds.vgrad(fb, x, y, w, h, radius, top, bottom, a, gamma);
         return;
@@ -128,6 +138,8 @@ pub fn vgrad_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
 // 1.0 on purpose; the tone mapper decides what clips.
 pub fn glow(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64, c: m.V3,
             gain: f64, falloff: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    cx = cx * s; cy = cy * s; r = r * s;
     if (hdr.fb_recording(fb)) {
         cmds.glow(fb, cx, cy, r, c, gain, falloff);
         return;
@@ -156,6 +168,8 @@ pub fn glow(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64, c: m.V3,
 // A capsule (thick line segment) — used for rules, ticks and stripes.
 pub fn capsule(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, bx: f64, by: f64,
                radius: f64, c: m.V3, a: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    ax = ax * s; ay = ay * s; bx = bx * s; by = by * s; radius = radius * s;
     if (hdr.fb_recording(fb)) {
         cmds.capsule(fb, ax, ay, bx, by, radius, c, a);
         return;
@@ -196,6 +210,8 @@ pub fn capsule(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, bx: f64, by: f64,
 // Horizontal gradient fill in a rounded box: chart faces, shelves, media strips.
 pub fn hgrad_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                  radius: f64, left: m.V3, right: m.V3, a: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    x = x * s; y = y * s; w = w * s; h = h * s; radius = radius * s;
     if (hdr.fb_recording(fb)) {
         cmds.hgrad(fb, x, y, w, h, radius, left, right, a);
         return;

@@ -1,93 +1,58 @@
-// render/text.zag — real system typography for the HDR compositor.
+// render/text.zag — native typography for the HDR compositor.
 //
-// W3 item 7. This is the one module in the toolkit that calls out to the OS,
-// and it does so under the rules the ios-recon work established
-// (docs/ios-recon/W0-08-text-rendering.md in the Zag tree):
-//
-//   * text comes through Core Text/Core Graphics with `extern fn ... @cabi` on
-//     the `--dynamic` link path, never through objc_msgSend (which cannot carry
-//     f64 arguments or returns);
-//   * every Core Graphics struct is passed by *pointer*, never by value, because
-//     HFA aggregates are a hard compile error at the @cabi boundary;
-//   * Core Graphics owns every pixel buffer it creates (`data = NULL`), so the
-//     edition-2027 ownership checker never sees an allocation escape.
+// 100% Zag: glyph outlines come from gfx/font.zag (the same pure-Zag TrueType
+// reader the kit uses, Inter Regular/Medium/SemiBold) and are rasterized here
+// with an exact-area coverage accumulator. No CoreText, no Core Graphics, no C.
 //
 // WHAT IT PRODUCES
 // ----------------
-// One atlas per (font, size): an 8-bit coverage bitmap owned by Core Graphics,
-// plus per-glyph metrics baked by scanning the ink of every glyph after Core
-// Text draws it. Scanning for ink is what lets the toolkit ignore CTFont's
-// bounding-box API — the whole set of Core Text functions that return
-// CGRects/HFA aggregates — while still getting exact pixel-tight glyph rects and
-// the bearing above the baseline. It also means the metrics are true to what was
-// actually rasterized, not to a nominal design box.
+// One atlas per (family, size, scale): an 8-bit coverage bitmap plus per-glyph
+// metrics, in the layout the GPU glyph kernel consumes (`dx dy gw gh sx sy
+// atlas_offset` per glyph, integer rects). The CPU blit and the GPU kernel read
+// the very same bytes, so the two paths agree.
 //
-// Positions and advances come from Core Text (CTFontGetAdvancesForGlyphs), so
-// text is proportional and not monospaced.
+//   * Exact-area antialiasing (signed-area accumulation, 256 coverage levels)
+//     instead of point sampling, then a small stem-darkening curve so light
+//     text on dark keeps its weight.
+//   * Subpixel positioning: each glyph is baked at up to four horizontal
+//     phases (0, 1/4, 1/2, 3/4 px); the pen position picks the nearest one.
+//     The atlas keeps as many phases as fit (4, then 2, then 1).
+//   * Cells are ink-tight with a 1 px transparent gutter between neighbours and
+//     the atlas is zero-initialised, so no glyph can sample another's pixels.
 //
-// COST. Baking a 96-glyph atlas at one size is ~1 ms; drawing a glyph is a
-// coverage blit, so a full screen of text is milliseconds. That is the whole
-// reason text belongs in the toolkit rather than being faked with bars.
+// SCALE. `atlas_new_scaled(family, px_size, scale)` bakes at px_size*scale
+// device pixels; `scale` must equal hdr.fb_scale of the framebuffer drawn to.
+// The public API is in POINTS: draw* take a pen position in points and return
+// the advanced pen in points; width/ascent/descent/line_height/pixel_size are
+// points. Placement converts to device pixels internally.
 
 @import("std:rt")
 @import("../core/math.zag") as m
 @import("../render/hdr.zag") as hdr
 @import("../render/cmds.zag") as cmds
-
-// ── Core Graphics / Core Text surface (the whole OS dependency) ────────────
-
-extern fn CGColorSpaceCreateDeviceGray() *u8 @cabi;
-extern fn CGBitmapContextCreate(data: *u8, w: i64, h: i64, bpc: i64, bpr: i64,
-                                cs: @borrows *u8, flags: u32) *u8 @cabi;
-extern fn CGBitmapContextGetData(ctx: @borrows *u8) *u8 @cabi;
-extern fn CGContextSetGrayFillColor(ctx: @borrows_mut *u8, g: f64, a: f64) void @cabi;
-extern fn CFStringCreateWithBytes(alloc: *u8, bytes: @borrows *u8, len: i64,
-                                  enc: u32, ext: bool) *u8 @cabi;
-extern fn CTFontCreateWithName(name: *u8, size: f64, matrix: *u8) *u8 @cabi;
-extern fn CTFontGetAscent(font: @borrows *u8) f64 @cabi;
-extern fn CTFontGetDescent(font: @borrows *u8) f64 @cabi;
-extern fn CTFontGetLeading(font: @borrows *u8) f64 @cabi;
-extern fn CTFontGetGlyphsForCharacters(font: @borrows *u8, chars: @borrows *u8,
-                                       glyphs: @borrows_mut *u8, n: i64) bool @cabi;
-extern fn CTFontGetAdvancesForGlyphs(font: @borrows *u8, orient: i32,
-                                     glyphs: @borrows *u8,
-                                     advances: @borrows_mut *f64, n: i64) f64 @cabi;
-extern fn CTFontDrawGlyphs(font: @borrows *u8, glyphs: @borrows *u8,
-                           positions: @borrows *f64, n: i64,
-                           ctx: @borrows_mut *u8) void @cabi;
-
-// UTF-8: kCFStringEncodingUTF8
-fn utf8_encoding() u32 { return 134217984; }
-
-// ── atlas ──────────────────────────────────────────────────────────────────
-//
-// Metrics are 6 doubles per glyph:
-//   [0] source x in the atlas      [1] source y (top-down)
-//   [2] ink width                  [3] ink height
-//   [4] advance                    [5] bearing above the baseline
-//
-// The ink rect is found by *scanning the rasterized glyph* rather than calling
-// Core Text's bounding-box API: every one of those functions returns a CGRect,
-// and an HFA aggregate is a hard compile error at the @cabi boundary. Scanning
-// is also more truthful — it reports the pixels that were actually painted.
+@import("../render/ttf.zag") as ft
 
 fn atlas_w() i32 { return 1024; }
 fn atlas_h() i32 { return 640; }
-fn metric_stride() i32 { return 6; }
+// Lanes per glyph: [0] advance (device px, tracking included), [1] unused, then
+// four phases of six lanes: sx, sy, w, h, offset-x from the pen, offset-y from
+// the baseline (negative = above, y down).
+fn metric_stride() i32 { return 26; }
+fn max_phases() i32 { return 4; }
 
 @resource
 pub struct Atlas {
-    ctx: *u8,
-    data: *u8,
-    font: *u8,
+    data: @owned(_zag_free) *u8,
     met: @owned(_zag_free) *f64,
     first: i32,
     count: i32,
-    size: f64,
+    size: f64,        // logical px size as requested
+    scale: f64,       // device pixels per logical pixel
+    nph: i32,         // subpixel phases baked (1, 2 or 4)
     // Which slot this atlas takes in the GPU's contiguous atlas blob. Assigned
     // by the app (0, 1, 2); the CPU path never reads it.
     slot: i32,
-    ascent: f64,
+    ascent: f64,      // device px
     descent: f64,
     leading: f64,
     ok: i32,
@@ -99,10 +64,15 @@ pub fn glyph_index(a: @borrows *Atlas, c: i32) i32 {
     return i;
 }
 
-pub fn ascent(a: @borrows *Atlas) f64 { return a.*.ascent; }
-pub fn descent(a: @borrows *Atlas) f64 { return a.*.descent; }
-pub fn line_height(a: @borrows *Atlas) f64 { return a.*.ascent + a.*.descent + a.*.leading; }
+// Vertical metrics and widths are in points (device px / scale).
+pub fn ascent(a: @borrows *Atlas) f64 { return a.*.ascent / a.*.scale; }
+pub fn descent(a: @borrows *Atlas) f64 { return a.*.descent / a.*.scale; }
+pub fn line_height(a: @borrows *Atlas) f64 { return (a.*.ascent + a.*.descent + a.*.leading) / a.*.scale; }
+// Logical px size as requested (not multiplied by scale).
 pub fn pixel_size(a: @borrows *Atlas) f64 { return a.*.size; }
+pub fn scale(a: @borrows *Atlas) f64 { return a.*.scale; }
+// Subpixel phases baked per glyph (1, 2 or 4).
+pub fn phases(a: @borrows *Atlas) i32 { return a.*.nph; }
 pub fn is_ok(a: @borrows *Atlas) bool { return a.*.ok != 0; }
 
 // The atlas bitmap, so the GPU executor can upload it once and blit from it.
@@ -116,155 +86,328 @@ pub fn metric_lanes() i32 { return metric_stride(); }
 
 pub fn atlas_free(a: @consumes *Atlas) void {
     _zag_free(a.*.met as *i8);
+    _zag_free(a.*.data as *i8);
 }
 
-// Bake every printable ASCII glyph at `px_size`.
-pub fn atlas_new(family: @borrows []u8, px_size: f64) Atlas {
-    let first: i32 = 32;
-    let count: i32 = 95;
-    let met: *f64 = _zag_malloc(count * metric_stride() * 8) as *f64;
+// ── font lookup ────────────────────────────────────────────────────────────
+
+fn has_sub(s: @borrows []u8, pat: @borrows []u8) bool {
+    let n: i32 = s.len;
+    let k: i32 = pat.len;
     let i: i32 = 0;
-    while (i < count * metric_stride()) {
-        met[i] = 0.0;
+    while (i + k <= n) {
+        let j: i32 = 0;
+        while (j < k) {
+            let c: i32 = s[i + j] as i32;
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            if (c != (pat[j] as i32)) { break; }
+            j = j + 1;
+        }
+        if (j == k) { return true; }
         i = i + 1;
     }
-    // Scratch wave: one character, one glyph id, one advance, one position.
-    let chars: *u8 = _zag_malloc(8) as *u8;
-    let glyphs: *u8 = _zag_malloc(8) as *u8;
-    let adv: *f64 = _zag_malloc(8) as *f64;
-    let pos: *f64 = _zag_malloc(16) as *f64;
-    chars[0] = 0; chars[1] = 0; chars[2] = 0; chars[3] = 0;
-    chars[4] = 0; chars[5] = 0; chars[6] = 0; chars[7] = 0;
-    glyphs[0] = 0; glyphs[1] = 0; glyphs[2] = 0; glyphs[3] = 0;
-    glyphs[4] = 0; glyphs[5] = 0; glyphs[6] = 0; glyphs[7] = 0;
-    adv[0] = 0.0;
-    pos[0] = 0.0; pos[1] = 0.0;
+    return false;
+}
 
-    let ctx: *u8 = null as *u8;
-    let data: *u8 = null as *u8;
-    let font: *u8 = null as *u8;
-    let ascent_v: f64 = 0.0;
-    let descent_v: f64 = 0.0;
-    let leading_v: f64 = 0.0;
-    let ok: i32 = 0;
+// 0 Regular, 1 Medium, 2 SemiBold. "Display"/"Semibold"/"Bold" -> SemiBold.
+fn weight_for(family: @borrows []u8) i32 {
+    if (has_sub(family, "semibold") || has_sub(family, "bold") || has_sub(family, "display")) { return 2; }
+    if (has_sub(family, "medium")) { return 1; }
+    return 0;
+}
 
-    unsafe {
-        let cs: *u8 = CGColorSpaceCreateDeviceGray();
-        ctx = CGBitmapContextCreate(null as *u8, atlas_w() as i64, atlas_h() as i64,
-                                    8, atlas_w() as i64, cs, 0);
-        if (ctx != null as *u8) {
-            data = CGBitmapContextGetData(ctx);
-            let cfs: *u8 = CFStringCreateWithBytes(null as *u8, _zag_slice_ptr(family),
-                                                   family.len as i64, utf8_encoding(), false);
-            if (cfs != null as *u8) {
-                font = CTFontCreateWithName(cfs, px_size, null as *u8);
-            }
-            if (font != null as *u8) {
-                ok = 1;
-                ascent_v = CTFontGetAscent(font);
-                descent_v = CTFontGetDescent(font);
-                leading_v = CTFontGetLeading(font);
-                CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-            }
-        }
+// ── rasterizer: exact-area coverage accumulation ──────────────────────────
+//
+// Each edge deposits its signed area/cover into a float grid; a running sum
+// along every row then yields the exact fraction of each pixel the outline
+// covers. |sum| clamped to 1 makes overlapping same-direction contours (which
+// variable-derived fonts like Inter have) come out solid.
+
+fn acc_line(a: @borrows_mut *f64, stride: i32, h: i32, ax: f64, ay: f64, bx: f64, by: f64) void {
+    if (ay == by) { return; }
+    let dir: f64 = 1.0;
+    let x0p: f64 = ax;
+    let y0p: f64 = ay;
+    let x1p: f64 = bx;
+    let y1p: f64 = by;
+    if (ay > by) {
+        dir = 0.0 - 1.0;
+        x0p = bx; y0p = by; x1p = ax; y1p = ay;
     }
+    let dxdy: f64 = (x1p - x0p) / (y1p - y0p);
+    let x: f64 = x0p;
+    let ys: i32 = 0;
+    if (y0p < 0.0) { x = x - y0p * dxdy; } else { ys = y0p as i32; }
+    let ye: i32 = m.ceil_d(y1p) as i32;
+    if (ye > h) { ye = h; }
+    let wmax: f64 = (stride - 3) as f64;
+    let y: i32 = ys;
+    while (y < ye) {
+        let fy: f64 = y as f64;
+        let top: f64 = m.max_d(fy, y0p);
+        let bot: f64 = m.min_d(fy + 1.0, y1p);
+        let dy: f64 = bot - top;
+        let xn: f64 = x + dxdy * dy;
+        let d: f64 = dy * dir;
+        let xa: f64 = m.clamp_d(m.min_d(x, xn), 0.0, wmax);
+        let xb: f64 = m.clamp_d(m.max_d(x, xn), 0.0, wmax);
+        let ls: i32 = y * stride;
+        let x0i: i32 = xa as i32;
+        let x0f: f64 = xa - (x0i as f64);
+        let x1i: i32 = m.ceil_d(xb) as i32;
+        if (x1i <= x0i + 1) {
+            let xmf: f64 = 0.5 * (xa + xb) - (x0i as f64);
+            a[ls + x0i] = a[ls + x0i] + d - d * xmf;
+            a[ls + x0i + 1] = a[ls + x0i + 1] + d * xmf;
+        } else {
+            let s: f64 = 1.0 / (xb - xa);
+            let a0: f64 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
+            let x1f: f64 = xb - (x1i as f64) + 1.0;
+            let am: f64 = 0.5 * s * x1f * x1f;
+            a[ls + x0i] = a[ls + x0i] + d * a0;
+            if (x1i == x0i + 2) {
+                a[ls + x0i + 1] = a[ls + x0i + 1] + d * (1.0 - a0 - am);
+            } else {
+                let a1: f64 = s * (1.5 - x0f);
+                a[ls + x0i + 1] = a[ls + x0i + 1] + d * (a1 - a0);
+                let xi: i32 = x0i + 2;
+                while (xi < x1i - 1) {
+                    a[ls + xi] = a[ls + xi] + d * s;
+                    xi = xi + 1;
+                }
+                let a2: f64 = a1 + ((x1i - x0i - 3) as f64) * s;
+                a[ls + x1i - 1] = a[ls + x1i - 1] + d * (1.0 - a2 - am);
+            }
+            a[ls + x1i] = a[ls + x1i] + d * am;
+        }
+        x = xn;
+        y = y + 1;
+    }
+}
 
-    let pen_x: i32 = 2;
-    let row_y: i32 = 2;
+// Stem darkening: lifts mid coverage so light-on-dark strokes keep weight.
+fn shape_cov(c: f64) f64 {
+    return c + 0.30 * c * (1.0 - c);
+}
+
+// Inter's tracking curve in em for a device-pixel size (same as gfx/font.zag).
+fn tracking_for(px: f64) f64 {
+    if (px <= 20.0) { return 0.010; }
+    if (px <= 22.0) { return 0.005; }
+    if (px <= 24.0) { return 0.000; }
+    if (px <= 28.0) { return 0.0 - 0.006; }
+    if (px <= 34.0) { return 0.0 - 0.012; }
+    return 0.0 - 0.020;
+}
+
+// ── layout: shelf-pack every (glyph, phase) cell ──────────────────────────
+//
+// `bb` holds [minx, maxx, miny, maxy] per glyph (device px, y down, baseline 0);
+// glyphs with no ink have minx > maxx. With `met` null this is a dry run that
+// only answers "does everything fit with `nph` phases?"; otherwise it also
+// writes the six lanes of each cell. Cells get a 1 px gutter on every side.
+
+fn cell_dims(bb: @borrows *f64, gi: i32, ph: i32, nph: i32) i64 {
+    // packed as bw * 65536 + bh, plus px0/py0 via cell_org
+    let ox: f64 = (ph as f64) / (nph as f64);
+    let px0: i32 = m.floor_d(bb[gi * 4] + ox) as i32 - 1;
+    let px1: i32 = m.ceil_d(bb[gi * 4 + 1] + ox) as i32 + 1;
+    let py0: i32 = m.floor_d(bb[gi * 4 + 2]) as i32 - 1;
+    let py1: i32 = m.ceil_d(bb[gi * 4 + 3]) as i32 + 1;
+    return ((px1 - px0) as i64) * 65536 + ((py1 - py0) as i64);
+}
+
+fn layout(bb: @borrows *f64, count: i32, nph: i32, met: @borrows_mut *f64, write: bool) bool {
+    let pen_x: i32 = 1;
+    let row_y: i32 = 1;
     let row_h: i32 = 0;
-    let pad: i32 = 1;
+    let all: bool = true;
     let gi: i32 = 0;
     while (gi < count) {
-        let code: i32 = first + gi;
-        let adv_px: f64 = 0.0;
-        let have: bool = false;
-        if (ok != 0) {
-            chars[0] = (code & 255) as u8;
-            chars[1] = ((code >> 8) & 255) as u8;
-            unsafe {
-                have = CTFontGetGlyphsForCharacters(font, chars, glyphs, 1);
-                adv[0] = 0.0;
-                let _w: f64 = CTFontGetAdvancesForGlyphs(font, 0, glyphs, adv, 1);
-            }
-            adv_px = adv[0];
-        }
-        let cell_w: i32 = (adv_px + 4.0) as i32;
-        let cell_h: i32 = (ascent_v + descent_v + 4.0) as i32;
-        // Shelf packer. Committing the new row *before* drawing is what makes
-        // the atlas correct: without it every glyph after the first wrap is
-        // rasterized back into row one, on top of the glyphs already there, and
-        // the metrics that come out describe slices of the wrong characters.
-        if (pen_x + cell_w + pad > atlas_w() - 2) {
-            pen_x = 2;
-            row_y = row_y + row_h + pad;
-            row_h = 0;
-        }
-        if (cell_h > row_h) { row_h = cell_h; }
-        let nx: i32 = pen_x;
-        let ny: i32 = row_y;
-        if (ok != 0 && have) {
-            unsafe {
-                // The context is y-up; the baseline is `ascent` below the row's
-                // top edge, so its y is measured up from the atlas bottom.
-                pos[0] = (nx as f64) + 2.0;
-                pos[1] = (atlas_h() as f64) - ((ny as f64) + ascent_v);
-                CTFontDrawGlyphs(font, glyphs, pos, 1, ctx);
-            }
-        }
-        // Source rect = the glyph's own cell. No ink scan: the cell is cleared
-        // before the glyph is drawn, so nothing from a neighbour can bleed into
-        // it, and the rect is bounded by construction. That also removes the
-        // need for Core Text's bounding-box API (which returns CGRects, and an
-        // HFA return is a hard error at the @cabi boundary).
-        let cw: i32 = cell_w + 4;
-        if (ok != 0) {
-            let cy: i32 = 0;
-            while (cy < cell_h + 2) {
-                let cx: i32 = 0;
-                while (cx < cw) {
-                    let px2: i32 = nx + cx;
-                    let py2: i32 = ny + cy;
-                    if (px2 < atlas_w() && py2 < atlas_h()) {
-                        data[py2 * atlas_w() + px2] = 0;
-                    }
-                    cx = cx + 1;
+        if (bb[gi * 4] <= bb[gi * 4 + 1]) {
+            let ph: i32 = 0;
+            while (ph < nph) {
+                let dims: i64 = cell_dims(bb, gi, ph, nph);
+                let bw: i32 = (dims / 65536) as i32;
+                let bh: i32 = (dims - (bw as i64) * 65536) as i32;
+                if (pen_x + bw + 1 > atlas_w()) {
+                    pen_x = 1;
+                    row_y = row_y + row_h + 1;
+                    row_h = 0;
                 }
-                cy = cy + 1;
+                if (row_y + bh + 1 > atlas_h()) {
+                    all = false;
+                } else {
+                    if (write) {
+                        let ox: f64 = (ph as f64) / (nph as f64);
+                        let base: i32 = gi * metric_stride() + 2 + ph * 6;
+                        met[base] = pen_x as f64;
+                        met[base + 1] = row_y as f64;
+                        met[base + 2] = bw as f64;
+                        met[base + 3] = bh as f64;
+                        met[base + 4] = (m.floor_d(bb[gi * 4] + ox) as i32 - 1) as f64;
+                        met[base + 5] = (m.floor_d(bb[gi * 4 + 2]) as i32 - 1) as f64;
+                    }
+                    if (bh > row_h) { row_h = bh; }
+                    pen_x = pen_x + bw + 1;
+                }
+                ph = ph + 1;
             }
-        }
-        if (ok != 0 && have) {
-            unsafe {
-                pos[0] = (nx as f64) + 2.0;
-                pos[1] = (atlas_h() as f64) - ((ny as f64) + ascent_v);
-                CTFontDrawGlyphs(font, glyphs, pos, 1, ctx);
-            }
-        }
-        let base: i32 = gi * metric_stride();
-        met[base + 0] = (nx + 1) as f64;
-        met[base + 1] = (ny + 1) as f64;
-        met[base + 2] = (cw - 2) as f64;
-        met[base + 3] = (cell_h + 1) as f64;
-        met[base + 4] = adv_px;
-        met[base + 5] = ascent_v - 1.0;
-        if (adv_px > 0.0) {
-            pen_x = pen_x + cell_w + pad;
         }
         gi = gi + 1;
     }
+    return all;
+}
 
-    _zag_free(chars as *i8);
-    _zag_free(glyphs as *i8);
-    _zag_free(adv as *i8);
-    _zag_free(pos as *i8);
+
+// Rasterize one (glyph, phase) cell into the atlas.
+fn bake_cell(tt: @borrows_mut *ft.Ttf, nl: i32, ox: f64, px0: f64, py0: f64,
+             bw: i32, bh: i32, sx: i32, sy: i32, data: @borrows_mut *u8,
+             acc: @borrows_mut *f64) void {
+    let stride: i32 = bw + 3;
+    let z: i32 = 0;
+    while (z < stride * bh) { acc[z] = 0.0; z = z + 1; }
+    let e: i32 = 0;
+    while (e < nl) {
+        acc_line(acc, stride, bh,
+                 ft.ttf_lane(tt, e) + ox - px0,
+                 ft.ttf_lane(tt, e + 1) - py0,
+                 ft.ttf_lane(tt, e + 2) + ox - px0,
+                 ft.ttf_lane(tt, e + 3) - py0);
+        e = e + 4;
+    }
+    let yy: i32 = 0;
+    while (yy < bh) {
+        let run: f64 = 0.0;
+        let xx: i32 = 0;
+        while (xx < bw) {
+            run = run + acc[yy * stride + xx];
+            let c: f64 = m.min_d(m.abs_d(run), 1.0);
+            let v: i32 = (shape_cov(c) * 255.0 + 0.5) as i32;
+            if (v > 255) { v = 255; }
+            data[(sy + yy) * atlas_w() + sx + xx] = v as u8;
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+// Measure, pack and rasterize every glyph; returns the phase count used.
+fn bake(tt: @borrows_mut *ft.Ttf, fs: f64, track: f64, first: i32, count: i32,
+        met: @borrows_mut *f64, data: @borrows_mut *u8) i32 {
+    let bb: *f64 = _zag_malloc(count * 4 * 8) as *f64;
+    let gids: *i32 = _zag_malloc(count * 8) as *i32;
+    let acc: *f64 = _zag_malloc((atlas_w() + 3) * atlas_h() * 8) as *f64;
+    // Pass 1: outline extents and advances.
+    let gi: i32 = 0;
+    while (gi < count) {
+        let gid: i32 = ft.ttf_glyph(tt, first + gi);
+        gids[gi] = gid;
+        bb[gi * 4] = 1.0; bb[gi * 4 + 1] = 0.0;
+        bb[gi * 4 + 2] = 0.0; bb[gi * 4 + 3] = 0.0;
+        let nl: i32 = ft.ttf_outline(tt, gid, fs);
+        if (nl >= 4 && gid > 0 && (first + gi) != 32) {
+            let minx: f64 = ft.ttf_lane(tt, 0);
+            let maxx: f64 = minx;
+            let miny: f64 = ft.ttf_lane(tt, 1);
+            let maxy: f64 = miny;
+            let k: i32 = 0;
+            while (k < nl) {
+                let vx: f64 = ft.ttf_lane(tt, k);
+                let vy: f64 = ft.ttf_lane(tt, k + 1);
+                if (vx < minx) { minx = vx; }
+                if (vx > maxx) { maxx = vx; }
+                if (vy < miny) { miny = vy; }
+                if (vy > maxy) { maxy = vy; }
+                k = k + 2;
+            }
+            bb[gi * 4] = minx; bb[gi * 4 + 1] = maxx;
+            bb[gi * 4 + 2] = miny; bb[gi * 4 + 3] = maxy;
+        }
+        let adv: f64 = (ft.ttf_advance(tt, gid) as f64) * fs + track;
+        met[gi * metric_stride()] = adv;
+        gi = gi + 1;
+    }
+    // Choose the richest phase count that fits.
+    let nph: i32 = 4;
+    if (!layout(bb, count, nph, met, false)) { nph = 2; }
+    if (!layout(bb, count, nph, met, false)) { nph = 1; }
+    let _fit: bool = layout(bb, count, nph, met, true);
+
+    // Pass 2: rasterize every cell into its slot.
+    gi = 0;
+    while (gi < count) {
+        if (bb[gi * 4] <= bb[gi * 4 + 1]) {
+            let g2: i32 = gids[gi];
+            let nl: i32 = ft.ttf_outline(tt, g2, fs);
+            let ph: i32 = 0;
+            while (ph < nph) {
+                let base: i32 = gi * metric_stride() + 2 + ph * 6;
+                let bw: i32 = met[base + 2] as i32;
+                let bh: i32 = met[base + 3] as i32;
+                if (bw > 0 && bh > 0) {
+                    bake_cell(tt, nl, (ph as f64) / (nph as f64), met[base + 4], met[base + 5],
+                              bw, bh, met[base] as i32, met[base + 1] as i32, data, acc);
+                }
+                ph = ph + 1;
+            }
+        }
+        gi = gi + 1;
+    }
+    _zag_free(bb as *i8);
+    _zag_free(gids as *i8);
+    _zag_free(acc as *i8);
+    return nph;
+}
+
+// Bake every printable ASCII glyph at logical `px_size` for scale 1.
+pub fn atlas_new(family: @borrows []u8, px_size: f64) Atlas {
+    return atlas_new_scaled(family, px_size, 1.0);
+}
+
+// Bake at px_size * scale device pixels (scale 2.0 for a retina framebuffer).
+pub fn atlas_new_scaled(family: @borrows []u8, px_size: f64, scale: f64) Atlas {
+    let first: i32 = 32;
+    let count: i32 = 95;
+    let sc: f64 = scale;
+    if (sc < 0.25) { sc = 1.0; }
+    let dev: f64 = px_size * sc;
+    let nlanes: i32 = count * metric_stride();
+    let met: *f64 = _zag_malloc(nlanes * 8) as *f64;
+    let i: i32 = 0;
+    while (i < nlanes) { met[i] = 0.0; i = i + 1; }
+    let nbytes: i32 = atlas_w() * atlas_h();
+    let data: *u8 = _zag_malloc(nbytes) as *u8;
+    i = 0;
+    while (i < nbytes) { data[i] = 0; i = i + 1; }
+
+    let ok: i32 = 0;
+    let nph: i32 = 1;
+    let ascent_v: f64 = 0.0;
+    let descent_v: f64 = 0.0;
+    let leading_v: f64 = 0.0;
+
+    let tt: ft.Ttf = ft.ttf_open_inter(ft.ttf_find_dir(), weight_for(family));
+    if (ft.ttf_ok(&tt)) {
+        ok = 1;
+        let fs: f64 = dev / (ft.ttf_upem(&tt) as f64);
+        ascent_v = (ft.ttf_ascender(&tt) as f64) * fs;
+        descent_v = (0 - ft.ttf_descender(&tt)) as f64 * fs;
+        leading_v = (ft.ttf_line_gap(&tt) as f64) * fs;
+        let track: f64 = tracking_for(dev) * dev;
+
+        nph = bake(&tt, fs, track, first, count, met, data);
+    }
+    ft.ttf_free(&tt);
 
     return Atlas{
-        .ctx = ctx,
         .data = data,
-        .font = font,
         .met = met,
         .first = first,
         .count = count,
         .size = px_size,
+        .scale = sc,
+        .nph = nph,
         .slot = 0,
         .ascent = ascent_v,
         .descent = descent_v,
@@ -275,7 +418,7 @@ pub fn atlas_new(family: @borrows []u8, px_size: f64) Atlas {
 
 // ── measuring and drawing ─────────────────────────────────────────────────
 
-// Advance width of `s` in pixels. Unknown bytes (non-ASCII) advance by a third
+// Advance width of `s` in points. Unknown bytes (non-ASCII) advance by a third
 // of the em, which keeps a stray byte from collapsing a line.
 pub fn width(a: @borrows *Atlas, s: @borrows []u8) f64 {
     let w: f64 = 0.0;
@@ -283,45 +426,49 @@ pub fn width(a: @borrows *Atlas, s: @borrows []u8) f64 {
     while (i < s.len) {
         let gi: i32 = glyph_index(a, s[i] as i32);
         if (gi < 0) {
-            w = w + a.*.size * 0.33;
+            w = w + a.*.size * a.*.scale * 0.33;
         } else {
-            w = w + a.*.met[gi * metric_stride() + 4];
+            w = w + a.*.met[gi * metric_stride()];
         }
         i = i + 1;
     }
-    return w;
+    return w / a.*.scale;
 }
 
-// Draw `s` with its baseline at `y`, starting at `x`. Returns the end pen.
+// Draw `s` with its baseline at `y`, starting at `x` (points). Returns the end
+// pen in points. Glyphs sit at the nearest 1/nph pixel horizontally; the baseline
+// is rounded to a whole pixel so stems and x-heights stay crisp.
 pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
             s: @borrows []u8, color: m.V3, alpha: f64) f64 {
     if (alpha <= 0.0 || a.*.ok == 0) { return x; }
-    if (hdr.fb_recording(fb)) {
-                // Place every glyph and hand the run to the GPU as one command: the
-        // bounding box becomes the dispatch grid and the glyph list carries the
-        // per-glyph destination and atlas rects.
-        let first: i32 = cmds.glyph_count(fb);
-        let pen0: f64 = x;
-        let bx0: i32 = 2000000000;
-        let bx1: i32 = 0 - 2000000000;
-        let by0: i32 = 2000000000;
-        let by1: i32 = 0 - 2000000000;
-        let abase: i32 = a.*.slot * atlas_bytes_per_atlas();
-        let i: i32 = 0;
-        while (i < s.len) {
-            let gi: i32 = glyph_index(a, s[i] as i32);
-            if (gi >= 0) {
-                let mb: i32 = gi * metric_stride();
-                let sx: i32 = a.*.met[mb + 0] as i32;
-                let sy: i32 = a.*.met[mb + 1] as i32;
-                let gw: i32 = a.*.met[mb + 2] as i32;
-                let gh: i32 = a.*.met[mb + 3] as i32;
-                if (gw > 0 && gh > 0) {
-                    let dx0: i32 = m.floor_d(pen0) as i32;
-                    let dy0: i32 = m.floor_d(y - a.*.met[mb + 5]) as i32;
-                    // The glyph's atlas offset: every atlas is the same size and
-                    // they are uploaded contiguously, so the index * bytes lands
-                    // on this atlas's first byte in the blob.
+    let nph: i32 = a.*.nph;
+    let fs: f64 = hdr.fb_scale(fb);
+    let base_y: i32 = m.floor_d(y * fs + 0.5) as i32;
+    let recording: bool = hdr.fb_recording(fb);
+    let first: i32 = 0;
+    let bx0: i32 = 2000000000;
+    let bx1: i32 = 0 - 2000000000;
+    let by0: i32 = 2000000000;
+    let by1: i32 = 0 - 2000000000;
+    let abase: i32 = a.*.slot * atlas_bytes_per_atlas();
+    if (recording) { first = cmds.glyph_count(fb); }
+    let pen: f64 = x * fs;
+    let i: i32 = 0;
+    while (i < s.len) {
+        let gi: i32 = glyph_index(a, s[i] as i32);
+        if (gi >= 0) {
+            let ip: i32 = m.floor_d(pen) as i32;
+            let ph: i32 = ((pen - (ip as f64)) * (nph as f64) + 0.5) as i32;
+            if (ph >= nph) { ph = 0; ip = ip + 1; }
+            let mb: i32 = gi * metric_stride() + 2 + ph * 6;
+            let sx: i32 = a.*.met[mb] as i32;
+            let sy: i32 = a.*.met[mb + 1] as i32;
+            let gw: i32 = a.*.met[mb + 2] as i32;
+            let gh: i32 = a.*.met[mb + 3] as i32;
+            if (gw > 0 && gh > 0) {
+                let dx0: i32 = ip + (a.*.met[mb + 4] as i32);
+                let dy0: i32 = base_y + (a.*.met[mb + 5] as i32);
+                if (recording) {
                     let _g: i32 = cmds.glyph_add(fb, dx0 as f64, dy0 as f64,
                                                  gw as f64, gh as f64,
                                                  sx as f64, sy as f64, abase);
@@ -329,54 +476,35 @@ pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
                     if (dy0 < by0) { by0 = dy0; }
                     if (dx0 + gw > bx1) { bx1 = dx0 + gw; }
                     if (dy0 + gh > by1) { by1 = dy0 + gh; }
+                } else {
+                    let yy: i32 = 0;
+                    while (yy < gh) {
+                        let xx: i32 = 0;
+                        while (xx < gw) {
+                            let cov8: u8 = a.*.data[(sy + yy) * atlas_w() + (sx + xx)];
+                            if (cov8 != 0) {
+                                let cov: f64 = (cov8 as f64) / 255.0;
+                                hdr.fb_blend(fb, dx0 + xx, dy0 + yy, color, alpha * cov);
+                            }
+                            xx = xx + 1;
+                        }
+                        yy = yy + 1;
+                    }
                 }
-                pen0 = pen0 + a.*.met[mb + 4];
-            } else {
-                pen0 = pen0 + a.*.size * 0.33;
             }
-            i = i + 1;
+            pen = pen + a.*.met[gi * metric_stride()];
+        } else {
+            pen = pen + a.*.size * a.*.scale * 0.33;
         }
+        i = i + 1;
+    }
+    if (recording) {
         let n: i32 = cmds.glyph_count(fb) - first;
         if (n > 0) {
             cmds.glyph_run(fb, first, n, bx0 as f64, by0 as f64, color, alpha);
         }
-        return pen0;
     }
-    let pen: f64 = x;
-    let i: i32 = 0;
-    while (i < s.len) {
-        let gi: i32 = glyph_index(a, s[i] as i32);
-        if (gi >= 0) {
-            let b: i32 = gi * metric_stride();
-            let sx: i32 = a.*.met[b + 0] as i32;
-            let sy: i32 = a.*.met[b + 1] as i32;
-            let gw: i32 = a.*.met[b + 2] as i32;
-            let gh: i32 = a.*.met[b + 3] as i32;
-            if (gw > 0 && gh > 0) {
-                let dx0: i32 = m.floor_d(pen) as i32;
-                let dy0: i32 = m.floor_d(y - a.*.met[b + 5]) as i32;
-                let yy: i32 = 0;
-                while (yy < gh) {
-                    let xx: i32 = 0;
-                    while (xx < gw) {
-                        let cov8: u8 = a.*.data[(sy + yy) * atlas_w() + (sx + xx)];
-                        if (cov8 != 0) {
-                            let cov: f64 = (cov8 as f64) / 255.0;
-                            let al: f64 = alpha * cov;
-                            hdr.fb_blend(fb, dx0 + xx, dy0 + yy, color, al);
-                        }
-                        xx = xx + 1;
-                    }
-                    yy = yy + 1;
-                }
-            }
-            pen = pen + a.*.met[b + 4];
-        } else {
-            pen = pen + a.*.size * 0.33;
-        }
-        i = i + 1;
-    }
-    return pen;
+    return pen / fs;
 }
 
 // Draw centred in [x, x+w].

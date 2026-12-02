@@ -19,6 +19,7 @@
 @import("../ui/kit.zag") as ui
 @import("../render/gpu.zag") as gp
 @import("../render/cmds.zag") as cmds
+@import("../render/png_gpu.zag") as gpng
 @import("centre.zag") as appui
 
 fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
@@ -32,9 +33,15 @@ fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
 }
 
 // "<dir>/f<number>.png", built by hand into a fixed buffer.
+// Returns the length, or -1 when `dir` does not fit (the caller must stop: a
+// truncated directory used to write the frames somewhere else, silently).
+fn path_cap() i32 { return 1024; }
+
 fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
+    // dir + "/f" + up to 10 digits + ".png"
+    if (dir.len + 17 > path_cap()) { return 0 - 1; }
     let i: i32 = 0;
-    while (i < dir.len && i < 80) {
+    while (i < dir.len) {
         buf[i] = dir[i];
         i = i + 1;
     }
@@ -66,11 +73,13 @@ fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
 
 // Staging caps, in pixels: the panel's sample region and its own box. Sized once
 // so a frame never allocates.
-fn BG_PX() i32 { return 700 * 520; }
-fn OUT_PX() i32 { return 560 * 400; }
-// The shadow's box: the panel plus its falloff reach on every side, so it is
-// larger than the panel itself and cannot share OUT_PX.
-fn SH_PX() i32 { return 760 * 660; }
+// All are in device pixels, so they grow with the square of the scale.
+fn BG_PX(sc: f64) i32 { return hdr.fb_px(700, sc) * hdr.fb_px(520, sc); }
+fn OUT_PX(sc: f64) i32 { return hdr.fb_px(560, sc) * hdr.fb_px(400, sc); }
+// The shadow's box. It is clamped to the frame (a shadow outside the framebuffer
+// is discarded anyway), so one frame's worth is its upper bound and the card's
+// shadow — wider than the window it belongs to — fits.
+fn SH_PX(sc: f64) i32 { return hdr.fb_px(appui.W(), sc) * hdr.fb_px(appui.H(), sc); }
 
 fn main() i32 {
     let mode: []u8 = "still";
@@ -84,36 +93,48 @@ fn main() i32 {
     if (_zag_argc() > 4) { f1 = _zag_str_to_i64(_zag_arg(4)) as i32; }
     if (_zag_argc() > 5) { step = _zag_str_to_i64(_zag_arg(5)) as i32; }
     if (step < 1) { step = 1; }
+    // Device scale (pixels per point), whole numbers: argv[6], default 2.
+    let scale_i: i32 = 2;
+    if (_zag_argc() > 6) { scale_i = _zag_str_to_i64(_zag_arg(6)) as i32; }
+    if (scale_i < 1) { scale_i = 1; }
+    let sc: f64 = scale_i as f64;
+    let pw: i32 = hdr.fb_px(appui.W(), sc);
+    let ph: i32 = hdr.fb_px(appui.H(), sc);
 
     let p: ui.Pal = ui.palette();
-    let a_title: text.Atlas = text.atlas_new("SF Pro Display", 26.0);
-    let a_body: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
-    let a_small: text.Atlas = text.atlas_new("SF Pro Text", 12.0);
+    let a_title: text.Atlas = text.atlas_new_scaled("SF Pro Display", 26.0, sc);
+    let a_body: text.Atlas = text.atlas_new_scaled("SF Pro Text", 15.0, sc);
+    let a_small: text.Atlas = text.atlas_new_scaled("SF Pro Text", 12.0, sc);
 
-    let bg: hdr.Fb = hdr.fb_new(appui.W(), appui.H());
-    appui.wallpaper(&bg);
-    appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+    // The static layer. It is baked after the GPU opens: recorded and resolved by
+    // the frame executor when there is one, rasterized here only as a fallback.
+    let bg: hdr.Fb = hdr.fb_new_scaled(appui.W(), appui.H(), sc);
 
-    let fb: hdr.Fb = hdr.fb_new(appui.W(), appui.H());
+    let fb: hdr.Fb = hdr.fb_new_scaled(appui.W(), appui.H(), sc);
     let app: appui.App = appui.app_new();
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX(),
-                              appui.W() * appui.H(), SH_PX());
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(sc), OUT_PX(sc), pw * ph, SH_PX(sc));
     let capbuf: *u8 = _zag_malloc(256) as *u8;
     let caplen: i32 = gp.report(&gpu, capbuf, 256);
     _zag_println(capbuf[0..caplen]);
     _zag_free(capbuf as *i8);
     let ctx: ui.Ctx = ui.ctx_new();
     let pctbuf: *u8 = _zag_malloc(8) as *u8;
-    let buf: *u8 = _zag_malloc(appui.W() * appui.H() * 3) as *u8;
+    let buf: *u8 = _zag_malloc(pw * ph * 3) as *u8;
     let lut: *f64 = hdr.srgb_lut_new();
-    let pathbuf: *u8 = _zag_malloc(96) as *u8;
+    let pathbuf: *u8 = _zag_malloc(path_cap()) as *u8;
+    // The PNG encoder runs on the GPU too: the frame's RGB8 goes up once and the
+    // whole stored-deflate stream, chunk framing and checksums are built there.
+    let pngd: gpng.PngGpu = gpng.png_gpu_new(gpu.dev.dev, gpu.dev.queue, pw, ph);
 
     // ── the GPU frame path ──
     // The framebuffer and the draw list live on the GPU: the widget layer
     // records commands into `cm`, the GPU resolves them, and only the encoded
     // RGB8 comes back. The CPU path below is the fallback and the reference.
-    let gpu_frame: i32 = gp.fbg_begin(&gpu, appui.W(), appui.H());
+    let gpu_frame: i32 = gp.fbg_begin(&gpu, pw, ph);
     let atlases_ok: i32 = 0;
+    // Whether the host framebuffer `bg` has been baked as well, which only the
+    // CPU fallback needs; the GPU path starts every frame from `bg_g`.
+    let baked_cpu: i32 = 0;
     if (gpu_frame != 0) {
         text.set_slot(&a_title, 0);
         text.set_slot(&a_body, 1);
@@ -122,14 +143,32 @@ fn main() i32 {
         let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
         let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
         if (a0 == 1 && a1 == 1 && a2 == 1) { atlases_ok = 1; }
-        // The baked background goes up once; every frame starts from a GPU copy.
-        if (gp.fbg_upload(&gpu, &bg) == 0) { atlases_ok = 0; }
+        // The background is recorded and baked on the GPU — the same draws the
+        // CPU fallback makes, resolved by the frame executor. Every frame then
+        // starts from a GPU copy of it.
+        if (atlases_ok == 1) {
+            cmds.reset(&bg);
+            cmds.glyph_reset(&bg);
+            hdr.fb_set_record(&bg, 1);
+            appui.wallpaper(&bg);
+            appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+            hdr.fb_set_record(&bg, 0);
+            if (gp.fbg_bake(&gpu, &bg) == 0) { atlases_ok = 0; }
+        }
     }
 
     let is_frames: i32 = 0;
     if (_zag_strcmp(mode, "frames")) { is_frames = 1; }
 
     let t0: i64 = _zag_clock_monotonic_ms();
+    let rec_ms: i32 = 0;
+    let res_ms: i32 = 0;
+    let png_ms: i32 = 0;
+    let ncmds: i32 = 0;
+    let png_ok: i32 = 0;
+    let write_fail: i32 = 0;
+    let cpu_frames: i32 = 0;
+
     let f: i32 = f0;
     let n: i32 = f1;
     while (f < n) {
@@ -145,6 +184,7 @@ fn main() i32 {
         ui.ctx_begin(&ctx, mx, my, now_down, press, release, (f as f64) * dt, dt);
 
         let on_gpu: i32 = 0;
+        let t_rec0: i64 = _zag_clock_monotonic_ms();
         if (gpu_frame == 1 && atlases_ok == 1) {
             cmds.reset(&fb);
             cmds.glyph_reset(&fb);
@@ -153,20 +193,24 @@ fn main() i32 {
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
             draw_pointer(&fb, &p, mx, my, now_down);
             hdr.fb_set_record(&fb, 0);
-            let ncmd: i32 = gp.fbg_resolve(&gpu, &fb);
-            if (f == f0) {
-                _zag_print("  cmds="); print_i32(cmds.count(&fb));
-                _zag_print(" fills="); print_i32(gp.fills(&gpu));
-                _zag_print(" glyphs="); print_i32(gp.glyph_runs(&gpu));
-                _zag_print(" panels="); print_i32(gp.panels(&gpu));
-                _zag_println("");
-            }
-            if (ncmd > 0) {
-                if (gp.fbg_encode(&gpu, buf) == 1) { on_gpu = 1; }
-            }
+            let t_rec1: i64 = _zag_clock_monotonic_ms();
+            // Resolve and encode in one command buffer: one round trip to the
+            // GPU for the whole frame.
+            let ncmd: i32 = gp.fbg_resolve_encode(&gpu, &fb, buf);
+            let t_res1: i64 = _zag_clock_monotonic_ms();
+            rec_ms = rec_ms + (t_rec1 - t_rec0) as i32;
+            res_ms = res_ms + (t_res1 - t_rec1) as i32;
+            ncmds = ncmds + ncmd;
+            if (ncmd > 0) { on_gpu = 1; }
         }
         if (on_gpu == 0) {
-            // CPU fallback: the same draws, rasterized as before.
+            // CPU fallback: the same draws, rasterized as before. The background
+            // is baked here on first use if the GPU did not bake it.
+            if (baked_cpu == 0) {
+                appui.wallpaper(&bg);
+                appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+                baked_cpu = 1;
+            }
             hdr.fb_copy(&fb, &bg);
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
             draw_pointer(&fb, &p, mx, my, now_down);
@@ -175,22 +219,70 @@ fn main() i32 {
                 hdr.fb_to_rgb8_lut(&fb, buf, lut);
             }
         }
+        let wrote: i32 = 0 - 1;
+        let t_png0: i64 = _zag_clock_monotonic_ms();
+        if (gpng.png_gpu_ok(&pngd)) { png_ok = png_ok + 1; }
         if (is_frames != 0) {
             let plen: i32 = frame_path(out, f, pathbuf);
-            let path: []u8 = pathbuf[0..plen];
-            let _rc: i32 = png.write_rgb8(path, appui.W(), appui.H(), buf);
+            if (plen < 0) {
+                _zag_println("error: output directory path is too long (max ~1000 bytes)");
+            } else {
+                let path: []u8 = pathbuf[0..plen];
+                if (gpng.png_gpu_ok(&pngd)) { wrote = gpng.png_gpu_write(&pngd, path, buf); }
+                if (wrote != 0) { wrote = png.write_rgb8(path, pw, ph, buf); }
+            }
         } else {
-            let _rc: i32 = png.write_rgb8(out, appui.W(), appui.H(), buf);
+            if (gpng.png_gpu_ok(&pngd)) { wrote = gpng.png_gpu_write(&pngd, out, buf); }
+            if (wrote != 0) { wrote = png.write_rgb8(out, pw, ph, buf); }
         }
+        if (wrote != 0) {
+            _zag_println("error: PNG write failed (bad path, or no space)");
+            write_fail = write_fail + 1;
+        }
+        if (on_gpu == 0) { cpu_frames = cpu_frames + 1; }
+        png_ms = png_ms + (_zag_clock_monotonic_ms() - t_png0) as i32;
         f = f + step;
     }
     let t1: i64 = _zag_clock_monotonic_ms();
-    _zag_print("frames=");
+    _zag_print("scale=");
+    print_i32(scale_i);
+    _zag_print(" px=");
+    print_i32(pw);
+    _zag_print("x");
+    print_i32(ph);
+    _zag_print(" gpu_frame=");
+    print_i32(gpu_frame);
+    _zag_print(" atlases=");
+    print_i32(atlases_ok);
+    _zag_print(" cpu_frames=");
+    print_i32(cpu_frames);
+    _zag_print(" write_fail=");
+    print_i32(write_fail);
+    _zag_print(" frames=");
     print_i32((n - f0 + step - 1) / step);
     _zag_print(" ms=");
     print_i32((t1 - t0) as i32);
-    _zag_println("");
+    // Where a frame's time goes, since it is all off the CPU now: recording the
+    // command list, resolving it on the GPU (with the encode and its readback),
+    // and writing the PNG. `pnggpu` is the count of frames whose PNG the GPU
+    // encoded, so a silent fallback to the CPU writer cannot read as a pass.
+    _zag_print(" rec=");
+    print_i32(rec_ms);
+    _zag_print(" resolve=");
+    print_i32(res_ms);
+    _zag_print(" png=");
+    print_i32(png_ms);
+    _zag_print(" cmds=");
+    print_i32(ncmds);
+    _zag_print(" pnggpu=");
+    print_i32(png_ok);
 
+    _zag_println("");
+    if (cpu_frames > 0 || gpu_frame == 0 || atlases_ok == 0) {
+        _zag_println("WARNING: frames fell back to the CPU path");
+    }
+
+    gpng.png_gpu_free(&pngd);
     _zag_free(pathbuf as *i8);
     _zag_free(pctbuf as *i8);
     _zag_free(buf as *i8);

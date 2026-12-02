@@ -1,0 +1,505 @@
+// render/ttf.zag — a small TrueType reader for the compositor's text.
+//
+// Pure Zag, written to the edition-2027 ownership rules (every pointer a helper
+// touches is a `@borrows` parameter, every allocation is an `@owned` field of
+// `Ttf`). It reads exactly what Inter needs and what gfx/font.zag reads: head,
+// hhea, maxp, hmtx, cmap (formats 4 and 12), loca and glyf (simple and
+// composite). Hinting instructions are ignored — glyphs are scaled outlines.
+//
+// An outline is a flat list of line segments, x0 y0 x1 y1 per edge, in device
+// pixels with y pointing DOWN and the baseline at y = 0. Quadratic curves are
+// flattened adaptively. Composite glyphs are decoded straight into the same
+// list and the component's range is translated in place, so decoding never
+// allocates.
+
+@import("../core/math.zag") as m
+
+@import("std:rt")
+
+fn font_cap() i32 { return 524288; }
+fn pts_cap() i32 { return 4096; }
+fn edge_cap() i32 { return 131072; }     // f64 lanes: 32768 edges
+
+@resource
+pub struct Ttf {
+    data: @owned(_zag_free) *u8,
+    dlen: i32,
+    ok: i32,
+    upem: i32,
+    loca_long: i32,
+    num_glyphs: i32,
+    n_hmetrics: i32,
+    ascender: i32,
+    descender: i32,
+    line_gap: i32,
+    t_hhea: i32,
+    t_hmtx: i32,
+    t_cmap: i32,
+    t_loca: i32,
+    t_glyf: i32,
+    cmap_sub: i32,
+    cmap_fmt: i32,
+    // scratch, allocated once
+    flags: @owned(_zag_free) *u8,
+    pxs: @owned(_zag_free) *f64,
+    pys: @owned(_zag_free) *f64,
+    ov: @owned(_zag_free) *f64,
+    on: i32,          // f64 lanes used in `ov`
+}
+
+fn u8at(t: @borrows *Ttf, o: i32) i32 {
+    if (o < 0 || o >= t.*.dlen) { return 0; }
+    return t.*.data[o] as i32;
+}
+
+fn u16at(t: @borrows *Ttf, o: i32) i32 {
+    return u8at(t, o) * 256 + u8at(t, o + 1);
+}
+
+fn i16at(t: @borrows *Ttf, o: i32) i32 {
+    let v: i32 = u16at(t, o);
+    if (v >= 32768) { return v - 65536; }
+    return v;
+}
+
+fn u32at(t: @borrows *Ttf, o: i32) i32 {
+    return u16at(t, o) * 65536 + u16at(t, o + 2);
+}
+
+fn tag4(a: i32, b: i32, c: i32, d: i32) i32 {
+    return a * 16777216 + b * 65536 + c * 256 + d;
+}
+
+fn find_table(t: @borrows *Ttf, tag: i32) i32 {
+    let n: i32 = u16at(t, 4);
+    let i: i32 = 0;
+    while (i < n) {
+        let rec: i32 = 12 + i * 16;
+        if (u32at(t, rec) == tag) { return u32at(t, rec + 8); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cmap_select(t: @borrows_mut *Ttf) void {
+    if (t.*.t_cmap < 0) { return; }
+    let n: i32 = u16at(t, t.*.t_cmap + 2);
+    let i: i32 = 0;
+    let best: i32 = 0 - 1;
+    let best_score: i32 = 0 - 1;
+    while (i < n) {
+        let rec: i32 = t.*.t_cmap + 4 + i * 8;
+        let plat: i32 = u16at(t, rec);
+        let enc: i32 = u16at(t, rec + 2);
+        let off: i32 = t.*.t_cmap + u32at(t, rec + 4);
+        let fmt: i32 = u16at(t, off);
+        let score: i32 = 0;
+        if (plat == 3 && enc == 10 && fmt == 12) { score = 100; }
+        else if (plat == 3 && enc == 1 && fmt == 4) { score = 80; }
+        else if (plat == 0 && fmt == 4) { score = 60; }
+        else if (fmt == 4) { score = 40; }
+        else if (fmt == 12) { score = 50; }
+        if (score > best_score) { best_score = score; best = off; }
+        i = i + 1;
+    }
+    if (best >= 0) {
+        t.*.cmap_sub = best;
+        t.*.cmap_fmt = u16at(t, best);
+    }
+}
+
+// Which candidate directory holds the bundled Inter files (relative to the
+// working directory, as kit/kit.zag does it). -1 when none does.
+pub fn ttf_find_dir() i32 {
+    if (_zag_file_exists("gfx/fonts/Inter-Regular.ttf") != 0) { return 0; }
+    if (_zag_file_exists("zagkit/gfx/fonts/Inter-Regular.ttf") != 0) { return 1; }
+    if (_zag_file_exists("../gfx/fonts/Inter-Regular.ttf") != 0) { return 2; }
+    if (_zag_file_exists("../zagkit/gfx/fonts/Inter-Regular.ttf") != 0) { return 3; }
+    if (_zag_file_exists("fonts/Inter-Regular.ttf") != 0) { return 4; }
+    return 0 - 1;
+}
+
+// Read candidate file `sel` (dir * 3 + weight) into `out`; returns the byte
+// count, or 0 when it cannot be read. The path is spelled out as literals so the
+// read has no borrowed path to alias.
+fn slurp(sel: i32, out: @borrows_mut *u8, cap: i32) i32 {
+    let raw: []u8 = "";
+    if (sel < 0) { return 0; }
+    if (sel == 0) { raw = _zag_read_file("gfx/fonts/Inter-Regular.ttf"); }
+    else if (sel == 1) { raw = _zag_read_file("gfx/fonts/Inter-Medium.ttf"); }
+    else if (sel == 2) { raw = _zag_read_file("gfx/fonts/Inter-SemiBold.ttf"); }
+    else if (sel == 3) { raw = _zag_read_file("zagkit/gfx/fonts/Inter-Regular.ttf"); }
+    else if (sel == 4) { raw = _zag_read_file("zagkit/gfx/fonts/Inter-Medium.ttf"); }
+    else if (sel == 5) { raw = _zag_read_file("zagkit/gfx/fonts/Inter-SemiBold.ttf"); }
+    else if (sel == 6) { raw = _zag_read_file("../gfx/fonts/Inter-Regular.ttf"); }
+    else if (sel == 7) { raw = _zag_read_file("../gfx/fonts/Inter-Medium.ttf"); }
+    else if (sel == 8) { raw = _zag_read_file("../gfx/fonts/Inter-SemiBold.ttf"); }
+    else if (sel == 9) { raw = _zag_read_file("../zagkit/gfx/fonts/Inter-Regular.ttf"); }
+    else if (sel == 10) { raw = _zag_read_file("../zagkit/gfx/fonts/Inter-Medium.ttf"); }
+    else if (sel == 11) { raw = _zag_read_file("../zagkit/gfx/fonts/Inter-SemiBold.ttf"); }
+    else if (sel == 12) { raw = _zag_read_file("fonts/Inter-Regular.ttf"); }
+    else if (sel == 13) { raw = _zag_read_file("fonts/Inter-Medium.ttf"); }
+    else if (sel == 14) { raw = _zag_read_file("fonts/Inter-SemiBold.ttf"); }
+    let n: i32 = raw.len;
+    if (n > cap) { n = 0; }
+    let i: i32 = 0;
+    while (i < n) { out[i] = raw[i]; i = i + 1; }
+    _zag_free(_zag_slice_ptr(raw));
+    if (n < 0) { return 0; }
+    return n;
+}
+
+// Open Inter in `weight` (0 Regular, 1 Medium, 2 SemiBold) from candidate
+// directory `dir` (see ttf_find_dir).
+pub fn ttf_open_inter(dir: i32, weight: i32) Ttf {
+    let tt: Ttf = Ttf{
+        .data = _zag_malloc(font_cap()) as *u8, .dlen = 0, .ok = 1, .upem = 2048,
+        .loca_long = 1, .num_glyphs = 0,
+        .n_hmetrics = 0, .ascender = 0, .descender = 0, .line_gap = 0,
+        .t_hhea = 0 - 1, .t_hmtx = 0 - 1, .t_cmap = 0 - 1, .t_loca = 0 - 1,
+        .t_glyf = 0 - 1, .cmap_sub = 0 - 1, .cmap_fmt = 0,
+        .flags = _zag_malloc(pts_cap()) as *u8,
+        .pxs = _zag_malloc(pts_cap() * 8) as *f64,
+        .pys = _zag_malloc(pts_cap() * 8) as *f64,
+        .ov = _zag_malloc(edge_cap() * 8) as *f64,
+        .on = 0,
+    };
+    tt.dlen = slurp(dir * 3 + weight, tt.data, font_cap());
+    let ok: i32 = 1;
+    if (tt.dlen < 12) { ok = 0; }
+    tt.ok = ok;
+    if (ok == 0) { return tt; }
+    let t_head: i32 = find_table(&tt, tag4(104, 101, 97, 100));
+    tt.t_hhea = find_table(&tt, tag4(104, 104, 101, 97));
+    let t_maxp: i32 = find_table(&tt, tag4(109, 97, 120, 112));
+    tt.t_hmtx = find_table(&tt, tag4(104, 109, 116, 120));
+    tt.t_cmap = find_table(&tt, tag4(99, 109, 97, 112));
+    tt.t_loca = find_table(&tt, tag4(108, 111, 99, 97));
+    tt.t_glyf = find_table(&tt, tag4(103, 108, 121, 102));
+    let os2: i32 = find_table(&tt, tag4(79, 83, 47, 50));
+    if (t_head >= 0) {
+        tt.upem = u16at(&tt, t_head + 18);
+        tt.loca_long = i16at(&tt, t_head + 50);
+    }
+    if (tt.t_hhea >= 0) {
+        tt.ascender = i16at(&tt, tt.t_hhea + 4);
+        tt.descender = i16at(&tt, tt.t_hhea + 6);
+        tt.line_gap = i16at(&tt, tt.t_hhea + 8);
+        tt.n_hmetrics = u16at(&tt, tt.t_hhea + 34);
+    }
+    if (t_maxp >= 0) { tt.num_glyphs = u16at(&tt, t_maxp + 4); }
+    if (os2 >= 0) {
+        let fs: i32 = u16at(&tt, os2 + 62);
+        if ((fs & 128) != 0) {
+            tt.ascender = i16at(&tt, os2 + 68);
+            tt.descender = i16at(&tt, os2 + 70);
+            tt.line_gap = i16at(&tt, os2 + 72);
+        }
+    }
+    cmap_select(&tt);
+    if (tt.t_glyf < 0 || tt.t_loca < 0 || tt.t_cmap < 0 || tt.num_glyphs <= 0) { tt.ok = 0; }
+    return tt;
+}
+
+pub fn ttf_free(t: @consumes *Ttf) void {
+    _zag_free(t.*.flags as *i8);
+    _zag_free(t.*.pxs as *i8);
+    _zag_free(t.*.pys as *i8);
+    _zag_free(t.*.ov as *i8);
+    _zag_free(t.*.data as *i8);
+}
+
+pub fn ttf_ok(t: @borrows *Ttf) bool { return t.*.ok != 0; }
+pub fn ttf_upem(t: @borrows *Ttf) i32 { return t.*.upem; }
+pub fn ttf_ascender(t: @borrows *Ttf) i32 { return t.*.ascender; }
+pub fn ttf_descender(t: @borrows *Ttf) i32 { return t.*.descender; }
+pub fn ttf_line_gap(t: @borrows *Ttf) i32 { return t.*.line_gap; }
+
+// ── cmap / hmtx / loca ────────────────────────────────────────────────────
+
+fn glyph_index_12(t: @borrows *Ttf, code: i32) i32 {
+    let base: i32 = t.*.cmap_sub;
+    let n: i32 = u32at(t, base + 12);
+    let i: i32 = 0;
+    while (i < n) {
+        let g: i32 = base + 16 + i * 12;
+        let s: i32 = u32at(t, g);
+        let e: i32 = u32at(t, g + 4);
+        if (code >= s && code <= e) { return u32at(t, g + 8) + (code - s); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn glyph_index_4(t: @borrows *Ttf, code: i32) i32 {
+    let base: i32 = t.*.cmap_sub;
+    let seg_x2: i32 = u16at(t, base + 6);
+    let segs: i32 = seg_x2 / 2;
+    let end_base: i32 = base + 14;
+    let start_base: i32 = end_base + seg_x2 + 2;
+    let delta_base: i32 = start_base + seg_x2;
+    let range_base: i32 = delta_base + seg_x2;
+    let i: i32 = 0;
+    while (i < segs) {
+        let end_c: i32 = u16at(t, end_base + i * 2);
+        if (code <= end_c) {
+            let start_c: i32 = u16at(t, start_base + i * 2);
+            if (code < start_c) { return 0; }
+            let delta: i32 = i16at(t, delta_base + i * 2);
+            let ro: i32 = u16at(t, range_base + i * 2);
+            if (ro == 0) { return (code + delta) & 65535; }
+            let slot: i32 = range_base + i * 2;
+            let g1: i32 = u16at(t, slot + ro + (code - start_c) * 2);
+            if (g1 == 0) { return 0; }
+            return (g1 + delta) & 65535;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn ttf_glyph(t: @borrows *Ttf, code: i32) i32 {
+    if (t.*.cmap_sub < 0) { return 0; }
+    if (t.*.cmap_fmt == 12) { return glyph_index_12(t, code); }
+    return glyph_index_4(t, code);
+}
+
+// Advance in font units.
+pub fn ttf_advance(t: @borrows *Ttf, gid: i32) i32 {
+    if (t.*.t_hmtx < 0 || t.*.n_hmetrics <= 0) { return t.*.upem / 2; }
+    let i: i32 = gid;
+    if (i >= t.*.n_hmetrics) { i = t.*.n_hmetrics - 1; }
+    return u16at(t, t.*.t_hmtx + i * 4);
+}
+
+fn glyph_offset(t: @borrows *Ttf, gid: i32) i32 {
+    if (t.*.t_loca < 0 || gid < 0 || gid >= t.*.num_glyphs) { return 0 - 1; }
+    let a: i32 = 0;
+    let b: i32 = 0;
+    if (t.*.loca_long != 0) {
+        a = u32at(t, t.*.t_loca + gid * 4);
+        b = u32at(t, t.*.t_loca + gid * 4 + 4);
+    } else {
+        a = u16at(t, t.*.t_loca + gid * 2) * 2;
+        b = u16at(t, t.*.t_loca + gid * 2 + 2) * 2;
+    }
+    if (b <= a) { return 0 - 1; }     // empty glyph (space)
+    return a;
+}
+
+// ── outline decoding ──────────────────────────────────────────────────────
+
+fn push_line(t: @borrows_mut *Ttf, x0: f64, y0: f64, x1: f64, y1: f64) void {
+    let n: i32 = t.*.on;
+    if (n + 4 > edge_cap()) { return; }
+    t.*.ov[n] = x0;
+    t.*.ov[n + 1] = y0;
+    t.*.ov[n + 2] = x1;
+    t.*.ov[n + 3] = y1;
+    t.*.on = n + 4;
+}
+
+fn quad_flatten(t: @borrows_mut *Ttf, x0: f64, y0: f64, cx: f64, cy: f64,
+                x1: f64, y1: f64) void {
+    // Step count from the control-point deviation: ~0.1 px flatness.
+    let dx: f64 = x0 - 2.0 * cx + x1;
+    let dy: f64 = y0 - 2.0 * cy + y1;
+    let dev: f64 = m.sqrt_d(dx * dx + dy * dy);
+    let steps: i32 = (m.sqrt_d(dev * 2.5)) as i32 + 1;
+    if (steps > 16) { steps = 16; }
+    let px: f64 = x0;
+    let py: f64 = y0;
+    let i: i32 = 1;
+    while (i <= steps) {
+        let u: f64 = (i as f64) / (steps as f64);
+        let iu: f64 = 1.0 - u;
+        let qx: f64 = iu * iu * x0 + 2.0 * iu * u * cx + u * u * x1;
+        let qy: f64 = iu * iu * y0 + 2.0 * iu * u * cy + u * u * y1;
+        push_line(t, px, py, qx, qy);
+        px = qx;
+        py = qy;
+        i = i + 1;
+    }
+}
+
+fn emit_contour(t: @borrows_mut *Ttf, start: i32, endp: i32) void {
+    let n: i32 = endp - start + 1;
+    if (n < 2) { return; }
+    let first_on: i32 = 0 - 1;
+    let k: i32 = 0;
+    while (k < n) {
+        if ((t.*.flags[start + k] as i32 & 1) != 0) { first_on = k; break; }
+        k = k + 1;
+    }
+    let sx: f64 = 0.0;
+    let sy: f64 = 0.0;
+    if (first_on >= 0) {
+        sx = t.*.pxs[start + first_on];
+        sy = t.*.pys[start + first_on];
+    } else {
+        sx = (t.*.pxs[start] + t.*.pxs[start + 1]) * 0.5;
+        sy = (t.*.pys[start] + t.*.pys[start + 1]) * 0.5;
+    }
+    let cx: f64 = sx;
+    let cy: f64 = sy;
+    let idx0: i32 = 0;
+    if (first_on >= 0) { idx0 = first_on + 1; }
+    let steps: i32 = n + 1;
+    let i: i32 = 0;
+    while (i < steps) {
+        let pi: i32 = start + ((idx0 + i) % n);
+        let px: f64 = t.*.pxs[pi];
+        let py: f64 = t.*.pys[pi];
+        if (((t.*.flags[pi] as i32) & 1) != 0) {
+            push_line(t, cx, cy, px, py);
+            cx = px;
+            cy = py;
+        } else {
+            let ni: i32 = start + ((idx0 + i + 1) % n);
+            let nx: f64 = t.*.pxs[ni];
+            let ny: f64 = t.*.pys[ni];
+            let n_on: bool = ((t.*.flags[ni] as i32) & 1) != 0;
+            let ex: f64 = (px + nx) * 0.5;
+            let ey: f64 = (py + ny) * 0.5;
+            if (n_on) { ex = nx; ey = ny; }
+            quad_flatten(t, cx, cy, px, py, ex, ey);
+            cx = ex;
+            cy = ey;
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    if (cx != sx || cy != sy) { push_line(t, cx, cy, sx, sy); }
+}
+
+fn simple_glyph(t: @borrows_mut *Ttf, g: i32, nc: i32, scale: f64) void {
+    if (nc == 0) { return; }
+    let end_pts: i32 = g + 10;
+    let npts: i32 = u16at(t, end_pts + (nc - 1) * 2) + 1;
+    if (npts > pts_cap()) { return; }
+    let instr_len: i32 = u16at(t, end_pts + nc * 2);
+    let p: i32 = end_pts + nc * 2 + 2 + instr_len;
+    let i: i32 = 0;
+    while (i < npts) {
+        let fl: i32 = u8at(t, p);
+        p = p + 1;
+        t.*.flags[i] = fl as u8;
+        if ((fl & 8) != 0) {
+            let cnt: i32 = u8at(t, p);
+            p = p + 1;
+            let k: i32 = 0;
+            while (k < cnt && i + 1 < npts) {
+                i = i + 1;
+                t.*.flags[i] = fl as u8;
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let xv: i32 = 0;
+    i = 0;
+    while (i < npts) {
+        let fl: i32 = t.*.flags[i] as i32;
+        if ((fl & 2) != 0) {
+            let d: i32 = u8at(t, p);
+            p = p + 1;
+            if ((fl & 16) == 0) { xv = xv - d; } else { xv = xv + d; }
+        } else if ((fl & 16) == 0) {
+            xv = xv + i16at(t, p);
+            p = p + 2;
+        }
+        t.*.pxs[i] = (xv as f64) * scale;
+        i = i + 1;
+    }
+    let yv: i32 = 0;
+    i = 0;
+    while (i < npts) {
+        let fl: i32 = t.*.flags[i] as i32;
+        if ((fl & 4) != 0) {
+            let d: i32 = u8at(t, p);
+            p = p + 1;
+            if ((fl & 32) == 0) { yv = yv - d; } else { yv = yv + d; }
+        } else if ((fl & 32) == 0) {
+            yv = yv + i16at(t, p);
+            p = p + 2;
+        }
+        t.*.pys[i] = 0.0 - (yv as f64) * scale;
+        i = i + 1;
+    }
+    let c: i32 = 0;
+    let start: i32 = 0;
+    while (c < nc) {
+        let endp: i32 = u16at(t, end_pts + c * 2);
+        emit_contour(t, start, endp);
+        start = endp + 1;
+        c = c + 1;
+    }
+}
+
+fn composite_glyph(t: @borrows_mut *Ttf, g: i32, scale: f64, depth: i32) void {
+    let p: i32 = g + 10;
+    let more: bool = true;
+    while (more) {
+        let flags: i32 = u16at(t, p);
+        let cgid: i32 = u16at(t, p + 2);
+        p = p + 4;
+        let arg1: i32 = 0;
+        let arg2: i32 = 0;
+        if ((flags & 1) != 0) {
+            arg1 = i16at(t, p);
+            arg2 = i16at(t, p + 2);
+            p = p + 4;
+        } else {
+            arg1 = u8at(t, p);
+            arg2 = u8at(t, p + 1);
+            if (arg1 >= 128) { arg1 = arg1 - 256; }
+            if (arg2 >= 128) { arg2 = arg2 - 256; }
+            p = p + 2;
+        }
+        let cs: f64 = 1.0;
+        if ((flags & 8) != 0) {
+            cs = (i16at(t, p) as f64) / 16384.0;
+            p = p + 2;
+        } else if ((flags & 64) != 0) {
+            p = p + 4;
+        } else if ((flags & 128) != 0) {
+            p = p + 8;
+        }
+        let from: i32 = t.*.on;
+        decode(t, cgid, scale * cs, depth + 1);
+        // Component offsets are in font units, y up; outlines are y down.
+        let tx: f64 = (arg1 as f64) * scale;
+        let ty: f64 = 0.0 - (arg2 as f64) * scale;
+        let k: i32 = from;
+        while (k < t.*.on) {
+            t.*.ov[k] = t.*.ov[k] + tx;
+            t.*.ov[k + 1] = t.*.ov[k + 1] + ty;
+            k = k + 2;
+        }
+        if ((flags & 32) == 0) { more = false; }
+    }
+}
+
+fn decode(t: @borrows_mut *Ttf, gid: i32, scale: f64, depth: i32) void {
+    if (depth > 6) { return; }
+    let off: i32 = glyph_offset(t, gid);
+    if (off < 0) { return; }
+    let g: i32 = t.*.t_glyf + off;
+    let nc: i32 = i16at(t, g);
+    if (nc >= 0) {
+        simple_glyph(t, g, nc, scale);
+    } else {
+        composite_glyph(t, g, scale, depth);
+    }
+}
+
+// Decode `gid` scaled by `scale` (device px per font unit) into the outline
+// list. Returns the lane count (4 per edge). Replaces any previous outline.
+pub fn ttf_outline(t: @borrows_mut *Ttf, gid: i32, scale: f64) i32 {
+    t.*.on = 0;
+    decode(t, gid, scale, 0);
+    return t.*.on;
+}
+
+pub fn ttf_lanes(t: @borrows *Ttf) i32 { return t.*.on; }
+pub fn ttf_lane(t: @borrows *Ttf, i: i32) f64 { return t.*.ov[i]; }

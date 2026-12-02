@@ -36,8 +36,14 @@
 
 @resource
 pub struct Fb {
+    // Pixel dimensions. Everything that touches pixels (fb_get/fb_set, the GPU
+    // frame, the encoders) uses these.
     w: i32,
     h: i32,
+    // Device scale: pixels per point. The UI is laid out in points; the drawing
+    // layer multiplies point coordinates, radii and font sizes by `scale` at the
+    // boundary (see fb_scale). 1.0 for a plain 1x framebuffer.
+    scale: f64,
     // One block, carved as [px | snap | blur | row].
     mem: @owned(_zag_free) *f64,
     mem_len: i32,
@@ -73,6 +79,24 @@ pub fn fb_floats(w: i32, h: i32) i32 {
     return w * h * 3 * 4;
 }
 
+// A framebuffer for a `wpt` x `hpt` point surface at `scale` pixels per point:
+// the pixel size is ceil(points * scale), so 1100x720 at 2.0 is 2200x1440.
+pub fn fb_new_scaled(wpt: i32, hpt: i32, scale: f64) Fb {
+    let s: f64 = scale;
+    if (s < 1.0) { s = 1.0; }
+    let fb: Fb = fb_new(fb_px(wpt, s), fb_px(hpt, s));
+    fb.scale = s;
+    return fb;
+}
+
+// Points -> whole pixels, rounded up so a fractional scale never crops the edge.
+pub fn fb_px(pts: i32, scale: f64) i32 {
+    let v: f64 = (pts as f64) * scale;
+    let i: i32 = v as i32;
+    if ((i as f64) < v) { i = i + 1; }
+    return i;
+}
+
 pub fn fb_new(w: i32, h: i32) Fb {
     let wi: i32 = w;
     let hi: i32 = h;
@@ -82,6 +106,7 @@ pub fn fb_new(w: i32, h: i32) Fb {
     return Fb{
         .w = wi,
         .h = hi,
+        .scale = 1.0,
         .mem = _zag_malloc(npx * 32) as *f64,
         .mem_len = npx * 4,
         .off_px = 0,
@@ -96,6 +121,11 @@ pub fn fb_new(w: i32, h: i32) Fb {
         .rec_on = 0,
     };
 }
+
+// Device scale (pixels per point) and the surface size in points.
+pub fn fb_scale(fb: @borrows *Fb) f64 { return fb.*.scale; }
+pub fn fb_w_pt(fb: @borrows *Fb) f64 { return (fb.*.w as f64) / fb.*.scale; }
+pub fn fb_h_pt(fb: @borrows *Fb) f64 { return (fb.*.h as f64) / fb.*.scale; }
 
 pub fn fb_free(fb: @consumes *Fb) void {
     _zag_free(fb.*.rec as *i8);

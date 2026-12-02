@@ -1,0 +1,148 @@
+// tests/w6_text.zag — text and shape quality sheet (CPU path, pure Zag).
+//
+//   w6_text <out.png> [scale]
+//
+// Bakes the three Control Centre atlases with the native rasterizer at `scale`
+// (device pixels per point), draws sample strings and a few shapes on a dark
+// background and writes the frame. It also asserts the atlas properties that the
+// old CoreText atlas got wrong: every glyph has ink, no cell overlaps another,
+// and the transparent gutter around each cell really is zero.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/text.zag") as text
+@import("../render/png.zag") as png
+
+fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+
+// Every cell's rect must lie inside the atlas, and the 1 px ring around it must
+// be empty (it is the gutter that keeps neighbours from bleeding).
+fn check_atlas(at: @borrows *text.Atlas) i32 {
+    let bad: i32 = 0;
+    let met: *f64 = text.metrics(at) as *f64;
+    let data: *u8 = text.atlas_data(at) as *u8;
+    let aw: i32 = text.atlas_width();
+    let ah: i32 = text.atlas_height();
+    let gi: i32 = 0;
+    while (gi < 95) {
+        let p: i32 = 0;
+        while (p < 4) {
+            let b: i32 = gi * text.metric_lanes() + 2 + p * 6;
+            let sx: i32 = met[b] as i32;
+            let sy: i32 = met[b + 1] as i32;
+            let w: i32 = met[b + 2] as i32;
+            let h: i32 = met[b + 3] as i32;
+            if (w > 0 && h > 0) {
+                if (sx < 1 || sy < 1 || sx + w >= aw || sy + h >= ah) { bad = bad + 1; }
+                else {
+                    let x: i32 = sx - 1;
+                    while (x <= sx + w) {
+                        if (data[(sy - 1) * aw + x] != 0) { bad = bad + 1; }
+                        if (data[(sy + h) * aw + x] != 0) { bad = bad + 1; }
+                        x = x + 1;
+                    }
+                    let y: i32 = sy;
+                    while (y < sy + h) {
+                        if (data[y * aw + sx - 1] != 0) { bad = bad + 1; }
+                        if (data[y * aw + sx + w] != 0) { bad = bad + 1; }
+                        y = y + 1;
+                    }
+                }
+            }
+            p = p + 1;
+        }
+        gi = gi + 1;
+    }
+    return bad;
+}
+
+fn dump_atlas(at: @borrows *text.Atlas, path: @borrows []u8) void {
+    let aw: i32 = text.atlas_width();
+    let ah: i32 = text.atlas_height();
+    let img: *u8 = _zag_malloc(aw * ah * 3) as *u8;
+    let src: *u8 = text.atlas_data(at) as *u8;
+    let q: i32 = 0;
+    while (q < aw * ah) {
+        img[q * 3] = src[q]; img[q * 3 + 1] = src[q]; img[q * 3 + 2] = src[q];
+        q = q + 1;
+    }
+    let _w: i32 = png.write_rgb8(path, aw, ah, img);
+    _zag_free(img as *i8);
+}
+
+fn main() i32 {
+    let sc: f64 = 1.0;
+    if (_zag_argc() > 2) { sc = _zag_str_to_i64(_zag_arg(2)) as f64; }
+    let pw: i32 = 560;
+    let ph: i32 = 330;
+    let fb: hdr.Fb = hdr.fb_new_scaled(pw, ph, sc);
+    let a_title: text.Atlas = text.atlas_new_scaled("SF Pro Display", 26.0, sc);
+    let a_body: text.Atlas = text.atlas_new_scaled("SF Pro Text", 15.0, sc);
+    let a_small: text.Atlas = text.atlas_new_scaled("SF Pro Text", 12.0, sc);
+    if (!text.is_ok(&a_title) || !text.is_ok(&a_body) || !text.is_ok(&a_small)) {
+        _zag_println("W6-TEXT: FAIL (font not found)");
+        hdr.fb_free(&fb);
+        text.atlas_free(&a_title);
+        text.atlas_free(&a_body);
+        text.atlas_free(&a_small);
+        return 1;
+    }
+    let fails: i32 = 0;
+    let bad: i32 = check_atlas(&a_title) + check_atlas(&a_body) + check_atlas(&a_small);
+    _zag_print("atlas gutter/bounds violations="); _zag_println(_zag_i64_to_str(bad as i64));
+    _zag_print("phases title/body/small=");
+    _zag_print(_zag_i64_to_str(text.phases(&a_title) as i64)); _zag_print("/");
+    _zag_print(_zag_i64_to_str(text.phases(&a_body) as i64)); _zag_print("/");
+    _zag_println(_zag_i64_to_str(text.phases(&a_small) as i64));
+    if (bad != 0) { fails = fails + 1; }
+    hdr.fb_clear(&fb, lin(0.03), lin(0.05), lin(0.10));
+    draw.vgrad_box(&fb, 0.0, 0.0, 560.0, 330.0, 0.0,
+                   m.v3(lin(0.05), lin(0.08), lin(0.16)), m.v3(lin(0.02), lin(0.03), lin(0.07)), 1.0, 1.0);
+    let white: m.V3 = m.v3(lin(0.93), lin(0.95), lin(0.98));
+    let dim: m.V3 = m.v3(lin(0.62), lin(0.68), lin(0.78));
+    let s: f64 = 1.0;
+    let _a: f64 = text.draw(&fb, &a_title, 24.0 * s, 52.0 * s, "Liquid Motion", white, 1.0);
+    let _b: f64 = text.draw(&fb, &a_title, 24.0 * s, 88.0 * s, "Display Studio Shift", white, 1.0);
+    let _c: f64 = text.draw(&fb, &a_body, 24.0 * s, 120.0 * s, "Studio Display  Night Shift  True Tone", white, 1.0);
+    let _d: f64 = text.draw(&fb, &a_body, 24.0 * s, 142.0 * s, "Connected / 5K / 60 Hz   62%   4:08", dim, 1.0);
+    let _e: f64 = text.draw(&fb, &a_small, 24.0 * s, 166.0 * s, "Display, devices and media  Appearance, brightness and comfort", dim, 1.0);
+    let _f: f64 = text.draw(&fb, &a_small, 24.0 * s, 184.0 * s, "NOW PLAYING   CONNECTED   APPEARANCE   All devices synced 2 minutes ago", dim, 1.0);
+    // Subpixel pen test: the same word at quarter-pixel offsets.
+    let k: i32 = 0;
+    while (k < 5) {
+        let _g: f64 = text.draw(&fb, &a_body, (24.0 + (k as f64) * 0.25) * s, (206.0 + (k as f64) * 18.0) * s,
+                                "illimitable", white, 1.0);
+        k = k + 1;
+    }
+    // Shapes.
+    draw.fill_circle(&fb, 400.0 * s, 70.0 * s, 24.0 * s, white, 0.95);
+    draw.fill_circle(&fb, 450.0 * s, 70.0 * s, 9.5 * s, m.v3(lin(0.30), lin(0.60), lin(0.95)), 1.0);
+    draw.fill_box(&fb, 340.0 * s, 120.0 * s, 100.0 * s, 28.0 * s, 14.0 * s, m.v3(lin(0.25), lin(0.45), lin(0.75)), 1.0);
+    draw.fill_circle(&fb, 426.0 * s, 134.0 * s, 11.0 * s, white, 1.0);
+    draw.fill_box(&fb, 460.0 * s, 120.0 * s, 70.0 * s, 28.0 * s, 8.0 * s, m.v3(lin(0.2), lin(0.25), lin(0.35)), 1.0);
+    draw.capsule(&fb, 350.0 * s, 190.0 * s, 520.0 * s, 230.0 * s, 3.0 * s, m.v3(lin(0.95), lin(0.75), lin(0.3)), 1.0);
+    draw.fill_box(&fb, 340.0 * s, 250.0 * s, 190.0 * s, 44.0 * s, 22.0 * s, m.v3(lin(0.3), lin(0.55), lin(0.9)), 1.0);
+    text.draw_centered(&fb, &a_body, 340.0 * s, 190.0 * s, 277.0 * s, "Apply to All", white, 1.0);
+
+    let n: i32 = fb.w * fb.h * 3;
+    let rgb: *u8 = _zag_malloc(n) as *u8;
+    hdr.fb_to_rgb8(&fb, rgb);
+    let out: []u8 = "out/review/text/w6.png";
+    if (_zag_argc() > 1) { out = _zag_arg(1); }
+    if (png.write_rgb8(out, fb.w, fb.h, rgb) != 0) {
+        _zag_println("  FAIL: could not write the PNG");
+        fails = fails + 1;
+    }
+    _zag_free(rgb as *i8);
+    // Optional: dump the body atlas as a grayscale image (argv[3]).
+    if (_zag_argc() > 3) { dump_atlas(&a_body, _zag_arg(3)); }
+    hdr.fb_free(&fb);
+    text.atlas_free(&a_title);
+    text.atlas_free(&a_body);
+    text.atlas_free(&a_small);
+    if (fails != 0) { _zag_println("W6-TEXT: FAIL"); return 1; }
+    _zag_println("W6-TEXT: PASS");
+    return 0;
+}

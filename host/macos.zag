@@ -55,6 +55,12 @@ extern fn CGBitmapContextGetData(ctx: @borrows *u8) *u8 @cabi;
 extern fn CGImageRelease(image: @borrows *u8) void @cabi;
 extern fn CGBitmapContextCreateImage(ctx: @borrows *u8) *u8 @cabi;
 
+extern fn CGMainDisplayID() u32 @cabi;
+extern fn CGDisplayCopyDisplayMode(id: u32) *u8 @cabi;
+extern fn CGDisplayModeGetWidth(mode: @borrows *u8) i64 @cabi;
+extern fn CGDisplayModeGetPixelWidth(mode: @borrows *u8) i64 @cabi;
+extern fn CGDisplayModeRelease(mode: @borrows *u8) void @cabi;
+
 fn nil() *u8 { return null as *u8; }
 
 // Frame pacing. `nanosleep` and `usleep` are not on this toolchain's import
@@ -102,6 +108,11 @@ pub struct Window {
     ox: f64,
     oy: f64,
     scale: i32,
+    // Device scale (pixels per point) and the bitmap's size in pixels. `w`/`h`
+    // stay in points: pointer coordinates and the UI use points.
+    sc: f64,
+    pw: i32,
+    ph: i32,
     // Input state, sampled by `poll`.
     mx: f64,
     my: f64,
@@ -127,10 +138,16 @@ fn name_sel(names: @borrows *u8, base: i32, name: @borrows []u8) *u8 {
     return s;
 }
 
-fn sel_at(w: @borrows_mut *Window, name: @borrows []u8) *u8 {
-    let base: i32 = w.*.used;
+// Register a selector once, at window open, into the arena.
+//
+// This used to *append* on every call and was called from `present`, so a
+// window presenting 30 frames a second advanced the 16 KB arena by 15 bytes a
+// frame and wrote past its end after about 1,100 frames — the process then died
+// with "corrupt allocator free list", half a minute into a run. It is a slot
+// now, and a slot for one name is registered once and reused forever.
+fn sel_slot(w: @borrows_mut *Window, slot: i32, name: @borrows []u8) *u8 {
+    let base: i32 = slot * 64;
     cstr_into(name, w.*.names + base);
-    w.*.used = base + name.len + 1;
     let s: *u8 = nil();
     unsafe {
         s = sel_registerName(w.*.names + base);
@@ -171,6 +188,37 @@ fn send(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8, a3: @borrows *u8,
 // The `@resource` shape means this builds exactly one `Window` value and moves
 // it out: no intermediate copy, so the arena has one owner from the first line.
 pub fn open(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64) Window {
+    return open_scaled(title, cw, ch, sx, sy, 1.0);
+}
+
+// The main display's backing scale: pixels per point, from its current mode
+// (integer CoreGraphics calls only, so no float return crosses the boundary).
+// 1.0 if it cannot be read. A window on another screen may differ.
+pub fn display_scale() f64 {
+    let r: f64 = 1.0;
+    unsafe {
+        let mode: *u8 = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if (mode != nil()) {
+            let pxw: i64 = CGDisplayModeGetPixelWidth(mode);
+            let ptw: i64 = CGDisplayModeGetWidth(mode);
+            if (ptw > 0 && pxw >= ptw) { r = (pxw as f64) / (ptw as f64); }
+            CGDisplayModeRelease(mode);
+        }
+    }
+    return r;
+}
+
+// Like `open`, with a device scale: the window is `cw` x `ch` points and its
+// bitmap `cw*scale` x `ch*scale` pixels, shown with the layer's contentsScale
+// set to match so each bitmap pixel is one device pixel. `scale <= 0` asks for
+// the display's own backing scale. Whole scales only: the bitmap is exact.
+pub fn open_scaled(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64,
+                   scale: f64) Window {
+    let sc: f64 = scale;
+    if (sc <= 0.0) { sc = display_scale(); }
+    if (sc < 1.0) { sc = 1.0; }
+    let pw: i32 = (cw as f64 * sc + 0.5) as i32;
+    let ph: i32 = (ch as f64 * sc + 0.5) as i32;
     let names: *u8 = _zag_malloc(16384) as *u8;
     let scratch: *u8 = _zag_malloc(512) as *u8;
     let used: i32 = 0;
@@ -253,9 +301,17 @@ pub fn open(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64) Window {
         let cs: *u8 = nil();
         unsafe {
             cs = CGColorSpaceCreateDeviceRGB();
-            ctx = CGBitmapContextCreate(nil(), cw as i64, ch as i64, 8,
-                                        (cw * 4) as i64, cs, 1);
+            ctx = CGBitmapContextCreate(nil(), pw as i64, ph as i64, 8,
+                                        (pw * 4) as i64, cs, 1);
             if (ctx != nil()) { px = CGBitmapContextGetData(ctx); }
+        }
+
+        // One bitmap pixel per device pixel: the layer shows the image at
+        // 1/scale points per pixel.
+        let s_cs: *u8 = name_sel(names, used, "setContentsScale:");
+        used = used + "setContentsScale:".len + 1;
+        unsafe {
+            let _cs: *u8 = objc_msgSend_f64x2(layer, s_cs, sc, 0.0);
         }
 
         let s_show: *u8 = name_sel(names, used, "makeKeyAndOrderFront:");
@@ -276,7 +332,7 @@ pub fn open(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64) Window {
     return Window{
         .names = names, .used = used, .app = app, .win = win, .view = view,
         .layer = layer, .ctx = ctx, .px = px, .w = cw, .h = ch,
-        .ox = sx, .oy = sy, .scale = 1, .mx = 0.0, .my = 0.0,
+        .ox = sx, .oy = sy, .scale = 1, .sc = sc, .pw = pw, .ph = ph, .mx = 0.0, .my = 0.0,
         .down = 0, .prev_down = 0, .press = 0, .release = 0, .ok = okv,
     };
 }
@@ -289,7 +345,7 @@ pub fn status(w: @borrows *Window) i32 { return w.*.ok; }
 // still point into the arena.
 pub fn close(w: @consumes *Window) void {
     if (w.*.ctx != nil()) {
-        let _r: *u8 = msg0(w.*.ctx, sel_at(w, "release"));
+        let _r: *u8 = msg0(w.*.ctx, sel_slot(w, 2, "release"));
     }
     _zag_free(w.*.names as *i8);
 }
@@ -297,13 +353,41 @@ pub fn close(w: @consumes *Window) void {
 // ── presentation ───────────────────────────────────────────────────────────
 
 // Upload an RGB8 frame. `rgb` is w*h*3 bytes, top row first.
+// Present pixels that are already in the context's layout: RGBA8, opaque. The
+// GPU encoder writes this form, so the whole path from framebuffer to layer is a
+// copy — the per-pixel expansion `present` does below is only for the CPU
+// fallback now.
+pub fn present_rgba(w: @borrows_mut *Window, rgba: @borrows *u8) void {
+    if (w.*.ok != 0 || w.*.px == nil()) { return; }
+    let n: i32 = w.*.pw * w.*.ph * 4;
+    let dst: *u8 = w.*.px;
+    let words: i32 = n / 8;
+    let d8: *f64 = dst as *f64;
+    let s8: *f64 = rgba as *f64;
+    let i: i32 = 0;
+    while (i < words) { d8[i] = s8[i]; i = i + 1; }
+    let j: i32 = words * 8;
+    while (j < n) { dst[j] = rgba[j]; j = j + 1; }
+    let img: *u8 = nil();
+    unsafe {
+        img = CGBitmapContextCreateImage(w.*.ctx);
+    }
+    if (img != nil()) {
+        let s_contents: *u8 = sel_slot(w, 1, "setContents:");
+        let _c: *u8 = msg1(w.*.layer, s_contents, img);
+        unsafe {
+            CGImageRelease(img);
+        }
+    }
+}
+
 pub fn present(w: @borrows_mut *Window, rgb: @borrows *u8) void {
     if (w.*.ok != 0 || w.*.px == nil()) { return; }
     // The bitmap is RGBA; expand in place into the context's own storage. A
     // row-at-a-time loop keeps both streams sequential, which matters more than
     // it sounds at 3 MB per frame.
     let dst: *u8 = w.*.px;
-    let n: i32 = w.*.w * w.*.h;
+    let n: i32 = w.*.pw * w.*.ph;
     let i: i32 = 0;
     while (i < n) {
         let s: i32 = i * 3;
@@ -319,7 +403,7 @@ pub fn present(w: @borrows_mut *Window, rgb: @borrows *u8) void {
         img = CGBitmapContextCreateImage(w.*.ctx);
     }
     if (img != nil()) {
-        let s_contents: *u8 = sel_at(w, "setContents:");
+        let s_contents: *u8 = sel_slot(w, 1, "setContents:");
         let _c: *u8 = msg1(w.*.layer, s_contents, img);
         unsafe {
             CGImageRelease(img);
@@ -342,7 +426,7 @@ pub fn poll(w: @borrows_mut *Window) i32 {
     // doubles are read back through the result slot: declaring the call as
     // taking the (ignored) argument registers keeps the ABI correct, and the
     // return lands where a two-double aggregate return is expected.
-    let s_loc: *u8 = sel_at(w, "mouseLocation");
+    let s_loc: *u8 = sel_slot(w, 3, "mouseLocation");
     let p: *u8 = nil();
     unsafe {
         p = objc_msgSend_f64x2(evcls, s_loc, 0.0, 0.0);
@@ -352,7 +436,7 @@ pub fn poll(w: @borrows_mut *Window) i32 {
     let sy: f64 = bits[1];
 
     // +[NSEvent pressedMouseButtons] is an integer bitmask.
-    let s_btn: *u8 = sel_at(w, "pressedMouseButtons");
+    let s_btn: *u8 = sel_slot(w, 4, "pressedMouseButtons");
     let btn: i64 = msg0(evcls, s_btn) as i64;
     let down: i32 = 0;
     if ((btn & 1) != 0) { down = 1; }
@@ -376,11 +460,11 @@ pub fn poll(w: @borrows_mut *Window) i32 {
 // report that presentation really happened rather than assuming it.
 pub fn verify(w: @borrows_mut *Window) i32 {
     if (w.*.ok != 0 || w.*.win == nil()) { return 0; }
-    let s_vis: *u8 = sel_at(w, "isVisible");
+    let s_vis: *u8 = sel_slot(w, 5, "isVisible");
     let vis: i64 = msg0(w.*.win, s_vis) as i64;
-    let s_contents: *u8 = sel_at(w, "contents");
+    let s_contents: *u8 = sel_slot(w, 6, "contents");
     let contents: *u8 = msg0(w.*.layer, s_contents);
-    let s_num: *u8 = sel_at(w, "windowNumber");
+    let s_num: *u8 = sel_slot(w, 7, "windowNumber");
     let num: i64 = msg0(w.*.win, s_num) as i64;
     _zag_print("  isVisible="); print_i32(vis as i32);
     _zag_print(" windowNumber="); print_i32(num as i32);
@@ -390,6 +474,10 @@ pub fn verify(w: @borrows_mut *Window) i32 {
     return 0;
 }
 
+// Device scale and the bitmap size in pixels (what `present*` expects).
+pub fn scale(w: @borrows *Window) f64 { return w.*.sc; }
+pub fn pixel_w(w: @borrows *Window) i32 { return w.*.pw; }
+pub fn pixel_h(w: @borrows *Window) i32 { return w.*.ph; }
 pub fn mouse_x(w: @borrows *Window) f64 { return w.*.mx; }
 pub fn mouse_y(w: @borrows *Window) f64 { return w.*.my; }
 pub fn mouse_down(w: @borrows *Window) i32 { return w.*.down; }

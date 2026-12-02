@@ -37,44 +37,61 @@ fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
 
 // Staging caps, in pixels: the panel's sample region and its own box. Sized once
 // so a frame never allocates.
-fn BG_PX() i32 { return 700 * 520; }
-fn OUT_PX() i32 { return 560 * 400; }
-// The shadow's box: the panel plus its falloff reach on every side, so it is
-// larger than the panel itself and cannot share OUT_PX.
-fn SH_PX() i32 { return 760 * 660; }
+// All in device pixels, so they grow with the square of the scale.
+fn BG_PX(sc: f64) i32 { return hdr.fb_px(700, sc) * hdr.fb_px(520, sc); }
+fn OUT_PX(sc: f64) i32 { return hdr.fb_px(560, sc) * hdr.fb_px(400, sc); }
+// The shadow's box: clamped to the frame, so one frame's worth is its upper bound
+// (see `sess_shadow`), and the card's shadow fits.
+fn SH_PX(sc: f64) i32 { return hdr.fb_px(1100, sc) * hdr.fb_px(720, sc); }
 
 fn main() i32 {
     let frames: i32 = -1;
     if (_zag_argc() > 1) { frames = _zag_str_to_i64(_zag_arg(1)) as i32; }
 
     let p: ui.Pal = ui.palette();
-    let a_title: text.Atlas = text.atlas_new("SF Pro Display", 26.0);
-    let a_body: text.Atlas = text.atlas_new("SF Pro Text", 15.0);
-    let a_small: text.Atlas = text.atlas_new("SF Pro Text", 12.0);
+    // Points: the UI and the pointer live here.
     let w: i32 = appui.W();
     let h: i32 = appui.H();
 
-    // The static layer, baked once, exactly as the offline renderer does.
-    let bg: hdr.Fb = hdr.fb_new(w, h);
-    appui.wallpaper(&bg);
-    appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+    // The window first, because its backing scale decides every buffer size.
+    // argv[2] overrides the scale (a whole number); 0 or absent = the display's.
+    let want: f64 = 0.0;
+    if (_zag_argc() > 2) { want = _zag_str_to_i64(_zag_arg(2)) as f64; }
+    let win: host.Window = host.open_scaled("Zagkit - Control Centre", w, h, 60.0, 60.0, want);
+    let sc: f64 = host.scale(&win);
+    // Atlases are baked at device pixels, so they need the scale.
+    let a_title: text.Atlas = text.atlas_new_scaled("SF Pro Display", 26.0, sc);
+    let a_body: text.Atlas = text.atlas_new_scaled("SF Pro Text", 15.0, sc);
+    let a_small: text.Atlas = text.atlas_new_scaled("SF Pro Text", 12.0, sc);
+    let pw: i32 = host.pixel_w(&win);
+    let ph: i32 = host.pixel_h(&win);
 
-    let fb: hdr.Fb = hdr.fb_new(w, h);
+    // The static layer. Baked once, after the GPU opens: recorded and resolved by
+    // the frame executor when there is one, rasterized here only as a fallback.
+    let bg: hdr.Fb = hdr.fb_new_scaled(w, h, sc);
+
+    let fb: hdr.Fb = hdr.fb_new_scaled(w, h, sc);
     let app: appui.App = appui.app_new();
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(), OUT_PX(), w * h, SH_PX());
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), BG_PX(sc), OUT_PX(sc), pw * ph, SH_PX(sc));
     let capbuf: *u8 = _zag_malloc(256) as *u8;
     let caplen: i32 = gp.report(&gpu, capbuf, 256);
     _zag_println(capbuf[0..caplen]);
     _zag_free(capbuf as *i8);
     let ctx: ui.Ctx = ui.ctx_new();
     let pctbuf: *u8 = _zag_malloc(8) as *u8;
-    let buf: *u8 = _zag_malloc(w * h * 3) as *u8;
+    let buf: *u8 = _zag_malloc(pw * ph * 3) as *u8;
+    // The GPU encodes RGBA8 straight into this, which is the bitmap context's own
+    // layout, so presenting is a copy rather than a per-pixel expansion.
+    let rgba: *u8 = _zag_malloc(pw * ph * 4) as *u8;
     let lut: *f64 = hdr.srgb_lut_new();
 
     // The GPU frame path: the framebuffer, its draw list and the text atlases
     // live on the GPU, so a frame records commands and only RGB8 comes back.
-    let gpu_frame: i32 = gp.fbg_begin(&gpu, w, h);
+    let gpu_frame: i32 = gp.fbg_begin(&gpu, pw, ph);
     let atlases_ok: i32 = 0;
+    // Whether the host framebuffer `bg` has been baked too; only the CPU fallback
+    // needs it, because the GPU path starts every frame from `bg_g`.
+    let baked_cpu: i32 = 0;
     if (gpu_frame != 0) {
         text.set_slot(&a_title, 0);
         text.set_slot(&a_body, 1);
@@ -83,12 +100,26 @@ fn main() i32 {
         let a1: i32 = gp.atlas_upload(&gpu, 1, text.atlas_data(&a_body) as *u8);
         let a2: i32 = gp.atlas_upload(&gpu, 2, text.atlas_data(&a_small) as *u8);
         if (a0 == 1 && a1 == 1 && a2 == 1) { atlases_ok = 1; }
-        if (gp.fbg_upload(&gpu, &bg) == 0) { atlases_ok = 0; }
+        if (atlases_ok == 1) {
+            cmds.reset(&bg);
+            cmds.glyph_reset(&bg);
+            hdr.fb_set_record(&bg, 1);
+            appui.wallpaper(&bg);
+            appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+            hdr.fb_set_record(&bg, 0);
+            if (gp.fbg_bake(&gpu, &bg) == 0) { atlases_ok = 0; }
+        }
     }
 
-    let win: host.Window = host.open("Zagkit - Control Centre", w, h, 60.0, 60.0);
+    _zag_print("scale="); print_i32(sc as i32);
+    _zag_print(" px="); print_i32(pw); _zag_print("x"); print_i32(ph);
+    _zag_print(" gpu_frame="); print_i32(gpu_frame);
+    _zag_print(" atlases="); print_i32(atlases_ok);
+    if (gpu_frame == 0 || atlases_ok == 0) { _zag_print(" WARNING: CPU fallback"); }
+    _zag_println("");
     _zag_print("window status="); print_i32(host.status(&win)); _zag_println("");
     let t_start: i64 = _zag_clock_monotonic_ms();
+    let cpu_frames: i32 = 0;
     let f: i32 = 0;
     let keep: i32 = 1;
     if (host.status(&win) != 0) {
@@ -117,11 +148,18 @@ fn main() i32 {
                 draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
             }
             hdr.fb_set_record(&fb, 0);
-            if (gp.fbg_resolve(&gpu, &fb) > 0) {
-                if (gp.fbg_encode(&gpu, buf) == 1) { on_gpu = 1; }
-            }
+            // Resolve and encode in one command buffer: one round trip to the
+            // GPU for the whole frame, and the encode writes the RGBA the layer
+            // takes, so nothing per-pixel happens on the host.
+            if (gp.fbg_resolve_encode_rgba(&gpu, &fb, rgba) > 0) { on_gpu = 1; }
         }
         if (on_gpu == 0) {
+            cpu_frames = cpu_frames + 1;
+            if (baked_cpu == 0) {
+                appui.wallpaper(&bg);
+                appui.window_chrome(&bg, &p, &a_title, &a_body, &a_small);
+                baked_cpu = 1;
+            }
             hdr.fb_copy(&fb, &bg);
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &a_title, &a_body, &a_small, pctbuf);
             if (mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
@@ -132,7 +170,11 @@ fn main() i32 {
                 hdr.fb_to_rgb8_lut(&fb, buf, lut);
             }
         }
-        host.present(&win, buf);
+        if (on_gpu != 0) {
+            host.present_rgba(&win, rgba);
+        } else {
+            host.present(&win, buf);
+        }
 
         // ~60 Hz. A real compositor would block on the display link.
         host.sleep_ms(16);
@@ -146,14 +188,15 @@ fn main() i32 {
     _zag_print("presented="); print_i32(shown);
     _zag_print(" frames="); print_i32(f);
     _zag_print(" ms="); print_i32(span);
+    _zag_print(" cpu_frames="); print_i32(cpu_frames);
     _zag_print(" fps=");
     if (span > 0) { print_i32((f * 1000) / span); } else { print_i32(0); }
-    _zag_println("");
 
     host.close(&win);
     gp.close(&gpu);
     ui.ctx_free(&ctx);
     _zag_free(buf as *i8);
+    _zag_free(rgba as *i8);
     _zag_free(pctbuf as *i8);
     _zag_free(lut as *i8);
     hdr.fb_free(&fb);

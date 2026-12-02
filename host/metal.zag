@@ -304,6 +304,15 @@ pub fn buffer_read_i32_at(b: @borrows *Buffer, byte_off: i32, dst: @borrows_mut 
 // Raw byte upload, for data that is already in its GPU layout (an atlas bitmap,
 // a packed list). `buffer_write_i32` counts in 32-bit lanes and would be wrong
 // for anything whose unit is a byte.
+// Write at a byte offset, for a packed arena where each record has its slot.
+pub fn buffer_write_bytes_at(b: @borrows_mut *Buffer, off: i32,
+                             src: @borrows *u8, n: i32) void {
+    if (!buffer_ok(b) || off < 0) { return; }
+    if (off + n > b.*.len) { return; }
+    let dst: *u8 = b.*.data + off;
+    mem_copy(dst, src, n);
+}
+
 pub fn buffer_write_bytes(b: @borrows_mut *Buffer, src: @borrows *u8, n: i32) void {
     if (!buffer_ok(b)) { return; }
     let c: i32 = n;
@@ -576,6 +585,143 @@ pub fn dispatch_tiled(queue: @borrows *u8, pipe: @borrows *u8,
                                gx, gy, tx, ty);
     pool_close(pool);
     return rc;
+}
+
+// ── dispatch sessions ──────────────────────────────────────────────────────
+//
+// One command buffer, one compute encoder, many dispatches, one commit and one
+// wait. The per-dispatch form above creates a command buffer and blocks on the
+// GPU every time, which is fine for a handful of passes but is the dominant
+// cost of a frame that issues a couple of hundred: each call pays a command
+// buffer allocation plus a round trip to the GPU.
+//
+// Order is preserved inside a single encoder, so a session is a drop-in
+// replacement wherever dispatches must run in sequence. Buffer writes made on
+// the host before `session_end` are all in place before the GPU starts, because
+// nothing is committed until then.
+//
+// The selectors are resolved once per session instead of once per dispatch:
+// `sel()` allocates and interns a C string, and a frame was doing that six times
+// per command.
+
+pub struct Session {
+    cmd: *u8,
+    enc: *u8,
+    pool: *u8,
+    s_pipe: *u8,
+    s_buf: *u8,
+    s_disp: *u8,
+    ok: i32,
+}
+
+pub fn session_begin(queue: @borrows *u8) Session {
+    let s: Session = Session{ .cmd = nil(), .enc = nil(), .pool = nil(),
+                              .s_pipe = nil(), .s_buf = nil(), .s_disp = nil(),
+                              .ok = 0 };
+    if (queue == nil()) { return s; }
+    let pool: *u8 = pool_open();
+    let cmd: *u8 = msg0(queue, sel("commandBuffer"));
+    if (cmd == nil()) { pool_close(pool); return s; }
+    let enc: *u8 = msg0(cmd, sel("computeCommandEncoder"));
+    if (enc == nil()) { pool_close(pool); return s; }
+    s.cmd = cmd;
+    s.enc = enc;
+    s.pool = pool;
+    s.s_pipe = sel("setComputePipelineState:");
+    s.s_buf = sel("setBuffer:offset:atIndex:");
+    s.s_disp = sel("dispatchThreadgroups:threadsPerThreadgroup:");
+    s.ok = 1;
+    return s;
+}
+
+pub fn session_ok(s: @borrows *Session) bool { return s.*.ok != 0; }
+
+// Add one dispatch to the session. Returns 0 on success.
+pub fn session_dispatch(s: @borrows_mut *Session, pipe: @borrows *u8,
+                        b0: i64, b1: i64, b2: i64, b3: i64, bind_count: i32,
+                        gx: i32, gy: i32, tx: i32, ty: i32) i32 {
+    if (s.*.ok == 0 || pipe == nil()) { return err_unavailable(); }
+    if (bind_count < 1 || bind_count > 4) { return err_argument(); }
+    let enc: *u8 = s.*.enc;
+    let _s: *u8 = msg1(enc, s.*.s_pipe, pipe);
+    let _b0: *u8 = send(enc, s.*.s_buf,
+                        b0 as *u8, (0 as i64) as *u8, (0 as i64) as *u8,
+                        nil(), nil(), nil());
+    if (bind_count > 1) {
+        let _b1: *u8 = send(enc, s.*.s_buf,
+                            b1 as *u8, (0 as i64) as *u8, (1 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    if (bind_count > 2) {
+        let _b2: *u8 = send(enc, s.*.s_buf,
+                            b2 as *u8, (0 as i64) as *u8, (2 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    if (bind_count > 3) {
+        let _b3: *u8 = send(enc, s.*.s_buf,
+                            b3 as *u8, (0 as i64) as *u8, (3 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    let groups: Size3 = Size3{ .w = gx as i64, .h = gy as i64, .d = 1 };
+    let threads: Size3 = Size3{ .w = tx as i64, .h = ty as i64, .d = 1 };
+    let _d: *u8 = send(enc, s.*.s_disp,
+                       (&groups) as *u8, (&threads) as *u8,
+                       nil(), nil(), nil(), nil());
+    return ok();
+}
+
+// Close the encoder, commit once and wait once.
+// Add one dispatch with a byte offset for every buffer. A session encodes many
+// dispatches before anything runs, so each one needs its own parameter slot —
+// sharing one would have every dispatch read the last write.
+pub fn session_dispatch_off(s: @borrows_mut *Session, pipe: @borrows *u8,
+                            b0: i64, o0: i32, b1: i64, o1: i32,
+                            b2: i64, o2: i32, b3: i64, o3: i32,
+                            bind_count: i32,
+                            gx: i32, gy: i32, tx: i32, ty: i32) i32 {
+    if (s.*.ok == 0 || pipe == nil()) { return err_unavailable(); }
+    if (bind_count < 1 || bind_count > 4) { return err_argument(); }
+    let enc: *u8 = s.*.enc;
+    let _s: *u8 = msg1(enc, s.*.s_pipe, pipe);
+    let _b0: *u8 = send(enc, s.*.s_buf,
+                        b0 as *u8, (o0 as i64) as *u8, (0 as i64) as *u8,
+                        nil(), nil(), nil());
+    if (bind_count > 1) {
+        let _b1: *u8 = send(enc, s.*.s_buf,
+                            b1 as *u8, (o1 as i64) as *u8, (1 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    if (bind_count > 2) {
+        let _b2: *u8 = send(enc, s.*.s_buf,
+                            b2 as *u8, (o2 as i64) as *u8, (2 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    if (bind_count > 3) {
+        let _b3: *u8 = send(enc, s.*.s_buf,
+                            b3 as *u8, (o3 as i64) as *u8, (3 as i64) as *u8,
+                            nil(), nil(), nil());
+    }
+    let groups: Size3 = Size3{ .w = gx as i64, .h = gy as i64, .d = 1 };
+    let threads: Size3 = Size3{ .w = tx as i64, .h = ty as i64, .d = 1 };
+    let _d: *u8 = send(enc, s.*.s_disp,
+                       (&groups) as *u8, (&threads) as *u8,
+                       nil(), nil(), nil(), nil());
+    return ok();
+}
+
+pub fn session_end(s: @borrows_mut *Session) i32 {
+    if (s.*.ok == 0) { return err_unavailable(); }
+    let _e: *u8 = msg0(s.*.enc, sel("endEncoding"));
+    let _c: *u8 = msg0(s.*.cmd, sel("commit"));
+    let _w: *u8 = msg0(s.*.cmd, sel("waitUntilCompleted"));
+    let status: i64 = msg0(s.*.cmd, sel("status")) as i64;
+    pool_close(s.*.pool);
+    s.*.enc = nil();
+    s.*.cmd = nil();
+    s.*.pool = nil();
+    s.*.ok = 0;
+    if (status != 4) { return err_execution(); }
+    return ok();
 }
 
 fn run_dispatch(queue: @borrows *u8, pipe: @borrows *u8,
