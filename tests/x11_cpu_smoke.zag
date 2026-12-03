@@ -1,0 +1,25 @@
+// tests/x11_cpu_smoke.zag — Linux CPU canvas smoke test (render/x11_cpu.zag).
+// Default znc target is x86-64 ELF, so this builds on macOS but runs on Linux:
+//   znc tests/x11_cpu_smoke.zag -o out/x11_smoke   (run it on a Linux box)
+@import("std:rt")
+@import("../render/x11_cpu.zag") as x
+
+fn main() i32 {
+    let cv: x.Canvas = x.canvas_new(64, 48);
+    let cl: x.CmdList = x.cmdlist_new(8);
+    x.cmd_clear(&cl, 0x102030FF);
+    x.cmd_push_clip(&cl, 4.0, 4.0, 40.0, 30.0);
+    x.cmd_round_rect(&cl, 8.0, 8.0, 30.0, 20.0, 6.0, 0xFF8000FF);
+    x.cmd_pop_clip(&cl);
+    let at: x.GlyphAtlas = x.atlas_new(8, 8, 4);
+    let bad: i32 = x.x11_cpu_submit(&cv, &cl, &at);
+    let px: u32 = x.canvas_px(&cv, 20, 18);
+    let bg: u32 = x.canvas_px(&cv, 1, 1);
+    let rc: i32 = 0;
+    if (bad != 0) { rc = 1; }
+    if (px == bg) { rc = 2; }
+    x.atlas_free(&at);
+    x.cmdlist_free(&cl);
+    x.canvas_free(&cv);
+    return rc;
+}

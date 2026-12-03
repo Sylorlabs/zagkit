@@ -7,7 +7,7 @@
 extern fn _zag_malloc(n: i32) *i8 @alloc @panic;
 extern fn _zag_free(p: @consumes *i8) void @alloc;
 
-fn check(cond: bool, code: i32, fails: *i32) void {
+fn check(cond: bool, code: i32, fails: @borrows_mut *i32) void {
     if (!cond) {
         _zag_print("  FAIL ");
         _zag_println(_zag_i64_to_str(code as i64));
@@ -29,6 +29,13 @@ fn req(r: g.Rect, x: f32, y: f32, w: f32, h: f32) bool {
     return true;
 }
 
+// Reads one result's inner rect and compares it, with the slice borrowed so the
+// ownership checker does not tie the caller's allocation to the comparison.
+fn check_rect(res: @borrows []L.LayoutResult, i: i32, x: f32, y: f32, w: f32, h: f32,
+              code: i32, fails: @borrows_mut *i32) void {
+    check(req(res[i].inner, x, y, w, h), code, fails);
+}
+
 fn empty_result() L.LayoutResult {
     return L.LayoutResult{ .outer = g.rect(0.0,0.0,0.0,0.0), .inner = g.rect(0.0,0.0,0.0,0.0), .content = g.rect(0.0,0.0,0.0,0.0) };
 }
@@ -43,7 +50,7 @@ fn main() i32 {
     container.gap = 10.0;
     container.align_items = L.align_start();
 
-    let kids: []L.LayoutStyle = _zag_malloc(3 * (@sizeOf[L.LayoutStyle]() as i32)) as []L.LayoutStyle;
+    let kids: *L.LayoutStyle = _zag_malloc(3 * (@sizeOf[L.LayoutStyle]() as i32)) as *L.LayoutStyle;
     kids[0] = L.style_default();
     kids[1] = L.style_default();
     kids[2] = L.style_default();
@@ -60,18 +67,18 @@ fn main() i32 {
     kids[2].height_mode = L.size_fixed();
     kids[2].height = 25.0;
 
-    let results: []L.LayoutResult = _zag_malloc(3 * (@sizeOf[L.LayoutResult]() as i32)) as []L.LayoutResult;
+    let results: *L.LayoutResult = _zag_malloc(3 * (@sizeOf[L.LayoutResult]() as i32)) as *L.LayoutResult;
     results[0] = empty_result();
     results[1] = empty_result();
     results[2] = empty_result();
 
     let out_w: f32 = 0.0;
     let out_h: f32 = 0.0;
-    L.layout_linear(container, g.rect(0.0, 0.0, 300.0, 100.0), kids, results, 3, &out_w, &out_h);
+    L.layout_linear(container, g.rect(0.0, 0.0, 300.0, 100.0), kids[0..3], results[0..3], 3, &out_w, &out_h);
 
-    check(req(results[0].inner, 0.0, 0.0, 50.0, 20.0), 100, fp);
-    check(req(results[1].inner, 60.0, 0.0, 60.0, 30.0), 101, fp);
-    check(req(results[2].inner, 130.0, 0.0, 40.0, 25.0), 102, fp);
+    check_rect(results[0..3], 0, 0.0, 0.0, 50.0, 20.0, 100, fp);
+    check_rect(results[0..3], 1, 60.0, 0.0, 60.0, 30.0, 101, fp);
+    check_rect(results[0..3], 2, 130.0, 0.0, 40.0, 25.0, 102, fp);
     check(feq(out_w, 170.0), 103, fp);
 
     // Column with stretch and flex child
@@ -80,7 +87,7 @@ fn main() i32 {
     col.gap = 5.0;
     col.align_items = L.align_stretch();
 
-    let ckids: []L.LayoutStyle = _zag_malloc(2 * (@sizeOf[L.LayoutStyle]() as i32)) as []L.LayoutStyle;
+    let ckids: *L.LayoutStyle = _zag_malloc(2 * (@sizeOf[L.LayoutStyle]() as i32)) as *L.LayoutStyle;
     ckids[0] = L.style_default();
     ckids[1] = L.style_default();
     ckids[0].width_mode = L.size_auto();
@@ -91,20 +98,20 @@ fn main() i32 {
     ckids[1].height_mode = L.size_flex();
     ckids[1].height = 1.0;
 
-    let cres: []L.LayoutResult = _zag_malloc(2 * (@sizeOf[L.LayoutResult]() as i32)) as []L.LayoutResult;
+    let cres: *L.LayoutResult = _zag_malloc(2 * (@sizeOf[L.LayoutResult]() as i32)) as *L.LayoutResult;
     cres[0] = empty_result();
     cres[1] = empty_result();
     let cw: f32 = 0.0;
     let ch: f32 = 0.0;
-    L.layout_linear(col, g.rect(0.0, 0.0, 100.0, 100.0), ckids, cres, 2, &cw, &ch);
-    check(req(cres[0].inner, 0.0, 0.0, 100.0, 20.0), 200, fp);
-    check(req(cres[1].inner, 0.0, 25.0, 100.0, 75.0), 201, fp);
+    L.layout_linear(col, g.rect(0.0, 0.0, 100.0, 100.0), ckids[0..2], cres[0..2], 2, &cw, &ch);
+    check_rect(cres[0..2], 0, 0.0, 0.0, 100.0, 20.0, 200, fp);
+    check_rect(cres[0..2], 1, 0.0, 25.0, 100.0, 75.0, 201, fp);
 
     // Grid 2 columns
     let grid: L.LayoutStyle = L.style_default();
     grid.columns = 2;
     grid.gap = 10.0;
-    let gkids: []L.LayoutStyle = _zag_malloc(4 * (@sizeOf[L.LayoutStyle]() as i32)) as []L.LayoutStyle;
+    let gkids: *L.LayoutStyle = _zag_malloc(4 * (@sizeOf[L.LayoutStyle]() as i32)) as *L.LayoutStyle;
     gkids[0] = L.style_default();
     gkids[1] = L.style_default();
     gkids[2] = L.style_default();
@@ -113,19 +120,25 @@ fn main() i32 {
     gkids[1].content_h = 20.0;
     gkids[2].content_h = 30.0;
     gkids[3].content_h = 30.0;
-    let gres: []L.LayoutResult = _zag_malloc(4 * (@sizeOf[L.LayoutResult]() as i32)) as []L.LayoutResult;
+    let gres: *L.LayoutResult = _zag_malloc(4 * (@sizeOf[L.LayoutResult]() as i32)) as *L.LayoutResult;
     gres[0] = empty_result();
     gres[1] = empty_result();
     gres[2] = empty_result();
     gres[3] = empty_result();
     let gw: f32 = 0.0;
     let gh: f32 = 0.0;
-    L.layout_grid(grid, g.rect(0.0, 0.0, 110.0, 200.0), gkids, gres, 4, &gw, &gh);
-    check(req(gres[0].inner, 0.0, 0.0, 50.0, 20.0), 300, fp);
-    check(req(gres[1].inner, 60.0, 0.0, 50.0, 20.0), 301, fp);
-    check(req(gres[2].inner, 0.0, 30.0, 50.0, 30.0), 302, fp);
-    check(req(gres[3].inner, 60.0, 30.0, 50.0, 30.0), 303, fp);
+    L.layout_grid(grid, g.rect(0.0, 0.0, 110.0, 200.0), gkids[0..4], gres[0..4], 4, &gw, &gh);
+    check_rect(gres[0..4], 0, 0.0, 0.0, 50.0, 20.0, 300, fp);
+    check_rect(gres[0..4], 1, 60.0, 0.0, 50.0, 20.0, 301, fp);
+    check_rect(gres[0..4], 2, 0.0, 30.0, 50.0, 30.0, 302, fp);
+    check_rect(gres[0..4], 3, 60.0, 30.0, 50.0, 30.0, 303, fp);
 
+    _zag_free(kids as *i8);
+    _zag_free(results as *i8);
+    _zag_free(ckids as *i8);
+    _zag_free(cres as *i8);
+    _zag_free(gkids as *i8);
+    _zag_free(gres as *i8);
     _zag_print("failures=");
     _zag_println(_zag_i64_to_str(fails as i64));
     if (fails != 0) {

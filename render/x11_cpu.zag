@@ -25,7 +25,7 @@
 // No fixed-size array types are used because edition-2027 Zag rejects them;
 // all bulk storage is a malloc'd `*T` plus a length.
 
-@import("rt.zag")
+@import("std:rt")
 @import("../core/alloc.zag") as al
 
 // ── color ────────────────────────────────────────────────────────────────────
@@ -110,10 +110,10 @@ fn srgb_decode(c: f64) f64 {
 
 // ── canvas ──────────────────────────────────────────────────────────────────
 
-let CLIP_MAX: i32 = 32;
+fn CLIP_MAX() i32 { return 32; }
 
 @resource
-struct Canvas {
+pub struct Canvas {
     px: @owned(_zag_free) *u8,       // w*h*4 RGBA8, opaque
     lut_lin: @owned(_zag_free) *u16, // 256: sRGB byte -> linear 16-bit
     lut_enc: @owned(_zag_free) *u8,  // 65536: linear 16-bit -> sRGB byte
@@ -124,7 +124,7 @@ struct Canvas {
     drawn: i32,
 }
 
-fn canvas_build_luts(cv: @borrows_mut *Canvas) void {
+pub fn canvas_build_luts(cv: @borrows_mut *Canvas) void {
     let s: i32 = 0;
     while (s < 256) {
         let c: f64 = (s as f64) / 255.0;
@@ -160,20 +160,16 @@ fn canvas_build_luts(cv: @borrows_mut *Canvas) void {
     }
 }
 
-fn canvas_new(w: i32, h: i32) Canvas {
+pub fn canvas_new(w: i32, h: i32) Canvas {
     let wi: i32 = w;
     let hi: i32 = h;
     if (wi < 1) { wi = 1; }
     if (hi < 1) { hi = 1; }
-    let px: *i8 = _zag_malloc(al.round8(wi * hi * 4));
-    let ll: *i8 = _zag_malloc(al.words(256));
-    let le: *i8 = _zag_malloc(65536);
-    let cl: *i8 = _zag_malloc(al.words(CLIP_MAX * 4));
     let cv: Canvas = Canvas{
-        .px = px as *u8,
-        .lut_lin = ll as *u16,
-        .lut_enc = le as *u8,
-        .clip = cl as *i32,
+        .px = _zag_malloc(al.round8(wi * hi * 4)) as *u8,
+        .lut_lin = _zag_malloc(al.words(256)) as *u16,
+        .lut_enc = _zag_malloc(65536) as *u8,
+        .clip = _zag_malloc(al.words(CLIP_MAX() * 4)) as *i32,
         .depth = 0,
         .w = wi,
         .h = hi,
@@ -184,14 +180,14 @@ fn canvas_new(w: i32, h: i32) Canvas {
     return cv;
 }
 
-fn canvas_free(cv: @consumes *Canvas) void {
+pub fn canvas_free(cv: @consumes *Canvas) void {
     _zag_free(cv.*.px as *i8);
     _zag_free(cv.*.lut_lin as *i8);
     _zag_free(cv.*.lut_enc as *i8);
     _zag_free(cv.*.clip as *i8);
 }
 
-fn canvas_resize(cv: @borrows_mut *Canvas, w: i32, h: i32) void {
+pub fn canvas_resize(cv: @borrows_mut *Canvas, w: i32, h: i32) void {
     let wi: i32 = w;
     let hi: i32 = h;
     if (wi < 1) { wi = 1; }
@@ -205,7 +201,7 @@ fn canvas_resize(cv: @borrows_mut *Canvas, w: i32, h: i32) void {
 }
 
 // Straight-alpha read of one pixel, returns 0xRRGGBBAA.
-fn canvas_px(cv: @borrows *Canvas, x: i32, y: i32) u32 {
+pub fn canvas_px(cv: @borrows *Canvas, x: i32, y: i32) u32 {
     if (x < 0 || y < 0 || x >= cv.*.w || y >= cv.*.h) { return 0; }
     let off: i32 = (y * cv.*.w + x) * 4;
     return rgba(cv.*.px[off], cv.*.px[off + 1], cv.*.px[off + 2], cv.*.px[off + 3]);
@@ -214,7 +210,7 @@ fn canvas_px(cv: @borrows *Canvas, x: i32, y: i32) u32 {
 // ── clipping ────────────────────────────────────────────────────────────────
 // Integer pixel bounds, half-open on the max edge.
 
-fn canvas_push_clip(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64) void {
+pub fn canvas_push_clip(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64) void {
     let x0: i32 = 0;
     let y0: i32 = 0;
     let x1: i32 = cv.*.w;
@@ -234,7 +230,7 @@ fn canvas_push_clip(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64) vo
     if (ny0 > y0) { y0 = ny0; }
     if (nx1 < x1) { x1 = nx1; }
     if (ny1 < y1) { y1 = ny1; }
-    if (cv.*.depth >= CLIP_MAX) { return; } // fail closed: keep current clip
+    if (cv.*.depth >= CLIP_MAX()) { return; } // fail closed: keep current clip
     let b2: i32 = cv.*.depth * 4;
     cv.*.clip[b2] = x0;
     cv.*.clip[b2 + 1] = y0;
@@ -243,7 +239,7 @@ fn canvas_push_clip(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64) vo
     cv.*.depth = cv.*.depth + 1;
 }
 
-fn canvas_pop_clip(cv: @borrows_mut *Canvas) void {
+pub fn canvas_pop_clip(cv: @borrows_mut *Canvas) void {
     if (cv.*.depth > 1) { cv.*.depth = cv.*.depth - 1; }
 }
 
@@ -305,7 +301,7 @@ fn blend_ch(cv: @borrows *Canvas, s: u8, d: u8, sa: i32, ia: i32) u8 {
 
 // ── clear ───────────────────────────────────────────────────────────────────
 
-fn raster_clear(cv: @borrows_mut *Canvas, color: u32) void {
+pub fn raster_clear(cv: @borrows_mut *Canvas, color: u32) void {
     let r: u8 = color_r(color);
     let g: u8 = color_g(color);
     let b: u8 = color_b(color);
@@ -334,7 +330,7 @@ fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) f64 {
     return hi - lo;
 }
 
-fn raster_fill_rect(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64, color: u32) void {
+pub fn raster_fill_rect(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64, color: u32) void {
     if (w <= 0.0 || h <= 0.0) { return; }
     let y0: i32 = ffloor(y);
     let y1: i32 = fceil(y + h);
@@ -382,7 +378,7 @@ fn rrect_coverage(pcx: f64, pcy: f64, x: f64, y: f64, w: f64, h: f64, r: f64) f6
     return cov;
 }
 
-fn raster_fill_round_rect(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64, r: f64, color: u32) void {
+pub fn raster_fill_round_rect(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f64, r: f64, color: u32) void {
     if (w <= 0.0 || h <= 0.0) { return; }
     let y0: i32 = ffloor(y);
     let y1: i32 = fceil(y + h);
@@ -405,7 +401,7 @@ fn raster_fill_round_rect(cv: @borrows_mut *Canvas, x: f64, y: f64, w: f64, h: f
 // ── glyph atlas (r8 coverage) + glyph runs ─────────────────────────────────
 // TODO-OWNED(7): provisional shape for item 7's atlas.
 
-struct Glyph {
+pub struct Glyph {
     id: i32,
     ax: i32, // source rect in the atlas
     ay: i32,
@@ -417,7 +413,7 @@ struct Glyph {
 }
 
 @resource
-struct GlyphAtlas {
+pub struct GlyphAtlas {
     cov: @owned(_zag_free) *u8,
     aw: i32,
     ah: i32,
@@ -426,7 +422,7 @@ struct GlyphAtlas {
     cap: i32,
 }
 
-fn atlas_new(aw: i32, ah: i32, cap: i32) GlyphAtlas {
+pub fn atlas_new(aw: i32, ah: i32, cap: i32) GlyphAtlas {
     let c: i32 = cap;
     if (c < 1) { c = 1; }
     let a: GlyphAtlas = GlyphAtlas{
@@ -442,18 +438,18 @@ fn atlas_new(aw: i32, ah: i32, cap: i32) GlyphAtlas {
     return a;
 }
 
-fn atlas_free(a: @consumes *GlyphAtlas) void {
+pub fn atlas_free(a: @consumes *GlyphAtlas) void {
     _zag_free(a.*.cov as *i8);
     _zag_free(a.*.gl as *i8);
 }
 
-fn atlas_add(a: @borrows_mut *GlyphAtlas, id: i32, ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, adv: i32) void {
+pub fn atlas_add(a: @borrows_mut *GlyphAtlas, id: i32, ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, adv: i32) void {
     if (a.*.n >= a.*.cap) { return; }
     a.*.gl[a.*.n] = Glyph{ .id = id, .ax = ax, .ay = ay, .aw = aw, .ah = ah, .bx = bx, .by = by, .adv = adv };
     a.*.n = a.*.n + 1;
 }
 
-fn atlas_fill_cov(a: @borrows_mut *GlyphAtlas, ax: i32, ay: i32, aw: i32, ah: i32, v: u8) void {
+pub fn atlas_fill_cov(a: @borrows_mut *GlyphAtlas, ax: i32, ay: i32, aw: i32, ah: i32, v: u8) void {
     let yy: i32 = 0;
     while (yy < ah) {
         let xx: i32 = 0;
@@ -465,7 +461,7 @@ fn atlas_fill_cov(a: @borrows_mut *GlyphAtlas, ax: i32, ay: i32, aw: i32, ah: i3
     }
 }
 
-fn atlas_find(a: @borrows *GlyphAtlas, id: i32) i32 {
+pub fn atlas_find(a: @borrows *GlyphAtlas, id: i32) i32 {
     let i: i32 = 0;
     while (i < a.*.n) {
         if (a.*.gl[i].id == id) { return i; }
@@ -476,7 +472,7 @@ fn atlas_find(a: @borrows *GlyphAtlas, id: i32) i32 {
 
 // Draw a single-line ASCII run. `y` is the top of the line box; glyph bitmaps
 // are placed at (pen + bx, y + by) and coverage is source-over blended.
-fn raster_glyph_run(cv: @borrows_mut *Canvas, a: @borrows *GlyphAtlas, text: []u8, x: f64, y: f64, color: u32) f64 {
+pub fn raster_glyph_run(cv: @borrows_mut *Canvas, a: @borrows *GlyphAtlas, text: @borrows []u8, x: f64, y: f64, color: u32) f64 {
     let pen: f64 = x;
     let i: i32 = 0;
     while (i < text.len) {
@@ -506,9 +502,9 @@ fn raster_glyph_run(cv: @borrows_mut *Canvas, a: @borrows *GlyphAtlas, text: []u
 
 // ── renderer interface command set (TODO-OWNED(8)) ─────────────────────────
 
-enum DrawKind { clear, fill_rect, fill_round_rect, glyph_run, push_clip, pop_clip }
+pub enum DrawKind { clear, fill_rect, fill_round_rect, glyph_run, push_clip, pop_clip }
 
-struct DrawCmd {
+pub struct DrawCmd {
     kind: DrawKind,
     x: f64,
     y: f64,
@@ -520,23 +516,23 @@ struct DrawCmd {
 }
 
 @resource
-struct CmdList {
+pub struct CmdList {
     cmds: @owned(_zag_free) *DrawCmd,
     len: i32,
     cap: i32,
 }
 
-fn cmdlist_new(cap: i32) CmdList {
+pub fn cmdlist_new(cap: i32) CmdList {
     let c: i32 = cap;
     if (c < 1) { c = 1; }
     return CmdList{ .cmds = _zag_malloc(al.round8(c * @sizeOf[DrawCmd]())) as *DrawCmd, .len = 0, .cap = c };
 }
 
-fn cmdlist_free(cl: @consumes *CmdList) void {
+pub fn cmdlist_free(cl: @consumes *CmdList) void {
     _zag_free(cl.*.cmds as *i8);
 }
 
-fn cmd_push(cl: @borrows_mut *CmdList, cmd: DrawCmd) void {
+pub fn cmd_push(cl: @borrows_mut *CmdList, cmd: DrawCmd) void {
     if (cl.*.len >= cl.*.cap) {
         let nc: i32 = cl.*.cap * 2;
         cl.*.cmds = _zag_realloc(cl.*.cmds as *i8, nc * @sizeOf[DrawCmd]()) as *DrawCmd;
@@ -546,32 +542,32 @@ fn cmd_push(cl: @borrows_mut *CmdList, cmd: DrawCmd) void {
     cl.*.len = cl.*.len + 1;
 }
 
-fn cmd_clear(cl: @borrows_mut *CmdList, color: u32) void {
-    cmd_push(cl, DrawCmd{ .kind = .clear, .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0, .r = 0.0, .color = color, .text = "" });
+pub fn cmd_clear(cl: @borrows_mut *CmdList, color: u32) void {
+    cmd_push(cl, DrawCmd{ .kind = DrawKind.clear, .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0, .r = 0.0, .color = color, .text = "" });
 }
 
-fn cmd_rect(cl: @borrows_mut *CmdList, x: f64, y: f64, w: f64, h: f64, color: u32) void {
-    cmd_push(cl, DrawCmd{ .kind = .fill_rect, .x = x, .y = y, .w = w, .h = h, .r = 0.0, .color = color, .text = "" });
+pub fn cmd_rect(cl: @borrows_mut *CmdList, x: f64, y: f64, w: f64, h: f64, color: u32) void {
+    cmd_push(cl, DrawCmd{ .kind = DrawKind.fill_rect, .x = x, .y = y, .w = w, .h = h, .r = 0.0, .color = color, .text = "" });
 }
 
-fn cmd_round_rect(cl: @borrows_mut *CmdList, x: f64, y: f64, w: f64, h: f64, r: f64, color: u32) void {
-    cmd_push(cl, DrawCmd{ .kind = .fill_round_rect, .x = x, .y = y, .w = w, .h = h, .r = r, .color = color, .text = "" });
+pub fn cmd_round_rect(cl: @borrows_mut *CmdList, x: f64, y: f64, w: f64, h: f64, r: f64, color: u32) void {
+    cmd_push(cl, DrawCmd{ .kind = DrawKind.fill_round_rect, .x = x, .y = y, .w = w, .h = h, .r = r, .color = color, .text = "" });
 }
 
-fn cmd_glyph_run(cl: @borrows_mut *CmdList, text: []u8, x: f64, y: f64, color: u32) void {
-    cmd_push(cl, DrawCmd{ .kind = .glyph_run, .x = x, .y = y, .w = 0.0, .h = 0.0, .r = 0.0, .color = color, .text = text });
+pub fn cmd_glyph_run(cl: @borrows_mut *CmdList, text: []u8, x: f64, y: f64, color: u32) void {
+    cmd_push(cl, DrawCmd{ .kind = DrawKind.glyph_run, .x = x, .y = y, .w = 0.0, .h = 0.0, .r = 0.0, .color = color, .text = text });
 }
 
-fn cmd_push_clip(cl: @borrows_mut *CmdList, x: f64, y: f64, w: f64, h: f64) void {
-    cmd_push(cl, DrawCmd{ .kind = .push_clip, .x = x, .y = y, .w = w, .h = h, .r = 0.0, .color = 0, .text = "" });
+pub fn cmd_push_clip(cl: @borrows_mut *CmdList, x: f64, y: f64, w: f64, h: f64) void {
+    cmd_push(cl, DrawCmd{ .kind = DrawKind.push_clip, .x = x, .y = y, .w = w, .h = h, .r = 0.0, .color = 0, .text = "" });
 }
 
-fn cmd_pop_clip(cl: @borrows_mut *CmdList) void {
-    cmd_push(cl, DrawCmd{ .kind = .pop_clip, .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0, .r = 0.0, .color = 0, .text = "" });
+pub fn cmd_pop_clip(cl: @borrows_mut *CmdList) void {
+    cmd_push(cl, DrawCmd{ .kind = DrawKind.pop_clip, .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0, .r = 0.0, .color = 0, .text = "" });
 }
 
 // begin_frame
-fn x11_cpu_begin_frame(cv: @borrows_mut *Canvas, clear_color: u32) void {
+pub fn x11_cpu_begin_frame(cv: @borrows_mut *Canvas, clear_color: u32) void {
     raster_clear(cv, clear_color);
     cv.*.depth = 0;
     canvas_push_clip(cv, 0.0, 0.0, cv.*.w as f64, cv.*.h as f64);
@@ -579,21 +575,22 @@ fn x11_cpu_begin_frame(cv: @borrows_mut *Canvas, clear_color: u32) void {
 
 // submit: execute an ordered command list. Returns 0, or 1 if the clip stack
 // was left unbalanced (the frame is still executed, but the caller is told).
-fn x11_cpu_submit(cv: @borrows_mut *Canvas, cl: @borrows *CmdList, a: @borrows *GlyphAtlas) i32 {
+pub fn x11_cpu_submit(cv: @borrows_mut *Canvas, cl: @borrows *CmdList, a: @borrows *GlyphAtlas) i32 {
     let unbalanced: i32 = 0;
     let i: i32 = 0;
     while (i < cl.*.len) {
         let c: DrawCmd = cl.*.cmds[i];
-        switch (c.kind) {
-            .clear => { raster_clear(cv, c.color); },
-            .fill_rect => { raster_fill_rect(cv, c.x, c.y, c.w, c.h, c.color); },
-            .fill_round_rect => { raster_fill_round_rect(cv, c.x, c.y, c.w, c.h, c.r, c.color); },
-            .glyph_run => { _ = raster_glyph_run(cv, a, c.text, c.x, c.y, c.color); },
-            .push_clip => { canvas_push_clip(cv, c.x, c.y, c.w, c.h); },
-            .pop_clip => {
-                if (cv.*.depth <= 1) { unbalanced = 1; }
-                canvas_pop_clip(cv);
-            },
+        if (c.kind == DrawKind.clear) { raster_clear(cv, c.color); }
+        if (c.kind == DrawKind.fill_rect) { raster_fill_rect(cv, c.x, c.y, c.w, c.h, c.color); }
+        if (c.kind == DrawKind.fill_round_rect) { raster_fill_round_rect(cv, c.x, c.y, c.w, c.h, c.r, c.color); }
+        if (c.kind == DrawKind.glyph_run) {
+            let adv: f64 = raster_glyph_run(cv, a, c.text, c.x, c.y, c.color);
+            if (adv < 0.0) { unbalanced = unbalanced; }
+        }
+        if (c.kind == DrawKind.push_clip) { canvas_push_clip(cv, c.x, c.y, c.w, c.h); }
+        if (c.kind == DrawKind.pop_clip) {
+            if (cv.*.depth <= 1) { unbalanced = 1; }
+            canvas_pop_clip(cv);
         }
         i = i + 1;
     }
@@ -602,7 +599,12 @@ fn x11_cpu_submit(cv: @borrows_mut *Canvas, cl: @borrows *CmdList, a: @borrows *
     return unbalanced;
 }
 
-// end_frame: canonical opaque RGBA8 bytes for the host `present()` seam.
-fn x11_cpu_pixels(cv: @borrows *Canvas) []u8 {
-    return cv.px[0 .. cv.*.w * cv.*.h * 4];
+// end_frame: canonical opaque RGBA8 bytes for the host `present()` seam, copied
+// into the caller's `dst` (w*h*4 bytes). A returned view of the canvas would need
+// a return-borrow contract, which the ownership checker does not have yet.
+pub fn x11_cpu_read(cv: @borrows *Canvas, dst: @borrows_mut *u8) i32 {
+    let n: i32 = cv.*.w * cv.*.h * 4;
+    let i: i32 = 0;
+    while (i < n) { dst[i] = cv.*.px[i]; i = i + 1; }
+    return n;
 }

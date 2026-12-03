@@ -13,6 +13,12 @@
 //       # last presented drawable back (or the readback buffer) into a PNG, exit.
 //       # Compare it with `zagapp still` for the same scale. Window size is
 //       # fixed (the UI is a fixed-size layout), so there is no resize path.
+//   /tmp/zagkit_live 0 2 0 0 --snap-frames 50,120,160 /tmp/lf
+//       # deterministic scripted tour: the offline renderer's script (centre.script_*)
+//       # at a fixed dt of 0.0333 s instead of wall-clock time, no real pointer; the
+//       # presented drawable is read back at each listed frame into <dir>/f<N>.png.
+//       # `--script` alone replays the tour in the window (frame limit = argv[1]).
+//       # Compare to `zagapp frames <dir> 0 N 1 <scale>`.
 //
 // This is the frontend end to end: a real window, real typography, the real
 // widget kit, real mouse input, and the real glass material — every frame
@@ -37,6 +43,17 @@
 @import("centre.zag") as appui
 @import("../core/alloc.zag") as al
 
+// The offline renderer's pointer (demo/app.zag), so scripted frames compare.
+fn draw_pointer_script(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
+                       mx: f64, my: f64, down: i32) void {
+    let r: f64 = 7.0 + (down as f64) * 1.5;
+    draw.fill_circle(fb, mx, my, r + 2.0, p.*.black, 0.30);
+    draw.fill_circle(fb, mx, my, r, p.*.white, 0.92);
+    if (down != 0) {
+        draw.fill_circle(fb, mx, my, r * 1.9, p.*.black, 0.18);
+    }
+}
+
 fn draw_pointer(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
                 mx: f64, my: f64, down: i32) void {
     let r: f64 = 6.0 + (down as f64) * 1.5;
@@ -52,6 +69,55 @@ fn OUT_PX(sc: f64) i32 { return appui.stage_out_px(sc); }
 // The shadow's box: clamped to the frame, so one frame's worth is its upper bound
 // (see `sess_shadow`), and the card's shadow fits.
 fn SH_PX(sc: f64) i32 { return hdr.fb_px(1100, sc) * hdr.fb_px(720, sc); }
+
+// "<dir>/f<number>.png" into `buf` (cap 1024); the length, or -1 if too long.
+fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
+    if (dir.len + 17 > 1024) { return 0 - 1; }
+    let i: i32 = 0;
+    while (i < dir.len) { buf[i] = dir[i]; i = i + 1; }
+    buf[i] = 47; i = i + 1;
+    buf[i] = 102; i = i + 1;
+    let digits: i32 = 0;
+    let t: i32 = f;
+    if (t == 0) { digits = 1; }
+    while (t > 0) { digits = digits + 1; t = t / 10; }
+    let end: i32 = i + digits;
+    let n: i32 = f;
+    let k: i32 = 0;
+    while (k < digits) {
+        buf[end - 1 - k] = (48 + n - (n / 10) * 10) as u8;
+        n = n / 10;
+        k = k + 1;
+    }
+    i = end;
+    buf[i] = 46; i = i + 1;
+    buf[i] = 112; i = i + 1;
+    buf[i] = 110; i = i + 1;
+    buf[i] = 103; i = i + 1;
+    return i;
+}
+
+// Parse "a,b,c" into `out` (word-strided i32 slots); returns the count.
+fn parse_list(s: []u8, out: @borrows_mut *i32, cap: i32) i32 {
+    let n: i32 = 0;
+    let cur: i32 = 0;
+    let have: i32 = 0;
+    let i: i32 = 0;
+    while (i < s.len) {
+        let c: i32 = s[i] as i32;
+        if (c >= 48 && c <= 57) {
+            cur = cur * 10 + (c - 48);
+            have = 1;
+        } else {
+            if (have == 1 && n < cap) { out[n] = cur; n = n + 1; }
+            cur = 0;
+            have = 0;
+        }
+        i = i + 1;
+    }
+    if (have == 1 && n < cap) { out[n] = cur; n = n + 1; }
+    return n;
+}
 
 fn main() i32 {
     let frames: i32 = -1;
@@ -136,6 +202,28 @@ fn main() i32 {
         if (_zag_strcmp(_zag_arg(ai), "--snap")) { snap_i = ai + 1; }
         ai = ai + 1;
     }
+    // --script: replay the offline tour; --snap-frames <list> <dir>: also save
+    // the presented frame at each listed index (implies --script).
+    let script: i32 = 0;
+    let sf_i: i32 = 0 - 1;
+    ai = 1;
+    while (ai < _zag_argc()) {
+        if (_zag_strcmp(_zag_arg(ai), "--script")) { script = 1; }
+        if (ai + 2 < _zag_argc() && _zag_strcmp(_zag_arg(ai), "--snap-frames")) { sf_i = ai + 1; }
+        ai = ai + 1;
+    }
+    let sf_list: *i32 = _zag_malloc(al.words(64)) as *i32;
+    let sf_n: i32 = 0;
+    let sf_max: i32 = 0;
+    if (sf_i > 0) {
+        script = 1;
+        sf_n = parse_list(_zag_arg(sf_i), sf_list, 64);
+        let q: i32 = 0;
+        while (q < sf_n) { if (sf_list[q] > sf_max) { sf_max = sf_list[q]; } q = q + 1; }
+        if (frames < sf_max + 1) { frames = sf_max + 1; }
+    }
+    let pathbuf: *u8 = _zag_malloc(1024) as *u8;
+    if (script == 1) { always = 1; if (frames < 1) { frames = 300; } }
     if (snap_i > 0) {
         always = 1;
         if (frames < 1) { frames = 30; }
@@ -145,7 +233,7 @@ fn main() i32 {
     if (gpu_frame == 1 && atlases_ok == 1 && force_rb == 0 && host.status(&win) == 0) {
         if (host.attach_metal(&win, gpu.dev.dev) == 0) {
             pr = pres.present_new(&gpu, host.metal_layer(&win));
-            if (snap_i > 0) { pres.present_keep(&pr, 1); }
+            if (snap_i > 0 || sf_n > 0) { pres.present_keep(&pr, 1); }
             if (pres.present_ok(&pr)) { use_metal = 1; } else { host.detach_metal(&win); }
         }
     }
@@ -205,12 +293,26 @@ fn main() i32 {
         if (dts > 0.05) { dts = 0.05; }
         if (nf == 0) { dts = 0.0166667; }
         t_last = now;
-        ui.ctx_begin(&ctx, host.mouse_x(&win), host.mouse_y(&win),
-                     host.mouse_down(&win), host.mouse_press(&win),
-                     host.mouse_release(&win),
-                     ((now - t_start) as f64) * 0.001, dts);
         let mx: f64 = host.mouse_x(&win);
         let my: f64 = host.mouse_y(&win);
+        let mdown: i32 = host.mouse_down(&win);
+        let mpress: i32 = host.mouse_press(&win);
+        let mrel: i32 = host.mouse_release(&win);
+        let ctime: f64 = ((now - t_start) as f64) * 0.001;
+        if (script == 1) {
+            // Deterministic: the offline tour's input and clock, frame by frame.
+            let pd: i32 = appui.script_down(nf - 1);
+            mdown = appui.script_down(nf);
+            mpress = 0;
+            mrel = 0;
+            if (mdown == 1 && pd == 0) { mpress = 1; }
+            if (mdown == 0 && pd == 1) { mrel = 1; }
+            mx = appui.script_x(nf);
+            my = appui.script_y(nf);
+            dts = 0.0333;
+            ctime = (nf as f64) * 0.0333;
+        }
+        ui.ctx_begin(&ctx, mx, my, mdown, mpress, mrel, ctime, dts);
         // The appearance morph: step the theme and re-bake the static layer
         // when it moved. While it moves the frame counts as a change, so the
         // idle skip cannot freeze a half-finished morph.
@@ -236,8 +338,10 @@ fn main() i32 {
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
             // The pointer is drawn where the host reports it, which is the same
             // place the widget layer just hit-tested against.
-            if (snap_i < 0 && mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
-                draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
+            if (script == 1) {
+                draw_pointer_script(&fb, &p, mx, my, mdown);
+            } else if (snap_i < 0 && mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+                draw_pointer(&fb, &p, mx, my, mdown);
             }
             hdr.fb_set_record(&fb, 0);
             if (use_metal == 1) {
@@ -268,8 +372,10 @@ fn main() i32 {
             }
             hdr.fb_copy(&fb, &bg);
             appui.app_draw(&ctx, &fb, &gpu, &p, &app, &ty, pctbuf);
-            if (snap_i < 0 && mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
-                draw_pointer(&fb, &p, mx, my, host.mouse_down(&win));
+            if (script == 1) {
+                draw_pointer_script(&fb, &p, mx, my, mdown);
+            } else if (snap_i < 0 && mx >= 0.0 && mx < (w as f64) && my >= 0.0 && my < (h as f64)) {
+                draw_pointer(&fb, &p, mx, my, mdown);
             }
             let enc_ok: i32 = gp.encode_frame(&gpu, &fb, buf);
             if (enc_ok == 0) {
@@ -288,6 +394,34 @@ fn main() i32 {
         // display. The readback fallback has no such wait, so it keeps ~60 Hz.
         if (use_metal == 0) { host.sleep_ms(16); }
 
+        if (sf_n > 0) {
+            let q: i32 = 0;
+            let want_f: i32 = 0;
+            while (q < sf_n) { if (sf_list[q] == nf) { want_f = 1; } q = q + 1; }
+            if (want_f == 1) {
+                let got2: i32 = 1;
+                if (use_metal == 1) {
+                    got2 = pres.present_snapshot_rgb(&pr, rgba, buf, pw, ph);
+                } else if (last_rgba == 1) {
+                    let npx2: i32 = pw * ph;
+                    let q2: i32 = 0;
+                    while (q2 < npx2) {
+                        buf[q2 * 3] = rgba[q2 * 4];
+                        buf[q2 * 3 + 1] = rgba[q2 * 4 + 1];
+                        buf[q2 * 3 + 2] = rgba[q2 * 4 + 2];
+                        q2 = q2 + 1;
+                    }
+                    got2 = 0;
+                }
+                let plen: i32 = frame_path(_zag_arg(sf_i + 1), nf, pathbuf);
+                if (got2 == 0 && plen > 0) {
+                    let wr2: i32 = png.write_rgb8(pathbuf[0..plen], pw, ph, buf);
+                    _zag_print("snap-frame "); print_i32(nf); _zag_print(" rc="); print_i32(wr2); _zag_println("");
+                } else {
+                    _zag_print("snap-frame "); print_i32(nf); _zag_print(" FAILED got="); print_i32(got2); _zag_println("");
+                }
+            }
+        }
         nf = nf + 1;
         if (frames > 0 && nf >= frames) { keep = 0; }
         }
@@ -341,6 +475,8 @@ fn main() i32 {
     _zag_free(buf as *i8);
     _zag_free(rgba as *i8);
     _zag_free(pctbuf as *i8);
+    _zag_free(pathbuf as *i8);
+    _zag_free(sf_list as *i8);
     _zag_free(lut as *i8);
     hdr.fb_free(&fb);
     hdr.fb_free(&bg);
