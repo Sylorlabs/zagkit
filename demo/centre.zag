@@ -83,7 +83,7 @@ pub fn R_ICON() f64 { return 8.0; }
 // Text tiers (alpha over the palette's text colours):
 pub fn A_PRIMARY() f64 { return 0.96; }
 pub fn A_SECONDARY() f64 { return 0.70; }
-pub fn A_TERTIARY() f64 { return 0.56; }
+pub fn A_TERTIARY() f64 { return 0.60; }
 
 // Row heights.
 pub fn ROW_LIST() f64 { return 56.0; }
@@ -252,10 +252,10 @@ pub fn theme_step(c: @borrows_mut *ui.Ctx, app: @borrows_mut *App) f64 {
 // are measured on the 300-frame tour: the panel starts as a mid-tone smoky
 // glass and crosses earlier than the darker window. The wallpaper and the
 // dock morph on the continuous value (`App.theme`).
-pub fn WIN_LO() f64 { return 0.31; }
+pub fn WIN_LO() f64 { return 0.25; }
 pub fn WIN_HI() f64 { return 0.48; }
-pub fn PANEL_LO() f64 { return 0.16; }
-pub fn PANEL_HI() f64 { return 0.40; }
+pub fn PANEL_LO() f64 { return 0.08; }
+pub fn PANEL_HI() f64 { return 0.48; }
 pub fn C_WINDOW() f64 { return (WIN_LO() + WIN_HI()) * 0.5; }
 pub fn C_PANEL() f64 { return (PANEL_LO() + PANEL_HI()) * 0.5; }
 
@@ -317,7 +317,9 @@ fn tone_l(c: m.V3, l: f64, cs: f64) m.V3 {
 // to its rose bottom (fitted on those four backdrops) — the same treatment
 // as the indigo device group on the window.
 fn panel_wash() m.V3 { return srgb(0.93, 0.77, 0.98); }
-fn PANEL_WASH_A() f64 { return 0.10; }
+// The label on the segmented control's light chip: a deep indigo ink.
+fn seg_ink() m.V3 { return srgb(0.13, 0.11, 0.20); }
+fn PANEL_WASH_A() f64 { return 0.085; }
 
 // ── the wallpaper ──────────────────────────────────────────────────────────
 
@@ -420,7 +422,7 @@ fn inner_a(solid: f64, glassy: f64) f64 {
 fn window_glass(fb: @borrows_mut *hdr.Fb, k: f64) void {
     let gl: glass.Glass = surface_glass(win_x(), win_y(), win_w(), win_h(), R_WINDOW(), 6.0, 8.0, 24.0);
     gl.refl = 0.04;
-    gl.glow = 0.03;
+    gl.glow = 0.02;
     // Dark: denser smoke than the panel — the window carries the most text, so
     // its frost sits darker and calmer (legibility 1, low vibrancy and gain).
     // Light: the glass's own milk, denser than the panel's.
@@ -428,7 +430,7 @@ fn window_glass(fb: @borrows_mut *hdr.Fb, k: f64) void {
     gl.vib = m.mix_d(0.85, 1.10, k);
     gl.gain = m.mix_d(0.27, 1.02, k);
     gl.adapt = m.mix_d(0.10, 0.60, k);
-    gl.rim = m.mix_d(0.16, 0.50, k);
+    gl.rim = m.mix_d(0.11, 0.50, k);
     gl.milk = 0.82 * k;
     let sa: f64 = m.mix_d(0.46, 0.11, k);
     if (hdr.fb_recording(fb)) {
@@ -615,6 +617,7 @@ fn surface_glass(x: f64, y: f64, w: f64, h: f64, radius: f64,
     gl.tint = m.v3(0.88, 0.93, 1.0);
     gl.sheen = 0.003;
     gl.rim = 0.12;
+    gl.rim_w = 0.6;
     return gl;
 }
 
@@ -669,7 +672,7 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     // it reads as a recess at the same weight as on the dark glass.
     // On the dark glass it is the switch group's orchid wash (panel_wash).
     draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(panel_wash(), p.*.ink, p.*.lt),
-                  ui.ia(p, m.mix_d(PANEL_WASH_A(), 0.085, p.*.lt) + hot * 0.02));
+                  ui.ia(p, m.mix_d(PANEL_WASH_A(), 0.085, p.*.lt) + hot * 0.01));
 
     let inset: f64 = 3.0;
     let seg: f64 = (w - inset * 2.0) / 3.0;
@@ -727,20 +730,31 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     let wx: f64 = left;
     let wy: f64 = tcy - wh * 0.5;
     draw.fill_box(fb, wx, wy, ww, wh, wh * 0.5, p.*.white,
-                  m.mix_d(0.20 + prs * 0.05, 0.86 + prs * 0.06, p.*.lt));
+                  m.mix_d(0.28 + prs * 0.05, 0.86 + prs * 0.06, p.*.lt));
 
+    // Labels. The thumb is a light chip in both appearances, so the label
+    // riding on it is dark ink in both: white on the dark theme's lavender chip
+    // (luminance ~0.34) measured 2.2:1. The ink cross-fades with the chip's
+    // coverage of the label's middle (a short smoothstep about half-covered);
+    // the unselected labels sit on the track at 0.96 (0.74 read 4.0-4.3:1
+    // with the pointer light on the panel).
     let by: f64 = y + h * 0.5 + 5.5;
     let i: i32 = 0;
     while (i < 3) {
         let cx: f64 = x + inset + seg * (i as f64);
-        let d: f64 = m.saturate(m.abs_d((i as f64) - cur));
-        let al: f64 = ui.ta(p, 0.74 + (1.0 - d) * 0.26);
+        // How much of the label's middle half the (stretched) thumb covers.
+        let l0: f64 = cx + seg * 0.25;
+        let l1: f64 = cx + seg * 0.75;
+        let cov: f64 = m.saturate((m.min_d(right, l1) - m.max_d(left, l0)) / (l1 - l0));
+        let on: f64 = m.smoothstep(0.35, 0.65, cov);
+        let al: f64 = ui.ta(p, m.mix_d(0.96, 1.0, on));
+        let lc: m.V3 = anim.mix_oklab(p.*.text, seg_ink(), on * (1.0 - p.*.tk));
         if (i == 0) {
-            ui.label_center(c, fb, a, cx, seg, by, "Light", p.*.text, al);
+            ui.label_center(c, fb, a, cx, seg, by, "Light", lc, al);
         } else if (i == 1) {
-            ui.label_center(c, fb, a, cx, seg, by, "Dark", p.*.text, al);
+            ui.label_center(c, fb, a, cx, seg, by, "Dark", lc, al);
         } else {
-            ui.label_center(c, fb, a, cx, seg, by, "Auto", p.*.text, al);
+            ui.label_center(c, fb, a, cx, seg, by, "Auto", lc, al);
         }
         i = i + 1;
     }
@@ -796,16 +810,21 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let pg: glass.Glass = surface_glass(panel_x(), panel_y(), panel_w(), panel_h(), R_PANEL(), 8.0, 9.0, 24.0);
     // A hairline edge, not a moulded frame: little environment reflection and
     // inner glow on the bevel, so the rim is one bright line.
-    pg.refl = 0.08;
-    pg.glow = 0.05;
+    pg.refl = 0.05;
+    pg.glow = 0.03;
     // Dark: smoky (legibility on, low vibrancy and gain, no milky lift — that
     // read as frosted plastic). Light: legibility off, vibrant, a milky veil.
     // Every term lerps with the theme so a switch morphs the material too.
     pg.legibility = 1.0 - pl;
     pg.vib = m.mix_d(0.74, 1.15, pl);
     pg.gain = m.mix_d(0.52, 1.04, pl);
+    // While the panel is still (or again) dark but the wallpaper behind it has
+    // already moved toward light (the frames either side of its theme jump),
+    // the frost transmits a brighter backdrop than at rest; the smoke deepens
+    // by the gap so white text keeps 4.5:1 on those frames too.
+    pg.gain = pg.gain * (1.0 - m.min_d(1.2 * m.saturate(app.*.theme - pl), 0.6) * (1.0 - pl));
     pg.adapt = m.mix_d(0.15, 0.60, pl);
-    pg.rim = m.mix_d(0.18, 0.55, pl);
+    pg.rim = m.mix_d(0.14, 0.55, pl);
     // The light material is the glass's own milk (render/glass.zag): a frost
     // mixed into the transmission that thins across the lens, so the edge
     // still refracts — a painted white veil over the whole panel hid it.
@@ -830,11 +849,20 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // frame, formatted by hand into a fixed buffer so a frame allocates nothing.
     let ins: f64 = slider_inset();
     let gcy: f64 = 35.0;     // the track's centre line within the row
+    // The controls' translucent chrome (the sliders' unfilled tracks, the
+    // switches' off tracks and hover washes) is made of the frost's own orchid
+    // on the dark glass, the same light as the platters (panel_wash), not
+    // neutral white: white at 16% read as grey plastic laid on the violet.
+    // A touch more alpha keeps the track's lift over the frost (and so its
+    // step from the blue fill and the white knob) where it was.
+    let cp: ui.Pal = pp_v;
+    cp.ink = anim.mix_oklab(panel_wash(), pp_v.ink, pl);
+    cp.ink_a = m.mix_d(1.15, pp_v.ink_a, pl);
     let pv: i32 = (app.*.brightness * 100.0 + 0.5) as i32;
     let plen: i32 = fmt_pct(pv, a_small_scratch);
     let pct: []u8 = a_small_scratch[0..plen];
     let bright: f64 = app.*.brightness;
-    ui.slider_row(c, fb, &pp_v, 8, &ty.*.body, content_x(), slider_y(), content_w(), slider_h(), ins,
+    ui.slider_row(c, fb, &cp, 8, &ty.*.body, content_x(), slider_y(), content_w(), slider_h(), ins,
                   "Brightness", &bright, pct);
     if (bright != app.*.brightness) { app.*.brightness = bright; }
     icons.draw(fb, &ty.*.icons, icons.I_SUN_LO(), content_x() + 8.0, slider_y() + gcy, pp_v.text, 0.72);
@@ -844,7 +872,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let vlen: i32 = fmt_pct(vv, a_small_scratch);
     let vpct: []u8 = a_small_scratch[0..vlen];
     let vol: f64 = app.*.volume;
-    ui.slider_row(c, fb, &pp_v, 20, &ty.*.body, content_x(), slider2_y(), content_w(), slider_h(), ins,
+    ui.slider_row(c, fb, &cp, 20, &ty.*.body, content_x(), slider2_y(), content_w(), slider_h(), ins,
                   "Sound", &vol, vpct);
     if (vol != app.*.volume) { app.*.volume = vol; }
     icons.draw(fb, &ty.*.icons, icons.I_SPK(), content_x() + 8.0, slider2_y() + gcy, pp_v.text, 0.72);
@@ -857,15 +885,18 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // The platter: the frost's own orchid lifted on the dark glass (panel_wash),
     // a brighter white module on the light glass (Control Centre's light
     // modules), mixed.
+    // The platter's white lift follows pl squared: on a linear ramp it was
+    // already 0.13 white on the last dark frames of a morph, and white text
+    // on it fell to 3.4:1.
     draw.fill_box(fb, content_x(), gy, content_w(), th * 2.0, R_GROUP(),
-                  anim.mix_oklab(panel_wash(), pp_v.white, pl), m.mix_d(PANEL_WASH_A(), 0.55, pl));
+                  anim.mix_oklab(panel_wash(), pp_v.white, pl), m.mix_d(PANEL_WASH_A(), 0.55, pl * pl));
     draw.fill_box(fb, content_x() + 48.0, gy + th - 0.5, content_w() - 48.0, 1.0, 0.0,
                   pp_v.ink, ui.ia(&pp_v, 0.09));
-    if (ui.toggle_row(c, fb, &pp_v, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), th, 48.0,
+    if (ui.toggle_row(c, fb, &cp, 12, &ty.*.body, content_x(), toggle1_y(), content_w(), th, 48.0,
                       "Night Shift", app.*.night) != 0) {
         app.*.night = 1 - app.*.night;
     }
-    if (ui.toggle_row(c, fb, &pp_v, 16, &ty.*.body, content_x(), toggle2_y(), content_w(), th, 48.0,
+    if (ui.toggle_row(c, fb, &cp, 16, &ty.*.body, content_x(), toggle2_y(), content_w(), th, 48.0,
                       "True Tone", app.*.truetone) != 0) {
         app.*.truetone = 1 - app.*.truetone;
     }

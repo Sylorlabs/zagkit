@@ -74,3 +74,10 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - 2026-12-03 x11_cpu.zag: did not compile at all (import "rt.zag", top-level `let`, enum literals, owned-allocation escapes, returned view). Fixed; now `pub`, `x11_cpu_pixels` replaced by `x11_cpu_read` (copy-out). znc has no Linux userspace target (`--target linux-x64` unsupported), but the file is pure Zag, so tests/x11_cpu_smoke.zag builds and RUNS on macOS (clear + clip + rounded rect, pixel check passes).
 - 2026-12-03 tests: w2_layout and w2_render_iface build and pass (new tests/run_w2.sh; w2_widget_tree still fails to build at HEAD, excluded). w2_render_iface had real test bugs: `iface.OK` compared as a function value (submit never recorded), and diff expectations ignored that diff dirties the whole changed middle range. Contracts added: core/layout.zag children_styles `@borrows`/children_results `@borrows_mut`, render/iface.zag cmd_eq `@borrows`.
 - 2026-12-03 render/ttf.zag path leak: still open. Checker ties `_zag_read_file`'s view to its path argument, so freeing the file contents is "release through a borrow" and freeing the path is a double free (tried scratch buffer, local `@borrows` extern, wrapper, int round-trip). The dynamic (exe-relative / $ZAGKIT_ROOT) path leaks a few hundred bytes per atlas; literal folders allocate nothing.
+- 2026-12-03: open items closed: all informational text >= 4.5:1 on every tour frame (37 boxes measured) except one segmented-flight frame (needs a text clip primitive); 0.6pt hairline rims on all glass; orchid slider tracks; hovered rows step up contrast; pointer face light limited on dark glass.
+
+## Still open
+- Text clip primitive in render/text.zag, so the segmented label can be drawn split across the thumb edge (frame 157 at 3.38:1)
+- ttf final-path leak: blocked on znc (_zag_read_file's returned view is tied to the path; needs a return-borrow contract)
+- w2_widget_tree broken at HEAD (*WidgetTree vs *mut)
+- x11_cpu untested on real Linux (znc has no Linux target; no host/x11.zag yet)

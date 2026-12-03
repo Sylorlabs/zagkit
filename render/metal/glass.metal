@@ -450,7 +450,7 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float glow_fall = exp(-depth / (bev * 0.42f));
     float glow_term = p.glow * glow_fall * (0.30f + 0.70f * fpos + 0.35f * fneg) * (1.0f + pg)
                     * (1.0f - 0.50f * light);
-    float face_pg = pg * 0.10f;
+    float face_pg = pg * 0.10f * (1.0f - 0.65f * sat(p.legib));
 
     float add = rim_term + glow_term + face_pg;
     float3 col = trans + refl + float3(lit * 0.94f, lit * 0.98f, lit * 1.04f)
