@@ -471,9 +471,33 @@ pub fn width(a: @borrows *Atlas, s: @borrows []u8) f64 {
 // is rounded to a whole pixel so stems and x-heights stay crisp.
 pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
             s: @borrows []u8, color: m.V3, alpha: f64) f64 {
+    return draw_clipped(fb, a, x, y, s, color, alpha,
+                        0.0 - 1000000.0, 0.0 - 1000000.0, 1000000.0, 1000000.0);
+}
+
+// Pixel coverage of [p, p+1) by the interval [c0, c1): 0..1, fractional at the
+// edges so a clip boundary is antialiased, not a hard cut.
+fn clip_cov(p: f64, c0: f64, c1: f64) f64 {
+    let lo: f64 = m.max_d(p, c0);
+    let hi: f64 = m.min_d(p + 1.0, c1);
+    return m.saturate(hi - lo);
+}
+
+// As `draw`, restricted to the clip rectangle (cx0, cy0)-(cx1, cy1) in points
+// (the same space as x and y). Glyph coverage is multiplied by the pixel's
+// fractional overlap with the rectangle, so the edge is antialiased. CPU and the
+// recorded GPU glyph run apply the identical per-pixel factor. The returned pen
+// is the unclipped end pen, so layout does not depend on the clip.
+pub fn draw_clipped(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
+                    s: @borrows []u8, color: m.V3, alpha: f64,
+                    cx0: f64, cy0: f64, cx1: f64, cy1: f64) f64 {
     if (alpha <= 0.0 || a.*.ok == 0) { return x; }
     let nph: i32 = a.*.nph;
     let fs: f64 = hdr.fb_scale(fb);
+    let px0: f64 = cx0 * fs;
+    let py0: f64 = cy0 * fs;
+    let px1: f64 = cx1 * fs;
+    let py1: f64 = cy1 * fs;
     let base_y: i32 = m.floor_d(y * fs + 0.5) as i32;
     let recording: bool = hdr.fb_recording(fb);
     let first: i32 = 0;
@@ -501,7 +525,11 @@ pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
             if (gw > 0 && gh > 0) {
                 let dx0: i32 = ip + (a.*.met[mb + 4] as i32);
                 let dy0: i32 = base_y + (a.*.met[mb + 5] as i32);
-                if (recording) {
+                let inside: bool = (dx0 as f64) < px1 && ((dx0 + gw) as f64) > px0
+                                   && (dy0 as f64) < py1 && ((dy0 + gh) as f64) > py0;
+                if (!inside) {
+                    // Entirely clipped: nothing to draw or record.
+                } else if (recording) {
                     let _g: i32 = cmds.glyph_add(fb, dx0 as f64, dy0 as f64,
                                                  gw as f64, gh as f64,
                                                  sx as f64, sy as f64, abase);
@@ -512,11 +540,13 @@ pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
                 } else {
                     let yy: i32 = 0;
                     while (yy < gh) {
+                        let fy: f64 = clip_cov((dy0 + yy) as f64, py0, py1);
                         let xx: i32 = 0;
                         while (xx < gw) {
                             let cov8: u8 = a.*.data[(sy + yy) * atlas_w() + (sx + xx)];
-                            if (cov8 != 0) {
-                                let cov: f64 = (cov8 as f64) / 255.0;
+                            if (cov8 != 0 && fy > 0.0) {
+                                let cov: f64 = (cov8 as f64) / 255.0 * fy
+                                               * clip_cov((dx0 + xx) as f64, px0, px1);
                                 hdr.fb_blend(fb, dx0 + xx, dy0 + yy, color, alpha * cov);
                             }
                             xx = xx + 1;
@@ -535,7 +565,7 @@ pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *Atlas, x: f64, y: f64,
     if (recording) {
         let n: i32 = cmds.glyph_count(fb) - first;
         if (n > 0) {
-            cmds.glyph_run(fb, first, n, bx0 as f64, by0 as f64, color, alpha);
+            cmds.glyph_run(fb, first, n, bx0 as f64, by0 as f64, color, alpha, px0, py0, px1, py1);
         }
     }
     return pen / fs;

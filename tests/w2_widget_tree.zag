@@ -82,67 +82,66 @@ fn w2_stage_patch_three(tree: *WidgetTree) i32 {
 fn main() i32 {
     let baseline: i64 = _zag_allocator_live_bytes();
     let failures: i32 = 0;
-    let tree: WidgetTree = widget_tree_empty();
-    let tp: *WidgetTree = (&tree) as *mut WidgetTree;
+    let tree: WidgetTree = widget_tree_new(WIDGET_MAX_NODES, WIDGET_MAX_DRAW_COMMANDS);
 
-    let init_rc: i32 = widget_tree_init(tp, WIDGET_MAX_NODES, WIDGET_MAX_DRAW_COMMANDS);
+    let init_rc: i32 = widget_tree_init(&tree);
     failures = failures + w2_expect((init_rc == 0) as i32, "arena init");
 
     // (a) Build a 3-level tree: root(1) -> panel(2) -> button(3), label(4).
-    let stage_rc: i32 = w2_stage_initial(tp);
-    let build_rc: i32 = widget_tree_patch(tp);
+    let stage_rc: i32 = w2_stage_initial(&tree);
+    let build_rc: i32 = widget_tree_patch(&tree);
     failures = failures + w2_expect((stage_rc == 0 && build_rc == 0) as i32, "build 3-level tree");
     failures = failures + w2_expect((tree.live_count == 4 && tree.allocation_count == 4 && tree.release_count == 0) as i32, "build allocates 4 live nodes once");
 
-    let button_before: i32 = widget_find_node(tp, 3);
-    let panel_before: i32 = widget_find_node(tp, 2);
-    let label_before: i32 = widget_find_node(tp, 4);
+    let button_before: i32 = widget_find_node(&tree, 3);
+    let panel_before: i32 = widget_find_node(&tree, 2);
+    let label_before: i32 = widget_find_node(&tree, 4);
     failures = failures + w2_expect((button_before >= 0 && panel_before >= 0 && label_before >= 0) as i32, "initial ids resolve");
     failures = failures + w2_expect((tree.nodes[panel_before].parent_id == 1 && tree.nodes[button_before].parent_id == 2) as i32, "3-level parent links");
 
     // Protocol smoke: measure, arrange, draw, event dispatch.
-    let measure_rc: i32 = widget_tree_measure(tp, 320, 240);
-    let arrange_rc: i32 = widget_tree_arrange(tp, 0, 0, 320, 240);
+    let measure_rc: i32 = widget_tree_measure(&tree, 320, 240);
+    let arrange_rc: i32 = widget_tree_arrange(&tree, 0, 0, 320, 240);
     failures = failures + w2_expect((measure_rc == 0 && arrange_rc == 0) as i32, "measure + arrange protocol");
     failures = failures + w2_expect((tree.layouts[button_before].measured_h >= 44) as i32, "button measure participation (44pt)");
     failures = failures + w2_expect((tree.layouts[label_before].y == 44) as i32, "button/label arrange in tree order");
 
-    let draw_count: i32 = widget_tree_draw(tp);
+    let draw_count: i32 = widget_tree_draw(&tree);
     failures = failures + w2_expect((draw_count == 4 && tree.draw_overflow == 0) as i32, "draw emitters produce panel+button2+label");
 
     let down: WidgetEvent = WidgetEvent{ .kind = WidgetEventKind.pointer_down, .x = 10, .y = 10 };
-    let event_rc: i32 = widget_node_event(&tree.nodes[button_before], (&down) as *mut WidgetEvent);
+    let event_rc: i32 = widget_node_event(&tree.nodes[button_before], &down);
     failures = failures + w2_expect((event_rc == 1 && w2_state_code(tree.nodes[button_before].state) == 2) as i32, "button event handler -> active");
 
     // (b) Patch with one changed prop and one added child (and one removal).
-    let patch2_stage: i32 = w2_stage_patch_two(tp);
-    let patch2_rc: i32 = widget_tree_patch(tp);
+    let patch2_stage: i32 = w2_stage_patch_two(&tree);
+    let patch2_rc: i32 = widget_tree_patch(&tree);
     failures = failures + w2_expect((patch2_stage == 0 && patch2_rc == 0 && tree.last_patch_changed == 1) as i32, "patch changed prop + added child");
     failures = failures + w2_expect((tree.nodes[button_before].props.value == 77) as i32, "changed prop applied");
 
     // (c) Identity is preserved for unchanged ids; interaction state survives.
-    let button_after: i32 = widget_find_node(tp, 3);
-    let panel_after: i32 = widget_find_node(tp, 2);
-    let added: i32 = widget_find_node(tp, 5);
+    let button_after: i32 = widget_find_node(&tree, 3);
+    let panel_after: i32 = widget_find_node(&tree, 2);
+    let added: i32 = widget_find_node(&tree, 5);
     failures = failures + w2_expect((button_after == button_before && panel_after == panel_before) as i32, "unchanged id keeps its node slot");
     failures = failures + w2_expect((w2_state_code(tree.nodes[button_after].state) == 2) as i32, "active state survives patch");
     failures = failures + w2_expect((added >= 0 && tree.nodes[added].parent_id == 2) as i32, "added child attached in place");
 
     // (d) Removed node is released exactly once.
-    failures = failures + w2_expect((widget_find_node(tp, 4) < 0 && tree.release_count == 1 && tree.last_released_id == 4) as i32, "removed node released exactly once");
+    failures = failures + w2_expect((widget_find_node(&tree, 4) < 0 && tree.release_count == 1 && tree.last_released_id == 4) as i32, "removed node released exactly once");
     failures = failures + w2_expect((tree.live_count == 4 && tree.allocation_count == 5) as i32, "patch reuses tree, allocates only the new id");
 
     // (e) A second identical patch is a true no-op.
     let patch_generation: i64 = tree.patch_generation;
     let fingerprint: i64 = tree.fingerprint;
-    let stage_same: i32 = w2_stage_patch_two(tp);
-    let patch_same: i32 = widget_tree_patch(tp);
+    let stage_same: i32 = w2_stage_patch_two(&tree);
+    let patch_same: i32 = widget_tree_patch(&tree);
     failures = failures + w2_expect((stage_same == 0 && patch_same == 1 && tree.last_patch_changed == 0) as i32, "identical patch is a no-op");
     failures = failures + w2_expect((tree.patch_generation == patch_generation && tree.fingerprint == fingerprint && tree.allocation_count == 5 && tree.release_count == 1) as i32, "no-op mutates nothing");
 
     // A later changed patch must not release the already-dead id 4 again.
-    let stage3: i32 = w2_stage_patch_three(tp);
-    let patch3: i32 = widget_tree_patch(tp);
+    let stage3: i32 = w2_stage_patch_three(&tree);
+    let patch3: i32 = widget_tree_patch(&tree);
     failures = failures + w2_expect((stage3 == 0 && patch3 == 0 && tree.release_count == 1) as i32, "already-released node is never released twice");
     failures = failures + w2_expect((w2_state_code(tree.nodes[button_after].state) == 2) as i32, "state still survives later patch");
 
@@ -152,7 +151,7 @@ fn main() i32 {
     let second_child: i32 = tree.nodes[first_child].next_sibling;
     failures = failures + w2_expect((panel_children == 2 && first_child == button_after && second_child == added) as i32, "child links rebuilt in descriptor order");
 
-    widget_tree_deinit(tp);
+    widget_tree_deinit(&tree);
     failures = failures + w2_expect((_zag_allocator_live_bytes() == baseline) as i32, "deinit releases arena exactly once");
 
     if (failures == 0) {

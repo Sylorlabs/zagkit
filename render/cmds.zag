@@ -207,12 +207,16 @@ pub fn grain(fb: @borrows_mut *hdr.Fb) void {
 // A run of glyphs: `offset`/`count` index the glyph list buffer, and (ox, oy) is
 // the run's bounding-box origin, which is the dispatch grid.
 pub fn glyph_run(fb: @borrows_mut *hdr.Fb, offset: i32, n: i32,
-                 ox: f64, oy: f64, c: m.V3, a: f64) void {
+                 ox: f64, oy: f64, c: m.V3, a: f64,
+                 cx0: f64, cy0: f64, cx1: f64, cy1: f64) void {
     let i: i32 = record(fb, k_glyph());
     put(fb, i, 1, offset as f64); put(fb, i, 2, n as f64);
     put(fb, i, 3, ox); put(fb, i, 4, oy);
     put(fb, i, 5, c.x); put(fb, i, 6, c.y); put(fb, i, 7, c.z);
     put(fb, i, 8, a);
+    // Clip rectangle in device pixels (lanes 9-12); coverage is scaled by the
+    // pixel's fractional overlap with it.
+    put(fb, i, 9, cx0); put(fb, i, 10, cy0); put(fb, i, 11, cx1); put(fb, i, 12, cy1);
 }
 
 // The Glass and the shadow numbers arrive in POINTS; the record holds device

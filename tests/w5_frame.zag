@@ -45,6 +45,14 @@ fn scene(fb: @borrows_mut *hdr.Fb, at: @borrows *text.Atlas,
     draw.capsule(fb, 60.0, 200.0, 150.0, 240.0, 3.0, m.v3(1.0, 0.85, 0.4), 0.9);
     let _t: f64 = text.draw(fb, at, 40.0, 120.0, "Zagkit frame", m.v3(1.0, 1.0, 1.0), 0.95);
     let _t2: f64 = text.draw(fb, at, 250.0, 160.0, "GPU 42%", m.v3(0.9, 0.95, 1.0), 0.7);
+    // Split text: dark ink inside a chip, light outside, fractional clip edges.
+    draw.fill_box(fb, 40.3, 268.0, 61.4, 22.0, 11.0, m.v3(0.9, 0.9, 0.95), 0.9);
+    let _c1: f64 = text.draw_clipped(fb, at, 30.0, 284.0, "Segmented Dark", m.v3(0.05, 0.05, 0.2), 1.0,
+                                     40.3, 268.0, 101.7, 290.0);
+    let _c2: f64 = text.draw_clipped(fb, at, 30.0, 284.0, "Segmented Dark", m.v3(1.0, 1.0, 1.0), 1.0,
+                                     0.0, 0.0, 40.3, 400.0);
+    let _c3: f64 = text.draw_clipped(fb, at, 30.0, 284.0, "Segmented Dark", m.v3(1.0, 1.0, 1.0), 1.0,
+                                     101.7, 0.0, 400.0, 400.0);
     let gl: glass.Glass = glass.glass_default(120.0, 130.0, 220.0, 130.0);
     gl.bevel = 22.0;
     gl.thickness = 26.0;
@@ -107,6 +115,7 @@ fn main() i32 {
 
     // ── compare ──
     let worst: f64 = 0.0;
+    let cworst: f64 = 0.0;
     let over: i32 = 0;
     let y: i32 = 0;
     while (y < h) {
@@ -120,6 +129,7 @@ fn main() i32 {
             let d: f64 = m.max_d(m.abs_d(gr - c.x),
                                  m.max_d(m.abs_d(gg2 - c.y), m.abs_d(gb - c.z)));
             if (d > worst) { worst = d; }
+            if (x >= 20 && x < 120 && y >= 266 && y < 292 && d > cworst) { cworst = d; }
             if (d > 0.02) { over = over + 1; }
             x = x + 1;
         }
@@ -131,6 +141,7 @@ fn main() i32 {
     _zag_print(" panels="); print_i32(gp.panels(&gpu));
     _zag_println("");
     _zag_print("worst="); _zag_println(_zag_i64_to_str((worst * 10000.0) as i64));
+    _zag_print("clipped_text_worst="); _zag_println(_zag_i64_to_str((cworst * 10000.0) as i64));
     _zag_print("pixels_over_tolerance="); _zag_println(_zag_i64_to_str(over as i64));
 
     if (gp.fills(&gpu) < 6 || gp.glyph_runs(&gpu) < 2 || gp.panels(&gpu) < 1) {

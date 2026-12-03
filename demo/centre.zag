@@ -734,27 +734,41 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
 
     // Labels. The thumb is a light chip in both appearances, so the label
     // riding on it is dark ink in both: white on the dark theme's lavender chip
-    // (luminance ~0.34) measured 2.2:1. The ink cross-fades with the chip's
-    // coverage of the label's middle (a short smoothstep about half-covered);
-    // the unselected labels sit on the track at 0.96 (0.74 read 4.0-4.3:1
-    // with the pointer light on the panel).
+    // (luminance ~0.34) measured 2.2:1. A label the thumb's edge cuts through is
+    // drawn twice: dark ink clipped to the chip's rect, the theme's text colour
+    // clipped to everything outside it, so each visible part of every glyph has
+    // the right colour at every frame (the clip edge is antialiased). Unselected
+    // labels sit on the track at 0.96 (0.74 read 4.0-4.3:1 with the pointer
+    // light on the panel).
     let by: f64 = y + h * 0.5 + 5.5;
+    let wy: f64 = tcy - gh * 0.5;
+    let wy1: f64 = tcy + gh * 0.5;
+    let ink: m.V3 = anim.mix_oklab(p.*.text, seg_ink(), 1.0 - p.*.tk);
+    let al_on: f64 = ui.ta(p, 1.0);
+    let al_off: f64 = ui.ta(p, 0.96);
+    let big: f64 = 100000.0;
     let i: i32 = 0;
     while (i < 3) {
         let cx: f64 = x + inset + seg * (i as f64);
-        // How much of the label's middle half the (stretched) thumb covers.
-        let l0: f64 = cx + seg * 0.25;
-        let l1: f64 = cx + seg * 0.75;
-        let cov: f64 = m.saturate((m.min_d(right, l1) - m.max_d(left, l0)) / (l1 - l0));
-        let on: f64 = m.smoothstep(0.35, 0.65, cov);
-        let al: f64 = ui.ta(p, m.mix_d(0.96, 1.0, on));
-        let lc: m.V3 = anim.mix_oklab(p.*.text, seg_ink(), on * (1.0 - p.*.tk));
-        if (i == 0) {
-            ui.label_center(c, fb, a, cx, seg, by, "Light", lc, al);
-        } else if (i == 1) {
-            ui.label_center(c, fb, a, cx, seg, by, "Dark", lc, al);
+        let lab: []u8 = "Light";
+        if (i == 1) { lab = "Dark"; }
+        if (i == 2) { lab = "Auto"; }
+        let tw: f64 = text.width(a, lab);
+        let t0: f64 = cx + (seg - tw) * 0.5;
+        let t1: f64 = t0 + tw;
+        let ty0: f64 = by - 14.0;
+        let ty1: f64 = by + 5.0;
+        let covered: bool = left < t1 && right > t0 && wy < ty1 && wy1 > ty0;
+        if (!covered) {
+            let _e: f64 = text.draw(fb, a, t0, by, lab, p.*.text, al_off);
+        } else if (left <= t0 && right >= t1 && wy <= ty0 && wy1 >= ty1) {
+            let _e: f64 = text.draw(fb, a, t0, by, lab, ink, al_on);
         } else {
-            ui.label_center(c, fb, a, cx, seg, by, "Auto", lc, al);
+            let _d: f64 = text.draw_clipped(fb, a, t0, by, lab, ink, al_on, left, wy, right, wy1);
+            let _l: f64 = text.draw_clipped(fb, a, t0, by, lab, p.*.text, al_off, 0.0 - big, 0.0 - big, left, big);
+            let _r: f64 = text.draw_clipped(fb, a, t0, by, lab, p.*.text, al_off, right, 0.0 - big, big, big);
+            let _u: f64 = text.draw_clipped(fb, a, t0, by, lab, p.*.text, al_off, left, 0.0 - big, right, wy);
+            let _v: f64 = text.draw_clipped(fb, a, t0, by, lab, p.*.text, al_off, left, wy1, right, big);
         }
         i = i + 1;
     }

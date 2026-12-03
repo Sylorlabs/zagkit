@@ -76,8 +76,9 @@ out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to se
 - 2026-12-03 render/ttf.zag path leak: still open. Checker ties `_zag_read_file`'s view to its path argument, so freeing the file contents is "release through a borrow" and freeing the path is a double free (tried scratch buffer, local `@borrows` extern, wrapper, int round-trip). The dynamic (exe-relative / $ZAGKIT_ROOT) path leaks a few hundred bytes per atlas; literal folders allocate nothing.
 - 2026-12-03: open items closed: all informational text >= 4.5:1 on every tour frame (37 boxes measured) except one segmented-flight frame (needs a text clip primitive); 0.6pt hairline rims on all glass; orchid slider tracks; hovered rows step up contrast; pointer face light limited on dark glass.
 
+- 2026-12-03 text clip: `text.draw_clipped(fb, atlas, x, y, s, color, alpha, cx0, cy0, cx1, cy1)` (points; AA fractional edge coverage; GPU glyph record lanes 9-12 + glyph kernel clip, shader_src regenerated); w5_frame has a split-text case (clipped_text_worst 0, GPU==CPU). segmented_liquid draws each label dark inside the chip rect and light outside it; the coverage-switch hack is gone. Worst segmented label 3.38 (frame 157) -> 4.54:1 (frame 159); all other tiers unchanged.
+- 2026-12-03 w2_widget_tree: builds and passes, in tests/run_w2.sh. core/widget.zag: WidgetTree is an @resource with four @owned arrays created by `widget_tree_new(cap, draw_cap)` (the old init stored a fresh allocation through a pointer); `widget_tree_init(&tree)` zeroes them, `widget_tree_deinit(&tree)` consumes the tree.
+
 ## Still open
-- Text clip primitive in render/text.zag, so the segmented label can be drawn split across the thumb edge (frame 157 at 3.38:1)
 - ttf final-path leak: blocked on znc (_zag_read_file's returned view is tied to the path; needs a return-borrow contract)
-- w2_widget_tree broken at HEAD (*WidgetTree vs *mut)
 - x11_cpu untested on real Linux (znc has no Linux target; no host/x11.zag yet)

@@ -355,6 +355,10 @@ struct G {
     float count;     // glyphs in this run
     float atlas_w;
     float atlas_h;
+    float clx0;      // clip rectangle, device pixels
+    float cly0;
+    float clx1;
+    float cly1;
 };
 
 kernel void glyph(device float *fb [[buffer(0)]],
@@ -371,6 +375,10 @@ kernel void glyph(device float *fb [[buffer(0)]],
     int aw = int(g.atlas_w);
     int ah = int(g.atlas_h);
     float3 col = float3(g.cr, g.cg, g.cb);
+    // Fractional overlap of this pixel with the clip rectangle (antialiased edge).
+    float clip = clamp(min(float(px) + 1.0f, g.clx1) - max(float(px), g.clx0), 0.0f, 1.0f)
+               * clamp(min(float(py) + 1.0f, g.cly1) - max(float(py), g.cly0), 0.0f, 1.0f);
+    if (clip <= 0.0f) return;
 
     int first = int(g.offset);
     int n = int(g.count);
@@ -391,7 +399,7 @@ kernel void glyph(device float *fb [[buffer(0)]],
             int tx = int(sx) + cx;
             if (tx >= 0 && ty >= 0 && tx < aw && ty < ah) {
                 float cov = float(atlas[at + ty * aw + tx]) / 255.0f;
-                put_over(fb, i, col, g.a * cov);
+                put_over(fb, i, col, g.a * cov * clip);
             }
         }
         k = k + 1;
