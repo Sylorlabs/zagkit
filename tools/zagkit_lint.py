@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""tools/zagkit_lint.py: the W7 app-code lint (prototype; spec in docs/w7/API.md).
+"""tools/zagkit_lint.py: Z001-Z004 reference implementation (parity oracle; the
+canonical lint is tools/zagkit_lint.zag, spec in docs/w7/API.md).
 
 Usage: python3 tools/zagkit_lint.py <app.zag>... [--max N]
 
@@ -72,25 +73,28 @@ def lint(path):
         for m in re.finditer(r"(?<![\w.])(\d+\.\d+)(?![\w.])", line):
             # A field initializer (`.brightness = 0.62`) is app data (a model
             # value), not a layout number: zk takes no numeric layout argument.
-            if re.search(r"\.\w+\s*=\s*$", line[:m.start()]):
+            if re.search(r"\.\w+\s*=\s*-?\s*$", line[:m.start()]):
                 continue
             if m.group(1) not in ALLOWED_FLOATS:
-                found.append((n, "Z001", f"raw number {m.group(1)}: use a Space./Dim. token, "
+                found.append((n, m.start() + 1, "Z001", f"raw number {m.group(1)}: use a Space./Dim. token, "
                               "a type role, or let the component size itself"))
-        for m in re.finditer(r"(?:\b\w+\.)?\b(" + "|".join(TOKEN_FNS) + r")\(", line):
+        for m in re.finditer(r"(?<!fn )(?:\b\w+\.)?\b(" + "|".join(TOKEN_FNS) + r")\(", line):
             args = split_args(line[m.end():])
             kinds = TOKEN_FNS[m.group(1)]
             for k, a in enumerate(args[1:1 + len(kinds)]):
                 if a and not re.search(r"\b" + kinds[k] + r"\.\w+$", a):
-                    found.append((n, "Z002", f"{m.group(1)}() argument {k + 2} is `{a}`: "
+                    found.append((n, m.start() + 1, "Z002", f"{m.group(1)}() argument {k + 2} is `{a}`: "
                                   f"pass a {kinds[k]}.<token> (e.g. {kinds[k]}."
                                   f"{ {'Space': 'sp4', 'Dim': 'd44', 'Align': 'center', 'Justify': 'between'}[kinds[k]] })"))
-        if re.search(r"\bsrgb\(|\bm\.v3\(|\b0x[0-9A-Fa-f]{6}\b", line):
-            found.append((n, "Z003", "raw colour: use a colour role (Role.accent, Role.text, ...)"))
+        if re.search(r"(?<!fn )\bsrgb\(|\bm\.v3\(|\b0x[0-9A-Fa-f]{6}\b", line):
+            found.append((n, 1, "Z003", "raw colour: use a colour role (Role.accent, Role.text, ...)"))
         if re.search(r"\b(draw\.\w+|text\.draw\w*|icons\.draw)\(", line):
-            found.append((n, "Z004", "pixel placement in app code: use a component "
+            found.append((n, 1, "Z004", "pixel placement in app code: use a component "
                           "(text(), icon(), card() ...) inside a stack"))
-    return found
+    # `// lint:allow Z00x` on a line suppresses that code there
+    raw_lines = open(path, encoding="utf-8").read().split("\n")
+    return [f for f in found
+            if not ("lint:allow" in raw_lines[f[0] - 1] and f[2] in raw_lines[f[0] - 1])]
 
 
 def main():
@@ -98,10 +102,10 @@ def main():
     total = 0
     by_code = {}
     for p in paths:
-        for n, code, msg in lint(p):
+        for n, col, code, msg in lint(p):
             total += 1
             by_code[code] = by_code.get(code, 0) + 1
-            print(f"{p}:{n}: {code} {msg}")
+            print(f"{p}:{n}:{col} {code} {msg}")
     summary = ", ".join(f"{k}={v}" for k, v in sorted(by_code.items())) or "clean"
     print(f"zagkit_lint: {total} finding(s) ({summary})")
     return 1 if total else 0

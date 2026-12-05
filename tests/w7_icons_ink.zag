@@ -1,0 +1,89 @@
+// tests/w7_icons_ink.zag — per-icon optical ink bounds (ui/icons.zag).
+//
+// Bakes the icon atlas at 1x and 2x and checks the ink boxes: every icon has
+// ink, the box lies inside its slot, a known shape measures as expected, dock
+// ink grows with magnification, and the 2x box agrees with the 1x box to a
+// device pixel. `icons_ink [verbose]` prints the table.
+
+@import("std:rt")
+@import("../ui/icons.zag") as icons
+@import("../render/text.zag") as text
+
+fn abs(v: f64) f64 { if (v < 0.0) { return 0.0 - v; } return v; }
+
+fn pf(v: f64) void {
+    let t: []u8 = _zag_i64_to_str((v * 100.0) as i64);
+    _zag_print(t);
+    _zag_str_free(t);
+}
+
+fn expect(cond: bool, name: @borrows []u8, fails: @borrows_mut *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(name);
+        fails.* = fails.* + 1;
+    }
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let verbose: bool = _zag_argc() > 1;
+    let a1: text.Atlas = icons.atlas_new(1.0);
+    let a2: text.Atlas = icons.atlas_new(2.0);
+    expect(text.is_ok(&a1) && text.is_ok(&a2), "atlases baked", &fails);
+
+    let id: i32 = 0;
+    while (id < 15) {
+        let k: icons.Ink = icons.ink(&a2, id);
+        let b: f64 = icons.box_pt(id);
+        if (verbose) {
+            _zag_print("  icon ");
+            pf(id as f64);
+            _zag_print(" box*100=");
+            pf(b);
+            _zag_print(" ink*100 x0=");
+            pf(k.x0);
+            _zag_print(" y0=");
+            pf(k.y0);
+            _zag_print(" x1=");
+            pf(k.x1);
+            _zag_print(" y1=");
+            pf(k.y1);
+            _zag_println("");
+        }
+        expect(k.x1 > k.x0 && k.y1 > k.y0, "ink is a real box", &fails);
+        expect(icons.ink_w(&a2, id) > 2.0 && icons.ink_h(&a2, id) > 2.0, "ink at least 2pt", &fails);
+        // inside the slot (the slot is box_pt wide, centred), one point of slack
+        expect(k.x0 > 0.0 - b * 0.5 - 1.0 && k.x1 < b * 0.5 + 1.0, "ink x inside the slot", &fails);
+        expect(k.y0 > 0.0 - b * 0.5 - 1.0 && k.y1 < b * 0.5 + 1.0, "ink y inside the slot", &fails);
+        // the 1x and 2x bakes measure the same shape to within a device pixel at 1x
+        let k1: icons.Ink = icons.ink(&a1, id);
+        expect(abs(k1.x0 - k.x0) < 1.0 && abs(k1.x1 - k.x1) < 1.0
+               && abs(k1.y0 - k.y0) < 1.0 && abs(k1.y1 - k.y1) < 1.0, "1x and 2x agree", &fails);
+        // helpers are consistent
+        expect(abs(icons.centre_for_left(&a2, id, 10.0) + k.x0 - 10.0) < 0.001, "centre_for_left", &fails);
+        expect(abs(icons.centre_for_right(&a2, id, 10.0) + k.x1 - 10.0) < 0.001, "centre_for_right", &fails);
+        id = id + 1;
+    }
+
+    // The play triangle is lighter on its left and its ink is narrower than its slot.
+    let pk: icons.Ink = icons.ink(&a2, icons.I_PLAY());
+    expect(icons.ink_w(&a2, icons.I_PLAY()) < icons.box_pt(icons.I_PLAY()), "play ink narrower than slot", &fails);
+    // The check mark ink is narrower than its 18 pt slot too.
+    expect(icons.ink_w(&a2, icons.I_CHECK()) < icons.box_pt(icons.I_CHECK()), "check ink narrower than slot", &fails);
+    // Pause: two bars, symmetric about the centre to a device pixel.
+    let sk: icons.Ink = icons.ink(&a2, icons.I_PAUSE());
+    expect(abs(sk.x0 + sk.x1) < 0.6, "pause is centred", &fails);
+
+    // Dock marks grow with magnification: the biggest step is >= 1.2x the smallest.
+    let d0: icons.Ink = icons.ink(&a2, icons.dock_id(0, 1.0));
+    let d1: icons.Ink = icons.ink(&a2, icons.dock_id(0, icons.DOCK_MAX_K()));
+    expect((d1.x1 - d1.x0) > (d0.x1 - d0.x0) * 1.2, "dock ink grows with magnification", &fails);
+    expect(icons.box_pt(icons.dock_id(0, icons.DOCK_MAX_K())) > icons.box_pt(icons.dock_id(0, 1.0)) * 1.2, "dock slot grows", &fails);
+
+    text.atlas_free(a1);
+    text.atlas_free(a2);
+    if (fails == 0) { _zag_println("icons ink: PASS"); return 0; }
+    _zag_println("icons ink: FAIL");
+    return 1;
+}

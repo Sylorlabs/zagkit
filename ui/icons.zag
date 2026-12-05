@@ -23,6 +23,31 @@
 //
 //   let ia: text.Atlas = icons.atlas_new(sc);     // ui/type.zag owns it (slot 7)
 //   icons.draw(fb, &ia, icons.I_PLAY(), cx, cy, colour, alpha);   // centred
+//
+// OPTICAL INK BOUNDS. An icon is drawn centred on (cx, cy) in its slot (the
+// design box, `box_pt(id)`), but the visible ink rarely fills the slot or sits
+// at its centre (a "play" triangle is lighter on its left, a sun has rays out
+// to the edge, a check mark sits low). The bake measures each icon's ink box
+// (the rows/columns with coverage, to a fraction of a device pixel, so it is
+// exact to well under a point) and stores it in the atlas metrics, so
+// components can align the ink instead of the slot:
+//
+//   let k: icons.Ink = icons.ink(&ia, icons.I_MOON());
+//       // k.x0 k.y0 k.x1 k.y1: the ink box in POINTS relative to the draw
+//       // centre (cx, cy); y grows down; x0 < 0 < x1 for a roughly centred icon.
+//   icons.ink_w(&ia, id) / ink_h(&ia, id)        ink size in points
+//   icons.ink_cx(&ia, id) / ink_cy(&ia, id)      ink centre minus slot centre
+//   icons.draw_ink_centred(fb, &ia, id, cx, cy, col, alpha)
+//                                       like draw(), with the INK centred on (cx, cy)
+//   icons.centre_for_left(&ia, id, left)    the cx that puts the ink's left edge at `left`
+//   icons.centre_for_right(&ia, id, right)  the cx that puts the ink's right edge at `right`
+//   icons.centre_for_top / centre_for_bottom                      (same for cy)
+//
+// To equalise gaps (icon, gap, text column), position with centre_for_right /
+// centre_for_left rather than from the slot, so the visible gap is the same for
+// every icon. `draw()` and every existing call behave exactly as before. The
+// bounds live in metric lanes 20..23 of the glyph (phase 3's lanes, unused: an
+// icon atlas has one phase), so no struct changed and the GPU path ignores them.
 
 @import("std:rt")
 @import("../core/math.zag") as m
@@ -88,6 +113,71 @@ pub fn str(id: i32) []u8 {
 pub fn draw(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, id: i32, cx: f64, cy: f64,
             col: m.V3, alpha: f64) void {
     let _e: f64 = text.draw(fb, a, cx, cy, str(id), col, alpha);
+}
+
+// ── optical ink bounds (measured at bake time) ──────────────────────────────
+
+// The design box of icon `id` in points: the slot the ink is drawn inside.
+pub fn box_pt(id: i32) f64 {
+    if (id < DOCK_BASE()) { return small_box(id); }
+    let dk: i32 = id - DOCK_BASE();
+    let si: i32 = dk - (dk / DOCK_STEPS()) * DOCK_STEPS();
+    let kk: f64 = 1.0 + (DOCK_MAX_K() - 1.0) * (si as f64) / ((DOCK_STEPS() - 1) as f64);
+    return DOCK_BOX() * kk;
+}
+
+// The visible ink box of an icon in points, relative to its draw centre.
+pub struct Ink { x0: f64, y0: f64, x1: f64, y1: f64, }
+
+fn INK_LANE() i32 { return 20; }
+
+pub fn ink(a: @borrows *text.Atlas, id: i32) Ink {
+    let mb: i32 = (id + 1) * text.metric_lanes() + INK_LANE();
+    let met: *f64 = text.metrics(a) as *f64;
+    return Ink{ .x0 = met[mb], .y0 = met[mb + 1], .x1 = met[mb + 2], .y1 = met[mb + 3] };
+}
+
+pub fn ink_w(a: @borrows *text.Atlas, id: i32) f64 {
+    let k: Ink = ink(a, id);
+    return k.x1 - k.x0;
+}
+pub fn ink_h(a: @borrows *text.Atlas, id: i32) f64 {
+    let k: Ink = ink(a, id);
+    return k.y1 - k.y0;
+}
+// Ink centre minus slot centre, in points (0 = the ink is centred in its slot).
+pub fn ink_cx(a: @borrows *text.Atlas, id: i32) f64 {
+    let k: Ink = ink(a, id);
+    return (k.x0 + k.x1) * 0.5;
+}
+pub fn ink_cy(a: @borrows *text.Atlas, id: i32) f64 {
+    let k: Ink = ink(a, id);
+    return (k.y0 + k.y1) * 0.5;
+}
+
+// The draw centre that puts the ink's edge at the given coordinate.
+pub fn centre_for_left(a: @borrows *text.Atlas, id: i32, left: f64) f64 {
+    let k: Ink = ink(a, id);
+    return left - k.x0;
+}
+pub fn centre_for_right(a: @borrows *text.Atlas, id: i32, right: f64) f64 {
+    let k: Ink = ink(a, id);
+    return right - k.x1;
+}
+pub fn centre_for_top(a: @borrows *text.Atlas, id: i32, top: f64) f64 {
+    let k: Ink = ink(a, id);
+    return top - k.y0;
+}
+pub fn centre_for_bottom(a: @borrows *text.Atlas, id: i32, bottom: f64) f64 {
+    let k: Ink = ink(a, id);
+    return bottom - k.y1;
+}
+
+// Draw icon `id` with its INK (not its slot) centred on (cx, cy).
+pub fn draw_ink_centred(fb: @borrows_mut *hdr.Fb, a: @borrows *text.Atlas, id: i32, cx: f64, cy: f64,
+                        col: m.V3, alpha: f64) void {
+    let k: Ink = ink(a, id);
+    draw(fb, a, id, cx - (k.x0 + k.x1) * 0.5, cy - (k.y0 + k.y1) * 0.5, col, alpha);
 }
 
 // ── the workspace: one f64 buffer, so every helper takes a single pointer ──
@@ -530,10 +620,67 @@ fn begin_cell(w: @borrows_mut *f64, cpx: i32, box_px: f64) void {
     }
 }
 
+// The ink box of the finished cell, in device px from the cell's top-left, into
+// out[0..4] = x0 y0 x1 y1. Each edge is the first row/column holding any
+// coverage (> 2%), refined by that line's strongest coverage so an edge that
+// cuts a pixel lands where it cuts (an exact vertical/horizontal edge is exact;
+// a rounded tip errs inward by under a pixel).
+fn measure_ink(w: @borrows *f64, cpx: i32, out: @borrows_mut *f64) void {
+    let x0: i32 = 0 - 1;
+    let x1: i32 = 0 - 1;
+    let y0: i32 = 0 - 1;
+    let y1: i32 = 0 - 1;
+    let cx0: f64 = 0.0;
+    let cx1: f64 = 0.0;
+    let cy0: f64 = 0.0;
+    let cy1: f64 = 0.0;
+    let x: i32 = 0;
+    while (x < cpx) {
+        let best: f64 = 0.0;
+        let y: i32 = 0;
+        while (y < cpx) {
+            let c: f64 = w[C0() + y * cpx + x];
+            if (c > best) { best = c; }
+            y = y + 1;
+        }
+        if (best > 0.02) {
+            if (x0 < 0) { x0 = x; cx0 = m.min_d(best, 1.0); }
+            x1 = x;
+            cx1 = m.min_d(best, 1.0);
+        }
+        x = x + 1;
+    }
+    let yy: i32 = 0;
+    while (yy < cpx) {
+        let best: f64 = 0.0;
+        let xx: i32 = 0;
+        while (xx < cpx) {
+            let c: f64 = w[C0() + yy * cpx + xx];
+            if (c > best) { best = c; }
+            xx = xx + 1;
+        }
+        if (best > 0.02) {
+            if (y0 < 0) { y0 = yy; cy0 = m.min_d(best, 1.0); }
+            y1 = yy;
+            cy1 = m.min_d(best, 1.0);
+        }
+        yy = yy + 1;
+    }
+    if (x0 < 0) {
+        out[0] = 0.0; out[1] = 0.0; out[2] = 0.0; out[3] = 0.0;
+        return;
+    }
+    out[0] = (x0 as f64) + (1.0 - cx0);
+    out[1] = (y0 as f64) + (1.0 - cy0);
+    out[2] = (x1 as f64) + cx1;
+    out[3] = (y1 as f64) + cy1;
+}
+
 // Copy the finished cell into the atlas at (ax, ay) and write glyph `gi`'s
-// metrics so text.draw centres it on the pen.
+// metrics so text.draw centres it on the pen. The ink box (points, relative to
+// the draw centre) goes in lanes INK_LANE()..+3.
 fn emit(w: @borrows *f64, data: @borrows_mut *u8, met: @borrows_mut *f64, gi: i32,
-        cpx: i32, ax: i32, ay: i32) void {
+        cpx: i32, ax: i32, ay: i32, sc: f64) void {
     let y: i32 = 0;
     while (y < cpx) {
         let x: i32 = 0;
@@ -552,6 +699,14 @@ fn emit(w: @borrows *f64, data: @borrows_mut *u8, met: @borrows_mut *f64, gi: i3
     met[mb + 5] = cpx as f64;
     met[mb + 6] = (0 - cpx / 2) as f64;
     met[mb + 7] = (0 - cpx / 2) as f64;
+    let ib: *f64 = _zag_malloc(4 * 8) as *f64;
+    measure_ink(w, cpx, ib);
+    let half: f64 = (cpx / 2) as f64;
+    met[mb + INK_LANE()] = (ib[0] - half) / sc;
+    met[mb + INK_LANE() + 1] = (ib[1] - half) / sc;
+    met[mb + INK_LANE() + 2] = (ib[2] - half) / sc;
+    met[mb + INK_LANE() + 3] = (ib[3] - half) / sc;
+    _zag_free(ib as *i8);
 }
 
 // Bake every icon at device scale `sc` into a fresh atlas (slot 7).
@@ -611,7 +766,7 @@ pub fn atlas_new(sc: f64) text.Atlas {
             } else {
                 paint_dock(ws, (k - N_SMALL()) / DOCK_STEPS());
             }
-            emit(ws, data, met, id + 1, cpx, cx, cy);
+            emit(ws, data, met, id + 1, cpx, cx, cy, sc);
             cx = cx + cpx + 2;
             if (cpx > shelf) { shelf = cpx; }
         }

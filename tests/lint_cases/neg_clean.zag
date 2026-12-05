@@ -1,0 +1,53 @@
+// negative fixture: every line here is legal app code; the lint must say clean.
+@import("std:rt")
+@import("../../zk.zag") as zk
+@import("./model.zag") as model
+
+struct State { night: bool, level: f64, tilt: f64, tab: i32, }
+
+fn helper(ui: @borrows_mut *zk.Ui, s: State) State {
+    let n: State = s;
+    zk.screen(ui);
+        zk.vstack(ui, zk.Space.sp4, zk.Space.sp6);
+        zk.fill_w(ui);
+        zk.align(ui, zk.Align.center);
+        zk.justify(ui, zk.Justify.between);
+        zk.fixed(ui, zk.Dim.panel, zk.Dim.auto);
+        zk.pad_xy(ui, zk.Space.sp4, zk.Space.sp2);
+            zk.text(ui, "Version 2.5 costs 12.75 dollars", zk.Type.body);   // 3.14 in a comment
+            zk.text(ui, "colour #ff00ff and 0xFFEEDD in a string", zk.Type.body);
+            n.level = zk.slider(ui, n.level * 0.5 + 1.0 - 0.0);
+            let k: i32 = 0;
+            while (k < 3) {
+                zk.key(ui, k);
+                zk.toggle(ui, "Row", true);
+                k = k + 1;
+            }
+            let j: i32 = 0;
+            while (j < 3) {
+                let sq: i32 = j * j;
+                j = j + sq + 1;
+            }
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}
+
+fn main() i32 {
+    let ui: zk.Ui = zk.ui_new(zk.Device.desktop);
+    let s: State = State{ .night = false, .level = 0.62, .tilt = -0.3, .tab = 0 };
+    while (zk.frame(&ui)) {
+        zk.hstack(ui, zk.Space.sp2, zk.Space.none);
+        zk.toggle(ui, "Not keyed but this is the app loop", false);
+        zk.close(ui);
+        s = helper(&ui, s);
+    }
+    zk.ui_free(&ui);
+    return 0;
+}
+
+fn suppressed(ui: @borrows_mut *zk.Ui) void {
+    zk.vstack(ui, 3, 4);   // lint:allow Z002
+    zk.close(ui);
+    zk.vstack(ui, zk.Space.sp1, zk.Space.sp1);   // lint:allow Z005
+}

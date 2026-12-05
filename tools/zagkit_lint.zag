@@ -1,0 +1,666 @@
+// tools/zagkit_lint.zag — the ZagKit app-code lint, in pure Zag.
+//
+//   zagkit_lint <app.zag>...        prints `file:line:col Z00x message — fix: ...`
+//   exit status 1 if anything is found, 0 if clean, 2 if a file cannot be read
+//
+// Build: tools/build_lint.sh -> out/zagkit_lint.   Tests: tests/run_lint.sh.
+// Spec: docs/w7/API.md (guard rails). The Python prototype tools/zagkit_lint.py
+// implements Z001-Z004 and is kept only as a parity oracle for the fixtures.
+//
+// App code must not choose sizes, gaps, colours or pixel positions: those come
+// from tokens and components. Rules (every message names the fix):
+//   Z001  float literal other than 0.0 / 1.0 / 0.5. A struct-literal field
+//         initialiser (`.level = 0.62`, `.x = -0.3`) is data and is allowed.
+//   Z002  vstack/hstack/zstack/pad_xy/fixed/align/justify/gap argument that is
+//         not a Space./Dim./Align./Justify. token (znc does not type-check
+//         enum call arguments yet).
+//   Z003  raw colour: srgb( / m.v3( / 0xRRGGBB
+//   Z004  pixel placement: draw.* / text.draw* / icons.draw (use a component)
+//   Z005  zk.close unbalanced against the openers (screen vstack hstack zstack
+//         glass section group scroll card grid sheet ...) per function
+//   Z006  a UI call inside a loop before zk.key(ui, i) (loops over zk.frame
+//         are the app loop and are exempt)
+//   Z007  other colour literals: 0xRRGGBBAA, "#rrggbb" strings, rgb(/rgba(/
+//         hsl(/hsla(/oklch(
+//   Z008  app code importing render/ ui/ kit/ gfx/ core/ zk/ host/ (apps import
+//         only zk.zag, plus std:*)
+//
+// Files under art/ are the canvas escape hatch: only Z005 and Z006 apply there.
+// Suppress one finding with a trailing `// lint:allow Z005` on its line.
+// Toolkit internals (render/ ui/ kit/ gfx/ core/ zk/ host/) are not app code:
+// do not lint them.
+//
+// The lists below are the single place to extend when zk grows a component.
+
+@import("std:rt")
+
+// zk calls that open a container and need a zk.close(ui).
+fn OPENERS() []u8 {
+    return "screen|vstack|hstack|zstack|glass|section|group|scroll|card|grid|sheet|list|toolbar|popover|menu|form";
+}
+// zk calls that declare a widget (need a stable id: zk.key inside a loop).
+fn LEAVES() []u8 {
+    return "text|text_pct|icon|toggle_row|toggle|slider_row|slider|segmented|button|icon_button|divider|spacer|checkbox|picker|stepper|text_field|progress|spinner|badge|pill|avatar|image|nav_bar|tab_bar|nav_row|list_row|bubble|typing_dots|composer|markdown|canvas";
+}
+fn TOKEN_FNS() []u8 { return "vstack|hstack|zstack|pad_xy|fixed|align|justify|gap"; }
+
+// slots of the state block
+fn S_TOTAL() i32 { return 0; }
+fn S_COUNT() i32 { return 1; }      // + code (1..8)
+fn S_ALLOW() i32 { return 16; }     // + code (1..8): suppressed on this line
+fn S_ART() i32 { return 30; }
+fn S_DEPTH() i32 { return 31; }     // open containers in this function
+fn S_LOOPS() i32 { return 32; }     // loop stack height
+fn S_BRACE() i32 { return 33; }
+fn S_PENDING() i32 { return 34; }   // a loop header was seen, its { is not
+fn S_OLINE() i32 { return 100; }    // opener stack: line
+fn S_OCOL() i32 { return 200; }     //               column
+fn S_ONAME() i32 { return 300; }    //               opener index
+fn S_LOOP() i32 { return 400; }     // loop stack: 3 slots (depth, keyed, flagged)
+fn STACK_MAX() i32 { return 64; }
+fn LOOP_MAX() i32 { return 32; }
+
+// ── bytes ──────────────────────────────────────────────────────────────────
+
+fn is_word(c: i32) bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+fn is_digit(c: i32) bool { return c >= 48 && c <= 57; }
+fn is_hex(c: i32) bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+fn is_ws(c: i32) bool { return c == 32 || c == 9 || c == 13; }
+
+fn at(s: @borrows []u8, i: i32) i32 {
+    if (i < 0 || i >= s.len) { return 0; }
+    return s[i] as i32;
+}
+
+// does s[i..] start with p?
+fn starts(s: @borrows []u8, i: i32, p: @borrows []u8) bool {
+    if (i < 0 || i + p.len > s.len) { return false; }
+    let k: i32 = 0;
+    while (k < p.len) {
+        if ((s[i + k] as i32) != (p[k] as i32)) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+// is p anywhere in s?
+fn contains(s: @borrows []u8, p: @borrows []u8) bool {
+    let i: i32 = 0;
+    while (i + p.len <= s.len) {
+        if (starts(s, i, p)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 1-based index of the word s[a..b) in the '|'-separated list, or 0.
+fn in_list(s: @borrows []u8, a: i32, b: i32, list: @borrows []u8) i32 {
+    let idx: i32 = 1;
+    let i: i32 = 0;
+    while (i < list.len + 1) {
+        let j: i32 = i;
+        while (j < list.len && (list[j] as i32) != 124) { j = j + 1; }
+        if (j - i == b - a) {
+            let k: i32 = 0;
+            let same: bool = true;
+            while (k < b - a) {
+                if ((s[a + k] as i32) != (list[i + k] as i32)) { same = false; }
+                k = k + 1;
+            }
+            if (same) { return idx; }
+        }
+        idx = idx + 1;
+        i = j + 1;
+    }
+    return 0;
+}
+
+// item `idx` (1-based) of the list, printed.
+fn print_item(list: @borrows []u8, idx: i32) void {
+    let n: i32 = 1;
+    let i: i32 = 0;
+    while (i < list.len + 1) {
+        let j: i32 = i;
+        while (j < list.len && (list[j] as i32) != 124) { j = j + 1; }
+        if (n == idx) { _zag_print(list[i..j]); return; }
+        n = n + 1;
+        i = j + 1;
+    }
+}
+
+fn pint(v: i32) void {
+    let t: []u8 = _zag_i64_to_str(v as i64);
+    _zag_print(t);
+    _zag_str_free(t);
+}
+
+// ── reporting ──────────────────────────────────────────────────────────────
+
+// Starts a finding: prints `path:line:col Zxxx ` and returns 1, or returns 0
+// when the line carries `lint:allow Zxxx`. The caller prints the message.
+fn begin(st: @borrows_mut *i64, path: @borrows []u8, line: i32, col: i32, code: i32) i32 {
+    if (st[S_ALLOW() + code] != 0) { return 0; }
+    st[S_TOTAL()] = st[S_TOTAL()] + 1;
+    st[S_COUNT() + code] = st[S_COUNT() + code] + 1;
+    _zag_print(path);
+    _zag_print(":");
+    pint(line);
+    _zag_print(":");
+    pint(col);
+    _zag_print(" Z00");
+    pint(code);
+    _zag_print(" ");
+    return 1;
+}
+
+fn fix(text: @borrows []u8) void {
+    _zag_print(" — fix: ");
+    _zag_println(text);
+}
+
+// ── Z001 helpers ───────────────────────────────────────────────────────────
+
+// Is the number starting at `p` the value of a struct field initialiser
+// (`.name = 0.62`, `.name = -0.3`)? That is app data, not a layout number.
+fn is_field_init(m: @borrows []u8, p: i32) bool {
+    let q: i32 = p - 1;
+    if (at(m, q) == 45) { q = q - 1; }
+    while (q >= 0 && is_ws(at(m, q))) { q = q - 1; }
+    if (at(m, q) != 61) { return false; }
+    q = q - 1;
+    let c: i32 = at(m, q);
+    if (c == 61 || c == 60 || c == 62 || c == 33) { return false; }
+    while (q >= 0 && is_ws(at(m, q))) { q = q - 1; }
+    let e: i32 = q;
+    while (q >= 0 && is_word(at(m, q))) { q = q - 1; }
+    if (q == e) { return false; }
+    return at(m, q) == 46;
+}
+
+fn allowed_float(m: @borrows []u8, a: i32, b: i32) bool {
+    return in_list(m, a, b, "0.0|1.0|0.5") != 0;
+}
+
+// ── Z002 helpers ───────────────────────────────────────────────────────────
+
+fn kind_name(k: i32) []u8 {
+    if (k == 1) { return "Space"; }
+    if (k == 2) { return "Dim"; }
+    if (k == 3) { return "Align"; }
+    return "Justify";
+}
+fn kind_example(k: i32) []u8 {
+    if (k == 1) { return "sp4"; }
+    if (k == 2) { return "d44"; }
+    if (k == 3) { return "center"; }
+    return "between";
+}
+// the Kind of parameter `k` (0 = the one after `ui`) of token fn #tf, 0 = none.
+fn param_kind(tf: i32, k: i32) i32 {
+    // 1 vstack 2 hstack 3 zstack 4 pad_xy 5 fixed 6 align 7 justify 8 gap
+    if (tf == 1 || tf == 2 || tf == 4) { if (k < 2) { return 1; } return 0; }
+    if (tf == 3 || tf == 8) { if (k < 1) { return 1; } return 0; }
+    if (tf == 5) { if (k < 2) { return 2; } return 0; }
+    if (tf == 6) { if (k < 1) { return 3; } return 0; }
+    if (k < 1) { return 4; }
+    return 0;
+}
+
+// Does the trimmed argument m[a..b) end in `Kind.<word>`?
+fn is_token(m: @borrows []u8, a: i32, b: i32, k: i32) bool {
+    let e: i32 = b;
+    let w: i32 = e;
+    while (w > a && is_word(at(m, w - 1))) { w = w - 1; }
+    if (w == e || w <= a || at(m, w - 1) != 46) { return false; }
+    let ke: i32 = w - 1;
+    let ks: i32 = ke;
+    while (ks > a && is_word(at(m, ks - 1))) { ks = ks - 1; }
+    let name: []u8 = kind_name(k);
+    if (ke - ks != name.len) { return false; }
+    return starts(m, ks, name);
+}
+
+fn check_z002(st: @borrows_mut *i64, path: @borrows []u8, line: i32, m: @borrows []u8, ident_a: i32, ident_b: i32, tf: i32) void {
+    let pos: i32 = ident_b + 1;
+    let depth: i32 = 0;
+    let argn: i32 = 0;
+    let as: i32 = pos;
+    let done: bool = false;
+    while (!done) {
+        let c: i32 = at(m, pos);
+        let end: bool = false;
+        if (pos >= m.len) { end = true; done = true; }
+        else {
+            if (c == 40 || c == 91 || c == 123) { depth = depth + 1; }
+            if (c == 41 || c == 93 || c == 125) {
+                if (depth == 0) { end = true; done = true; } else { depth = depth - 1; }
+            }
+            if (c == 44 && depth == 0) { end = true; }
+        }
+        if (end) {
+            let a: i32 = as;
+            let b: i32 = pos;
+            while (a < b && is_ws(at(m, a))) { a = a + 1; }
+            while (b > a && is_ws(at(m, b - 1))) { b = b - 1; }
+            let k: i32 = 0;
+            if (argn >= 1) { k = param_kind(tf, argn - 1); }
+            if (k != 0 && b > a && !is_token(m, a, b, k)) {
+                if (begin(st, path, line, ident_a + 1, 2) != 0) {
+                    _zag_print(m[ident_a..ident_b]);
+                    _zag_print("() argument ");
+                    pint(argn + 1);
+                    _zag_print(" is `");
+                    _zag_print(m[a..b]);
+                    _zag_print("`");
+                    _zag_print(" — fix: pass a ");
+                    _zag_print(kind_name(k));
+                    _zag_print(".<token> (e.g. ");
+                    _zag_print(kind_name(k));
+                    _zag_print(".");
+                    _zag_print(kind_example(k));
+                    _zag_println(")");
+                }
+            }
+            argn = argn + 1;
+            as = pos + 1;
+        }
+        pos = pos + 1;
+    }
+}
+
+// ── masking ────────────────────────────────────────────────────────────────
+
+// Copies the raw line src[ls..le) into buf with the comment cut and string
+// contents blanked (quotes kept), as the prototype's strip() does. A string
+// that is a hex colour ("#rrggbb") is reported as Z007 here. Returns the
+// masked length.
+fn mask(st: @borrows_mut *i64, path: @borrows []u8, line: i32, src: @borrows []u8, ls: i32, le: i32, buf: @borrows_mut *u8) i32 {
+    let n: i32 = 0;
+    let q: bool = false;
+    let qs: i32 = 0;
+    let i: i32 = ls;
+    while (i < le) {
+        let c: i32 = src[i] as i32;
+        if (!q && c == 47 && i + 1 < le && (src[i + 1] as i32) == 47) { return n; }
+        if (c == 34) {
+            if (!q) { q = true; qs = i + 1; }
+            else {
+                q = false;
+                let len: i32 = i - qs;
+                if (len >= 4 && (src[qs] as i32) == 35) {
+                    let hx: i32 = 0;
+                    let k: i32 = qs + 1;
+                    while (k < i && is_hex(src[k] as i32)) { hx = hx + 1; k = k + 1; }
+                    if (k == i && (hx == 3 || hx == 4 || hx == 6 || hx == 8)) {
+                        if (st[S_ART()] == 0 && begin(st, path, line, qs, 7) != 0) {
+                            _zag_print("colour string \"");
+                            _zag_print(src[qs..i]);
+                            _zag_print("\"");
+                            fix("use a colour role (zk.Role.accent, zk.Role.text, ...) via zk.color(ui, role)");
+                        }
+                    }
+                }
+            }
+            buf[n] = 34;
+        } else if (q) { buf[n] = 32; }
+        else { buf[n] = c as u8; }
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// ── per-line checks ────────────────────────────────────────────────────────
+
+fn check_import(st: @borrows_mut *i64, path: @borrows []u8, line: i32, src: @borrows []u8, ls: i32, le: i32) void {
+    let p: i32 = ls;
+    while (p < le && is_ws(src[p] as i32)) { p = p + 1; }
+    let raw: []u8 = src[ls..le];
+    if (!starts(raw, p - ls, "@import(\"")) { return; }
+    let a: i32 = p + 9;
+    let b: i32 = a;
+    while (b < le && (src[b] as i32) != 34) { b = b + 1; }
+    let imp: []u8 = src[a..b];
+    if (starts(imp, 0, "std:")) { return; }
+    let dirs: []u8 = "render/|ui/|kit/|gfx/|core/|zk/|host/";
+    let i: i32 = 0;
+    while (i < imp.len) {
+        if (i == 0 || (imp[i - 1] as i32) == 47) {
+            let j: i32 = i;
+            while (j < imp.len && (imp[j] as i32) != 47) { j = j + 1; }
+            // a directory segment imp[i..j] followed by '/'
+            if (j < imp.len && in_list(imp, i, j + 1, dirs) != 0) {
+                if (st[S_ART()] == 0 && begin(st, path, line, a - ls + 1, 8) != 0) {
+                    _zag_print("app code imports `");
+                    _zag_print(imp);
+                    _zag_print("`");
+                    fix("import only zk.zag: @import(\"../zk.zag\") as zk (the toolkit internals are not app API)");
+                }
+                return;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn open_fn_line(m: @borrows []u8) bool {
+    let i: i32 = 0;
+    while (i < m.len && is_ws(m[i] as i32)) { i = i + 1; }
+    if (starts(m, i, "pub fn ")) { return true; }
+    return starts(m, i, "fn ");
+}
+
+fn flush_function(st: @borrows_mut *i64, path: @borrows []u8) void {
+    let d: i32 = st[S_DEPTH()] as i32;
+    let i: i32 = 0;
+    while (i < d && i < STACK_MAX()) {
+        let ln: i32 = st[S_OLINE() + i] as i32;
+        let cl: i32 = st[S_OCOL() + i] as i32;
+        // an allow on the opener's line was recorded as a negative line
+        if (ln > 0 && begin(st, path, ln, cl, 5) != 0) {
+            _zag_print("zk.");
+            print_item(OPENERS(), st[S_ONAME() + i] as i32);
+            _zag_print(" is never closed in this function");
+            fix("add zk.close(ui); after its last child");
+        }
+        i = i + 1;
+    }
+    st[S_DEPTH()] = 0;
+}
+
+fn loop_depth_top(st: @borrows_mut *i64) i32 { return st[S_LOOPS()] as i32; }
+
+fn check_line(st: @borrows_mut *i64, path: @borrows []u8, line: i32, m: @borrows []u8) void {
+    let n: i32 = m.len;
+    let art: bool = st[S_ART()] != 0;
+
+    if (open_fn_line(m)) {
+        flush_function(st, path);
+        st[S_LOOPS()] = 0;
+        st[S_PENDING()] = 0;
+    }
+
+    // loop header: `while (` / `for (`, except the app loop over zk.frame
+    let loop_hdr: bool = false;
+    let frame_loop: bool = contains(m, "zk.frame");
+
+    let i: i32 = 0;
+    while (i < n) {
+        let c: i32 = m[i] as i32;
+
+        // braces drive the loop stack
+        if (c == 123) {
+            st[S_BRACE()] = st[S_BRACE()] + 1;
+            if (st[S_PENDING()] != 0) {
+                let h: i32 = loop_depth_top(st);
+                if (h < LOOP_MAX()) {
+                    st[S_LOOP() + 3 * h] = st[S_BRACE()];
+                    st[S_LOOP() + 3 * h + 1] = st[S_PENDING()] - 1;   // 1 = exempt (zk.frame)
+                    st[S_LOOP() + 3 * h + 2] = 0;
+                    st[S_LOOPS()] = h + 1;
+                }
+                st[S_PENDING()] = 0;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (c == 125) {
+            let h: i32 = loop_depth_top(st);
+            if (h > 0 && st[S_LOOP() + 3 * (h - 1)] == st[S_BRACE()]) { st[S_LOOPS()] = h - 1; }
+            st[S_BRACE()] = st[S_BRACE()] - 1;
+            i = i + 1;
+            continue;
+        }
+
+        // numbers: Z001
+        if (is_digit(c) && !is_word(at(m, i - 1))) {
+            let j: i32 = i;
+            while (j < n && is_digit(at(m, j))) { j = j + 1; }
+            if (at(m, j) == 46 && is_digit(at(m, j + 1)) && at(m, i - 1) != 46) {
+                let k: i32 = j + 1;
+                while (k < n && is_digit(at(m, k))) { k = k + 1; }
+                let ok: bool = !(is_word(at(m, k)) || at(m, k) == 46);
+                if (ok && !art && !allowed_float(m, i, k) && !is_field_init(m, i)) {
+                    if (begin(st, path, line, i + 1, 1) != 0) {
+                        _zag_print("raw number ");
+                        _zag_print(m[i..k]);
+                        fix("use a Space./Dim. token, a type role, or let the component size itself");
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+
+        if (is_word(c) && !is_word(at(m, i - 1))) {
+            let j: i32 = i;
+            while (j < n && is_word(at(m, j))) { j = j + 1; }
+            let nx: i32 = at(m, j);
+            let after_dot: bool = at(m, i - 1) == 46;
+            let zk_q: bool = after_dot && i >= 3 && starts(m, i - 3, "zk.") && !is_word(at(m, i - 4));
+            let is_def: bool = i >= 3 && starts(m, i - 3, "fn ");
+
+            // hex colours: Z003 (6 digits), Z007 (8 digits)
+            if (!art && j - i >= 8 && starts(m, i, "0x")) {
+                let hx: bool = true;
+                let k: i32 = i + 2;
+                while (k < j) { if (!is_hex(at(m, k))) { hx = false; } k = k + 1; }
+                if (hx && j - i == 8 && begin(st, path, line, i + 1, 3) != 0) {
+                    _zag_print("raw colour ");
+                    _zag_print(m[i..j]);
+                    fix("use a colour role (zk.Role.accent, zk.Role.text, ...) via zk.color(ui, role)");
+                }
+                if (hx && j - i == 10 && begin(st, path, line, i + 1, 7) != 0) {
+                    _zag_print("raw colour ");
+                    _zag_print(m[i..j]);
+                    fix("use a colour role (zk.Role.accent, zk.Role.text, ...) via zk.color(ui, role)");
+                }
+            }
+
+            if (nx == 40 && !is_def) {
+                // Z003: srgb( and m.v3(
+                if (!art && in_list(m, i, j, "srgb") != 0) {
+                    if (begin(st, path, line, i + 1, 3) != 0) {
+                        _zag_print("raw colour srgb(...)");
+                        fix("use a colour role (zk.Role.accent, zk.Role.text, ...) via zk.color(ui, role)");
+                    }
+                }
+                if (!art && in_list(m, i, j, "v3") != 0 && after_dot && at(m, i - 2) == 109 && !is_word(at(m, i - 3))) {
+                    if (begin(st, path, line, i - 1, 3) != 0) {
+                        _zag_print("raw colour m.v3(...)");
+                        fix("use a colour role (zk.Role.accent, zk.Role.text, ...) via zk.color(ui, role)");
+                    }
+                }
+                // Z007: rgb( rgba( hsl( hsla( oklch(
+                if (!art && in_list(m, i, j, "rgb|rgba|hsl|hsla|oklch") != 0) {
+                    if (begin(st, path, line, i + 1, 7) != 0) {
+                        _zag_print("colour constructor ");
+                        _zag_print(m[i..j]);
+                        _zag_print("(...)");
+                        fix("use a colour role (zk.Role.accent, zk.Role.text, ...) via zk.color(ui, role)");
+                    }
+                }
+                // Z002
+                let tf: i32 = in_list(m, i, j, TOKEN_FNS());
+                if (tf != 0 && !art) { check_z002(st, path, line, m, i, j, tf); }
+                // Z004: draw.x( text.draw*( icons.draw(
+                if (!art && after_dot) {
+                    // the call name is m[i..j]; its qualifier is the word before the dot
+                    let qe: i32 = i - 1;
+                    let qs: i32 = qe;
+                    while (qs > 0 && is_word(at(m, qs - 1))) { qs = qs - 1; }
+                    let draw_call: bool = false;
+                    if (qe - qs == 4 && starts(m, qs, "draw")) { draw_call = true; }
+                    if (qe - qs == 4 && starts(m, qs, "text") && starts(m, i, "draw")) { draw_call = true; }
+                    if (qe - qs == 5 && starts(m, qs, "icons") && j - i == 4 && starts(m, i, "draw")) { draw_call = true; }
+                    if (draw_call && begin(st, path, line, qs + 1, 4) != 0) {
+                        _zag_print("pixel placement in app code: ");
+                        _zag_print(m[qs..j]);
+                        _zag_print("(...)");
+                        fix("use a component (zk.text, zk.icon, zk.glass ...) inside a stack");
+                    }
+                }
+                // Z005 / Z006 act on zk.<name>( calls
+                if (zk_q) {
+                    let op: i32 = in_list(m, i, j, OPENERS());
+                    if (op != 0) {
+                        let d: i32 = st[S_DEPTH()] as i32;
+                        if (d < STACK_MAX()) {
+                            st[S_OLINE() + d] = line;
+                            if (st[S_ALLOW() + 5] != 0) { st[S_OLINE() + d] = 0; }
+                            st[S_OCOL() + d] = i + 1;
+                            st[S_ONAME() + d] = op;
+                        }
+                        st[S_DEPTH()] = d + 1;
+                    }
+                    if (in_list(m, i, j, "close") != 0) {
+                        let d: i32 = st[S_DEPTH()] as i32;
+                        if (d <= 0) {
+                            if (begin(st, path, line, i - 2, 5) != 0) {
+                                _zag_print("zk.close without a matching opener in this function");
+                                fix("remove it, or add the missing zk.vstack/hstack/glass/... before it");
+                            }
+                        } else { st[S_DEPTH()] = d - 1; }
+                    }
+                    let h: i32 = loop_depth_top(st);
+                    if (h > 0) {
+                        let e: i32 = S_LOOP() + 3 * (h - 1);
+                        if (in_list(m, i, j, "key") != 0) { st[e + 1] = 1; }
+                        else if (st[e + 1] == 0 && st[e + 2] == 0 && (op != 0 || in_list(m, i, j, LEAVES()) != 0)) {
+                            st[e + 2] = 1;
+                            if (begin(st, path, line, i - 2, 6) != 0) {
+                                _zag_print("zk.");
+                                _zag_print(m[i..j]);
+                                _zag_print(" in a loop before zk.key");
+                                fix("call zk.key(ui, i); first in the loop body so each row gets its own id");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // loop headers: while / for (the brace comes later)
+            if (j - i == 5 && starts(m, i, "while")) { loop_hdr = true; }
+            if (j - i == 3 && starts(m, i, "for")) { loop_hdr = true; }
+            if (loop_hdr && (j - i == 5 || j - i == 3) && st[S_PENDING()] == 0 && (starts(m, i, "while") || starts(m, i, "for"))) {
+                st[S_PENDING()] = 1;
+                if (frame_loop) { st[S_PENDING()] = 2; }
+            }
+            i = j;
+            continue;
+        }
+        i = i + 1;
+    }
+}
+
+// ── file driver ────────────────────────────────────────────────────────────
+
+fn is_art_path(p: @borrows []u8) bool {
+    if (starts(p, 0, "art/")) { return true; }
+    return contains(p, "/art/");
+}
+
+// Does the raw line carry `lint:allow`, and which codes?
+fn compute_allow(st: @borrows_mut *i64, src: @borrows []u8, ls: i32, le: i32) void {
+    let k: i32 = 1;
+    while (k < 9) { st[S_ALLOW() + k] = 0; k = k + 1; }
+    let raw: []u8 = src[ls..le];
+    if (!contains(raw, "lint:allow")) { return; }
+    k = 1;
+    while (k < 9) {
+        let at0: i32 = 0;
+        while (at0 + 4 <= raw.len) {
+            if (starts(raw, at0, "Z00") && (raw[at0 + 3] as i32) == 48 + k) { st[S_ALLOW() + k] = 1; }
+            at0 = at0 + 1;
+        }
+        k = k + 1;
+    }
+}
+
+fn lint_file(st: @borrows_mut *i64, path: @borrows []u8, src: @borrows []u8, buf: @borrows_mut *u8) void {
+    st[S_ART()] = 0;
+    if (is_art_path(path)) { st[S_ART()] = 1; }
+    st[S_DEPTH()] = 0;
+    st[S_LOOPS()] = 0;
+    st[S_BRACE()] = 0;
+    st[S_PENDING()] = 0;
+    let line: i32 = 1;
+    let ls: i32 = 0;
+    while (ls < src.len + 1) {
+        let le: i32 = ls;
+        while (le < src.len && (src[le] as i32) != 10) { le = le + 1; }
+        compute_allow(st, src, ls, le);
+        check_import(st, path, line, src, ls, le);
+        let n: i32 = mask(st, path, line, src, ls, le, buf);
+        check_line(st, path, line, buf[0..n]);
+        line = line + 1;
+        ls = le + 1;
+    }
+    flush_function(st, path);
+}
+
+// Lints one file; returns 1 if it cannot be read.
+fn lint_path(st: @borrows_mut *i64, argi: i32) i32 {
+    let src: []u8 = _zag_read_file(_zag_arg(argi));
+    let bad: i32 = 0;
+    let need: i32 = 16;
+    if (src.len >= 0) { need = src.len + 8; }
+    let buf: *u8 = _zag_malloc(need) as *u8;
+    if (src.len < 0) {
+        _zag_eprintln("zagkit_lint: cannot read file");
+        bad = 1;
+    } else {
+        lint_file(st, _zag_arg(argi), src, buf);
+    }
+    _zag_free(buf as *i8);
+    _zag_str_free(src);
+    return bad;
+}
+
+fn main() i32 {
+    if (_zag_argc() < 2) {
+        _zag_eprintln("usage: zagkit_lint <app.zag>...");
+        return 2;
+    }
+    let st: *i64 = _zag_malloc(512 * 8) as *i64;
+    let i: i32 = 0;
+    while (i < 512) { st[i] = 0; i = i + 1; }
+    let unreadable: i32 = 0;
+    let a: i32 = 1;
+    while (a < _zag_argc()) {
+        unreadable = unreadable + lint_path(st, a);
+        a = a + 1;
+    }
+    _zag_print("zagkit_lint: ");
+    let tot: i32 = st[S_TOTAL()] as i32;
+    pint(tot);
+    _zag_print(" finding(s)");
+    if (tot == 0) { _zag_print(" (clean)"); }
+    else {
+        let k: i32 = 1;
+        let sep: []u8 = " (";
+        while (k < 9) {
+            let cnt: i32 = st[S_COUNT() + k] as i32;
+            if (cnt != 0) {
+                _zag_print(sep);
+                _zag_print("Z00");
+                pint(k);
+                _zag_print("=");
+                pint(cnt);
+                sep = ", ";
+            }
+            k = k + 1;
+        }
+        _zag_print(")");
+    }
+    _zag_println("");
+    let total: i64 = st[S_TOTAL()];
+    _zag_free(st as *i8);
+    if (unreadable != 0) { return 2; }
+    if (total != 0) { return 1; }
+    return 0;
+}

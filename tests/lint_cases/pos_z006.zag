@@ -1,0 +1,33 @@
+// positive fixture: Z006 (a UI call in a loop before zk.key).
+@import("std:rt")
+@import("../../zk.zag") as zk
+
+fn rows(ui: @borrows_mut *zk.Ui, n: i32) void {
+    let i: i32 = 0;
+    while (i < n) {
+        zk.text(ui, "row", zk.Type.body);                     // expect: Z006
+        zk.toggle(ui, "second call in the same loop is not reported again", true);
+        i = i + 1;
+    }
+    let j: i32 = 0;
+    while (j < n) {
+        if (j > 1) {
+            zk.hstack(ui, zk.Space.sp2, zk.Space.none);       // expect: Z006
+            zk.close(ui);
+        }
+        j = j + 1;
+    }
+    let k: i32 = 0;
+    while (k < n) {
+        zk.key(ui, k);
+        zk.text(ui, "keyed", zk.Type.body);
+        let m: i32 = 0;
+        while (m < 2) {
+            zk.text(ui, "inner not keyed", zk.Type.body);     // expect: Z006
+            m = m + 1;
+        }
+        zk.text(ui, "outer again, still keyed", zk.Type.body);
+        k = k + 1;
+    }
+    zk.text(ui, "after the loops", zk.Type.body);
+}

@@ -156,13 +156,16 @@ The Control Centre's custom pieces (the liquid segmented thumb, dock magnificati
 ## 6. Guard rails
 
 1. **Types.** All tokens are enums. `let g: zk.Space = 12.0` and `.gap = 3` are E0203 today. Call arguments become checked when znc fixes argument checking.
-2. **`tools/zagkit_lint`** runs on app files (not on `render/`, `ui/`, `kit/`, `gfx/`, `core/`). The prototype is `tools/zagkit_lint.py`. A Zag port is a Phase 2 item if the tool must be pure Zag too (open question).
-   - Z001: raw float literal other than `0.0`/`1.0`/`0.5` → "use a Space./Dim. token, a type role, or let the component size itself".
+2. **`tools/zagkit_lint`** (pure Zag; build `tools/build_lint.sh` -> `out/zagkit_lint`, fixtures `tests/run_lint.sh`) runs on app files (not on `render/`, `ui/`, `kit/`, `gfx/`, `core/`, `zk/`, `host/`). Output: `file:line:col Z00x message — fix: ...`; exit 1 on findings. Suppress one finding with a trailing `// lint:allow Z00x`. Files under `art/` get only Z005 and Z006. `tools/zagkit_lint.py` is kept as a parity oracle for Z001-Z004.
+   - Z001: raw float literal other than `0.0`/`1.0`/`0.5` → "use a Space./Dim. token, a type role, or let the component size itself". A struct-literal field initialiser (`.level = 0.62`) is data and is allowed.
    - Z002: token parameter given a number or variable → "vstack() argument 2 is `3`: pass a Space.<token> (e.g. Space.sp4)".
    - Z003: raw colour (`srgb(`, `m.v3(`, `0xRRGGBB`) → "use a colour role".
    - Z004: direct `draw.*` / `text.draw*` / `icons.draw` outside `art/` → "use a component inside a stack".
-   - Planned: unbalanced open/close per function, and a `while` loop declaring UI without `zk.key`.
-   - Today it reports 844 findings in centre.zag, 324 in ui/kit.zag and 0 Z002 in `tests/w7_stack.zag`.
+   - Z005: `zk.close` unbalanced against the openers (`screen vstack hstack zstack glass section group scroll card grid sheet ...`) per function.
+   - Z006: a zk component declared inside a loop before `zk.key(ui, i)` (the `while (zk.frame(...))` app loop is exempt).
+   - Z007: other colour literals: `0xRRGGBBAA`, `"#rrggbb"` strings, `rgb(`/`rgba(`/`hsl(`/`hsla(`/`oklch(`.
+   - Z008: app code importing `render/ ui/ kit/ gfx/ core/ zk/ host/` (apps import only `zk.zag`, plus `std:*`).
+   - Today it reports 855 findings in centre.zag, 332 in ui/kit.zag and 0 in `demo/zk_display.zag`.
 3. **Runtime audit:** `zk.audit(ui)`, on by default in debug builds and with `--audit`. It prints once per distinct problem, naming the node by path and label:
    ```
    AUDIT overflow  screen>scroll>group>row[3] "AirPods Max": subtitle overflows by 12pt -> add zk.truncate(ui) or zk.lines(ui, zk.Lines.l2)
@@ -327,11 +330,11 @@ fn chat(ui: @borrows_mut *zk.Ui, s: Chat) Chat {
 2. **Default look.** Should `zk`'s default theme be the Control Centre's liquid glass (aurora, smoky glass) or the kit's quiet graphite + periwinkle? (Both can exist; one must be the zero-tuning default.)
 3. **Koryphaios during migration.** Must the kit app keep shipping through Phase 3 (screen-by-screen ports, kit frozen but alive)? Or can it pause and be ported in one go (faster, no dual maintenance)?
 4. **znc fixes.** Fix (or file) the two compiler holes: enum and struct types are not checked on call arguments, and struct field defaults are ignored. With them fixed, the token API is fully compile-checked; without them, the lint is load-bearing.
-5. **Lint language.** Is a Python dev tool acceptable (the UI stays pure Zag), or must `zagkit_lint` be Zag as well?
+5. **Lint language.** Decided: Zag (see Decisions taken). The Python prototype remains only as a parity oracle.
 
 ## Decisions taken (user, 2026-12-04)
 - **Density:** per device. `zk.ui_new(Device.desktop)` uses desktop metrics (36 pt controls, 28 pt minimum target, web-like); `.phone` and `.tablet` use touch metrics (44 pt).
 - **Default look:** liquid glass. Clear refractive glass over a colourful backdrop, Inter, system blue. The kit's graphite theme stays available as a theme.
 - **Koryphaios:** keeps shipping. `kit/` freezes, and Koryphaios moves to `zk` screen by screen.
 - **znc bugs** (struct field defaults ignored; enum/struct call arguments not type-checked): fix them in zag-poc with regression tests. The lint stays as the safety net until that lands.
-- **Lint language:** Zag (pure-Zag goal). `tools/zagkit_lint.py` is the prototype to port.
+- **Lint language:** Zag (pure-Zag goal). Done: `tools/zagkit_lint.zag` is canonical; `tools/zagkit_lint.py` is the parity oracle.
