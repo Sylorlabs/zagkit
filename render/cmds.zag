@@ -292,6 +292,25 @@ pub fn shadow_cmd(fb: @borrows_mut *hdr.Fb, gl0: glass.Glass,
     put(fb, i, 15, glass.pack2(gl.aw, gl.ah));
     put(fb, i, 16, glass.pack2(gl.bx, gl.by));
     put(fb, i, 17, glass.pack2(gl.bw, gl.bh));
+    put(fb, i, 18, 0.0);
+}
+
+// A content scrim (glass.legible_scrim) as a shadow command: no offset, no
+// contact lobe, lane 18 = 1 drops the casting-shape mask so the shade covers
+// the run's box and feathers out around it. Points in.
+pub fn scrim_cmd(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                 r: f64, feather: f64, strength: f64) void {
+    let sc: f64 = hdr.fb_scale(fb);
+    let gl: glass.Glass = glass.glass_scale(glass.scrim_glass(x, y, w, h, r), sc);
+    let i: i32 = record(fb, k_shadow());
+    put(fb, i, 1, gl.x); put(fb, i, 2, gl.y); put(fb, i, 3, gl.w); put(fb, i, 4, gl.h);
+    put(fb, i, 5, gl.expn);
+    put(fb, i, 6, 0.0); put(fb, i, 7, 0.0);
+    put(fb, i, 8, feather * sc); put(fb, i, 9, strength);
+    put(fb, i, 10, sc); put(fb, i, 11, 0.0);
+    put(fb, i, 12, gl.radius);
+    put(fb, i, 13, 0.0);
+    put(fb, i, 18, 1.0);
 }
 
 // Rebuild the casting shape a `shadow_cmd` described (device pixels).

@@ -314,10 +314,17 @@ kernel void glass(device const float *backdrop [[buffer(0)]],
     float tlat = tk * sqrt(nx * nx + ny * ny);
     float tz = eta + tk * nz;
     float tanr = tlat / max(tz, 0.05f);
-    float disp = thick * p.refr * tanr;
+    (void)tanr;
+    // ── the lens: D * (1-u)^3 (1 + 1.5u), C2 into the face (see glass.zag) ──
+    float lens_raw = thick * p.refr * 0.42f;
+    float lens_cap = bev * 0.50f;
+    float lr = lens_raw / lens_cap;
+    float lens_d = lens_raw / sqrt(1.0f + lr * lr);
+    float fu = q * q * q * (1.0f + 1.5f * u);
+    float disp = lens_d * fu;
     float ox = -grad.x * disp;
     float oy = -grad.y * disp;
-    float ds = p.dispersion * sat(tanr * 1.2f);
+    float ds = p.dispersion;
     float lx = px - p.bx_bg;
     float ly = py - p.by_bg;
     int bw = int(p.w);

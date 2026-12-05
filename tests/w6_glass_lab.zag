@@ -17,7 +17,8 @@
 // PNG is the GPU frame; the fixture reports the worst CPU/GPU difference and
 // the GPU time per frame and per panel.
 //
-// `style` picks the material: regular | clear | thick | lit (pointer light +
+// `style` picks the material: clear (default) | regular | frosted | lens (the
+// app window's 44 pt band) | scrim (clear + white content + adaptive scrims) | thick | lit (pointer light +
 // press) | legible (white content, legibility 1) | legible0 (same, legibility 0)
 // | light (a white page backdrop) | light0 (same, adaptive edge off) | milk
 // (glass_light, the light-appearance frost, on the busy backdrop) | milkl
@@ -285,7 +286,76 @@ fn content(fb: @borrows_mut *hdr.Fb, S: f64) void {
 }
 
 fn is_text(name: @borrows []u8) bool {
-    return _zag_strcmp(name, "legible") || _zag_strcmp(name, "legible0");
+    return _zag_strcmp(name, "legible") || _zag_strcmp(name, "legible0") || _zag_strcmp(name, "scrim");
+}
+
+// The content runs as boxes (x, y, w, h in points), for the scrims and the
+// contrast measurement: the GLASS lettering, the ten-line paragraph on the
+// big panel, the two lines on the long capsule and on the paper-card pill,
+// and the ZAG lettering on the button.
+fn RUNS() i32 { return 16; }
+fn run_box(i: i32, k: i32) f64 {
+    let x: f64 = 140.0; let y: f64 = 160.0; let w: f64 = 360.0; let h: f64 = 84.0;
+    if (i >= 1 && i <= 10) { x = 140.0; y = 290.0 + ((i - 1) as f64) * 15.0; w = 520.0; h = 6.0; }
+    if (i == 11 || i == 12) { x = 130.0; y = 800.0 + ((i - 11) as f64) * 15.0; w = 540.0; h = 6.0; }
+    if (i == 13 || i == 14) { x = 850.0; y = 625.0 + ((i - 13) as f64) * 15.0; w = 270.0; h = 6.0; }
+    if (i == 15) { x = 845.0; y = 155.0; w = 68.0; h = 28.0; }
+    if (k == 0) { return x; }
+    if (k == 1) { return y; }
+    if (k == 2) { return w; }
+    return h;
+}
+
+// Legibility without tint (style `scrim`): one feathered shade per run at
+// the strength measured for it (see main), the plateau on the run's box.
+fn scrims(fb: @borrows_mut *hdr.Fb, S: f64, st: @borrows *hdr.Fb) void {
+    let i: i32 = 0;
+    while (i < RUNS()) {
+        // The lab's framebuffers are scale 1 with S applied by hand.
+        let x: f64 = run_box(i, 0) * S;
+        let h: f64 = run_box(i, 3) * S;
+        let y: f64 = run_box(i, 1) * S;
+        let hp: f64 = m.max_d(h, 10.0 * S);
+        let yy: f64 = y + h * 0.5 - hp * 0.5;
+        let a: f64 = hdr.fb_get(st, i, 0).x;
+        gp.legible_scrim(fb, x, yy, run_box(i, 2) * S, hp, hp * 0.5, 12.0 * S, a);
+        i = i + 1;
+    }
+}
+
+// Contrast of the white content (alpha 0.95) over `bg` (the frame without the
+// content, scrims included): per pixel of every run box, in linear light.
+// Prints the worst ratio and the share of run pixels under 4.5:1.
+fn content_contrast(bg: @borrows *hdr.Fb, S: f64) void {
+    let worst: f64 = 100.0;
+    let n: i32 = 0;
+    let bad: i32 = 0;
+    let i: i32 = 0;
+    while (i < RUNS()) {
+        let x0: i32 = (run_box(i, 0) * S) as i32;
+        let y0: i32 = (run_box(i, 1) * S) as i32;
+        let x1: i32 = ((run_box(i, 0) + run_box(i, 2)) * S) as i32;
+        let y1: i32 = ((run_box(i, 1) + run_box(i, 3)) * S) as i32;
+        let y: i32 = y0;
+        while (y < y1) {
+            let x: i32 = x0;
+            while (x < x1) {
+                let c: m.V3 = hdr.fb_get(bg, x, y);
+                let l: f64 = m.saturate(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z);
+                let lt: f64 = 0.95 + 0.05 * l;
+                let cr: f64 = (lt + 0.05) / (l + 0.05);
+                if (cr < worst) { worst = cr; }
+                if (cr < 4.5) { bad = bad + 1; }
+                n = n + 1;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        i = i + 1;
+    }
+    _zag_print("content_contrast_worst_x100="); print_i32((worst * 100.0) as i32);
+    _zag_print(" under_4.5_per_mille="); print_i32((bad * 1000) / (n + 1));
+    _zag_println("");
 }
 
 // Blur benchmarks: one panel (the Display panel's size, 352x522 pt) or a
@@ -328,6 +398,14 @@ fn style(g: glass.Glass, name: @borrows []u8, S: f64) glass.Glass {
     let p: glass.Glass = glass.glass_regular(g.x, g.y, g.w, g.h);
     if (_zag_strcmp(name, "clear")) { p = glass.glass_clear(g.x, g.y, g.w, g.h); }
     if (_zag_strcmp(name, "thick")) { p = glass.glass_thick(g.x, g.y, g.w, g.h); }
+    if (_zag_strcmp(name, "frosted")) { p = glass.glass_frosted(g.x, g.y, g.w, g.h); }
+    if (_zag_strcmp(name, "lens")) {
+        // The Control Centre window's lens: a 44 pt band shifting ~19 pt.
+        p = glass.glass_clear(g.x, g.y, g.w, g.h);
+        p.bevel = 44.0;
+        p.thickness = 90.0;
+    }
+    if (_zag_strcmp(name, "scrim") || _zag_strcmp(name, "legible0")) { p = glass.glass_clear(g.x, g.y, g.w, g.h); }
     if (_zag_strcmp(name, "milk") || _zag_strcmp(name, "milkl")) { p = glass.glass_light(g.x, g.y, g.w, g.h); }
     p.radius = g.radius;
     // The presets are authored in points; scale the pixel-unit fields.
@@ -353,8 +431,16 @@ fn shape(x: f64, y: f64, w: f64, h: f64, r: f64, S: f64, name: @borrows []u8) gl
     return style(g, name, S);
 }
 
-// Draw every shape into `fb` (CPU, or recording for the GPU).
-fn shapes(fb: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8) i32 {
+// Draw every shape into `fb` (CPU, or recording for the GPU), with the
+// content (and its scrims) on top.
+fn shapes(fb: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8, st: @borrows *hdr.Fb) i32 {
+    return shapes_m(fb, S, name, 1, st);
+}
+
+// mode 1 = shapes + scrims + content; 2 = shapes + scrims (the backdrop the
+// content is measured against); 0 = shapes only.
+fn shapes_m(fb: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8, mode: i32,
+            st: @borrows *hdr.Fb) i32 {
     let n: i32 = 0;
     let sdy: f64 = 8.0 * S;
     let ar: f64 = 34.0 * S;
@@ -403,7 +489,10 @@ fn shapes(fb: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8) i32 {
         n = n + 1;
         list = list + 1;
     }
-    if (is_text(name)) { content(fb, S); }
+    if (is_text(name) && mode != 0) {
+        if (_zag_strcmp(name, "scrim")) { scrims(fb, S, st); }
+        if (mode == 1) { content(fb, S); }
+    }
     return n;
 }
 
@@ -435,14 +524,15 @@ fn compare(cpu: @borrows *hdr.Fb, gf: @borrows *u8, w: i32, h: i32, over: *i32) 
     return worst;
 }
 
-fn record_frame(rec: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8, with_shapes: i32) i32 {
+fn record_frame(rec: @borrows_mut *hdr.Fb, S: f64, name: @borrows []u8, with_shapes: i32,
+                st: @borrows *hdr.Fb) i32 {
     cmds.reset(rec);
     cmds.glyph_reset(rec);
     cmds.copy_bg(rec);
     let n: i32 = 0;
     if (with_shapes != 0) {
         hdr.fb_set_record(rec, 1);
-        n = shapes(rec, S, name);
+        n = shapes(rec, S, name, st);
         hdr.fb_set_record(rec, 0);
     }
     return n;
@@ -467,10 +557,41 @@ fn main() i32 {
     let cpu: hdr.Fb = hdr.fb_new(w, h);
     hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
     if (is_light(name)) { backdrop_light(&cpu, w, h, S); } else { backdrop(&cpu, w, h, S); }
-    let t0: i64 = _zag_clock_monotonic_ms();
     let do_cpu: bool = S < 1.5;
-    if (do_cpu) { let _n: i32 = shapes(&cpu, S, name); }
+    // Per-run scrim strengths (style `scrim`): measured once on the CPU from
+    // the backdrop + glass the run sits on (glass.backdrop_lum, the 95th
+    // percentile linear luminance under the run), then the alpha that brings
+    // white text to 4.6:1 there (glass.scrim_strength_for), capped at 0.8.
+    // Kept in a RUNS x 1 framebuffer so the CPU and GPU frames read the same.
+    let st: hdr.Fb = hdr.fb_new(RUNS(), 1);
+    hdr.fb_clear(&st, 0.0, 0.0, 0.0);
+    if (_zag_strcmp(name, "scrim")) {
+        let pb: hdr.Fb = hdr.fb_new(w, h);
+        hdr.fb_clear(&pb, 0.0, 0.0, 0.0);
+        backdrop(&pb, w, h, S);
+        let _p: i32 = shapes_m(&pb, S, name, 0, &st);
+        let ri: i32 = 0;
+        while (ri < RUNS()) {
+            let lum: f64 = glass.backdrop_lum(&pb, run_box(ri, 0) * S, (run_box(ri, 1) - 4.0) * S,
+                                              run_box(ri, 2) * S, (run_box(ri, 3) + 8.0) * S, 0.95);
+            let a: f64 = m.min_d(glass.scrim_strength_for(lum, 4.6), 0.80);
+            hdr.fb_blend(&st, ri, 0, m.v3(a, lum, 0.0), 1.0);
+            ri = ri + 1;
+        }
+        hdr.fb_free(&pb);
+    }
+    let t0b: i64 = _zag_clock_monotonic_ms();
+    let t0: i64 = t0b;
+    if (do_cpu) { let _n: i32 = shapes(&cpu, S, name, &st); }
     let t1: i64 = _zag_clock_monotonic_ms();
+    if (do_cpu && is_text(name)) {
+        let mb: hdr.Fb = hdr.fb_new(w, h);
+        hdr.fb_clear(&mb, 0.0, 0.0, 0.0);
+        backdrop(&mb, w, h, S);
+        let _m: i32 = shapes_m(&mb, S, name, 2, &st);
+        content_contrast(&mb, S);
+        hdr.fb_free(&mb);
+    }
 
     // Staging: twice the frame, so the whole-window bench (win*) snapshot fits.
     let gpu: gp.Gpu = gp.open(gp.backend_metal(), w * h * 2, w * h * 2, w * h, w * h * 2);
@@ -493,7 +614,7 @@ fn main() i32 {
         bbest = 1000000;
         let it: i32 = 0;
         while (it < 6) {
-            nshape = record_frame(&rec, S, name, 1);
+            nshape = record_frame(&rec, S, name, 1, &st);
             let ta: i64 = _zag_clock_monotonic_ms();
             let n: i32 = gp.fbg_resolve_encode(&gpu, &rec, rgb_out);
             let tb: i64 = _zag_clock_monotonic_ms();
@@ -504,7 +625,7 @@ fn main() i32 {
         let _rc2: i32 = png.write_rgb8(path, w, h, rgb_out);
         it = 0;
         while (it < 6) {
-            let _z: i32 = record_frame(&rec, S, name, 0);
+            let _z: i32 = record_frame(&rec, S, name, 0, &st);
             let ta: i64 = _zag_clock_monotonic_ms();
             let _n2: i32 = gp.fbg_resolve_encode(&gpu, &rec, rgb_out);
             let tb: i64 = _zag_clock_monotonic_ms();
@@ -518,12 +639,12 @@ fn main() i32 {
             let r0: i64 = 1000000;
             let k: i32 = 0;
             while (k < 8) {
-                let _a: i32 = record_frame(&rec, S, name, 1);
+                let _a: i32 = record_frame(&rec, S, name, 1, &st);
                 let ta: i64 = _zag_clock_monotonic_ms();
                 let _r: i32 = gp.fbg_resolve(&gpu, &rec);
                 let tb: i64 = _zag_clock_monotonic_ms();
                 if (tb - ta < rb) { rb = tb - ta; }
-                let _b: i32 = record_frame(&rec, S, name, 0);
+                let _b: i32 = record_frame(&rec, S, name, 0, &st);
                 let tc: i64 = _zag_clock_monotonic_ms();
                 let _r2: i32 = gp.fbg_resolve(&gpu, &rec);
                 let td: i64 = _zag_clock_monotonic_ms();
@@ -536,7 +657,7 @@ fn main() i32 {
             _zag_println("");
         }
         if (do_cpu) {
-            let _z2: i32 = record_frame(&rec, S, name, 1);
+            let _z2: i32 = record_frame(&rec, S, name, 1, &st);
             let _n4: i32 = gp.fbg_resolve(&gpu, &rec);
             gp.fbg_read(&gpu, gf, w * h);
             let over: i32 = 0;
@@ -563,6 +684,7 @@ fn main() i32 {
     gp.close(&gpu);
     hdr.fb_free(&cpu);
     hdr.fb_free(&bg);
+    hdr.fb_free(&st);
     if (fails != 0) { _zag_println("W6-LAB: FAIL"); return 1; }
     _zag_println("W6-LAB: PASS");
     return 0;

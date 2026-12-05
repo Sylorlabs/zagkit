@@ -745,6 +745,20 @@ pub fn shadow_probe(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Gl
     return 1;
 }
 
+// Run the GPU content scrim (the shadow kernel with its mask off) for one box
+// into `fb`, to compare against `glass.legible_scrim`. Points in (fb scale).
+// Returns 1 when the GPU did it, 0 when it fell back.
+pub fn scrim_probe(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                   r: f64, feather: f64, strength: f64) i32 {
+    if (g.*.backend != backend_metal()) { return 0; }
+    let s: f64 = hdr.fb_scale(fb);
+    let gl: glass.Glass = glass.glass_scale(glass.scrim_glass(x, y, w, h, r), s);
+    let before: i32 = g.*.shadow_runs;
+    let _s: i32 = shadow_pass_k(g, fb, gl, 0.0, 0.0, feather * s, strength, s, 0.0, 1);
+    if (g.*.shadow_runs == before) { return 0; }
+    return 1;
+}
+
 // Copy the region `blur_probe` left in `bg` out to `dst`, three f32 lanes per
 // pixel, so a fixture can compare it against the CPU blur.
 pub fn blur_read(g: @borrows *Gpu, dst: @borrows_mut *u8, px: i32) void {
@@ -895,6 +909,23 @@ pub fn panel_fx_limit(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, glp: glass
     return 1;
 }
 
+// ── content scrim (legibility without tint) ───────────────────────────────
+//
+// The one call the component layer makes before drawing text on clear glass:
+// a feathered, low-alpha shade under the run's box (render/glass.zag
+// `legible_scrim`). Recording, it becomes a shadow command with the scrim
+// flag (the GPU shadow kernel without its mask); otherwise it draws on the CPU.
+// Points in, like every other draw call.
+pub fn legible_scrim(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                     r: f64, feather: f64, strength: f64) void {
+    if (strength <= 0.0) { return; }
+    if (hdr.fb_recording(fb)) {
+        cmds.scrim_cmd(fb, x, y, w, h, r, feather, strength);
+        return;
+    }
+    glass.legible_scrim(fb, x, y, w, h, r, feather, strength);
+}
+
 // ── shadow pass ────────────────────────────────────────────────────────────
 //
 // One dispatch, one f32 alpha per pixel of the shadow's box, blended on the way
@@ -903,6 +934,12 @@ pub fn panel_fx_limit(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, glp: glass
 fn shadow_pass(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
                sdx: f64, sdy: f64, amb_r: f64, amb_a: f64,
                con_r: f64, con_a: f64) i32 {
+    return shadow_pass_k(g, fb, gl, sdx, sdy, amb_r, amb_a, con_r, con_a, 0);
+}
+
+fn shadow_pass_k(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
+               sdx: f64, sdy: f64, amb_r: f64, amb_a: f64,
+               con_r: f64, con_a: f64, scrim: i32) i32 {
     if (amb_a <= 0.0) { return 1; }
     let bx: i32 = glass.shadow_x0(gl, sdx, amb_r, con_r);
     let by: i32 = glass.shadow_y0(gl, sdy, amb_r, con_r);
@@ -910,11 +947,11 @@ fn shadow_pass(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
     let bh: i32 = glass.shadow_y1(gl, sdy, amb_r, con_r) - by;
     if (bw <= 0 || bh <= 0) { return 1; }
     if (bw * bh > g.*.shad_px) {
-        glass.shadow_px(gl, fb, sdx, sdy, amb_r, amb_a, con_r, con_a);
+        glass.shadow_px_k(gl, fb, sdx, sdy, amb_r, amb_a, con_r, con_a, scrim);
         return 1;
     }
     let sp: *u8 = _zag_malloc(al.round8(32 * 4)) as *u8;
-    gg.shadow_params_fill(sp, bx, by, bw, bh, gl, sdx, sdy, amb_r, amb_a, con_r, con_a);
+    gg.shadow_params_fill(sp, bx, by, bw, bh, gl, sdx, sdy, amb_r, amb_a, con_r, con_a, scrim);
     mtl.buffer_write_i32(&g.*.spar, sp, gg.shadow_lanes());
     _zag_free(sp as *i8);
     // One thread per group: the shadow's grid is its pixel grid, the same mapping
@@ -926,7 +963,7 @@ fn shadow_pass(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
                                      2, bw, bh, 1, 1);
     if (rc == 0) { g.*.shadow_runs = g.*.shadow_runs + 1; }
     if (rc != 0) {
-        glass.shadow_px(gl, fb, sdx, sdy, amb_r, amb_a, con_r, con_a);
+        glass.shadow_px_k(gl, fb, sdx, sdy, amb_r, amb_a, con_r, con_a, scrim);
         return 1;
     }
     mtl.buffer_read_i32(&g.*.shad, g.*.st_shad, bw * bh);
@@ -1221,7 +1258,7 @@ fn sess_blur_disp(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
 // The shadow kernel for one shape, then its alpha blended into the framebuffer.
 fn sess_shadow(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
                gl: glass.Glass, dx: f64, dy: f64, amb_r: f64, amb_a: f64,
-               con_r: f64, con_a: f64) i32 {
+               con_r: f64, con_a: f64, scrim: i32) i32 {
     if (amb_a <= 0.0) { return 1; }
     let fx0: i32 = glass.shadow_x0(gl, dx, amb_r, con_r);
     let fy0: i32 = glass.shadow_y0(gl, dy, amb_r, con_r);
@@ -1238,7 +1275,7 @@ fn sess_shadow(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
     if (bw <= 0 || bh <= 0) { return 1; }
     if (bw * bh > g.*.shad_px) { return 0; }
     let sp: *u8 = g.*.st_shad;
-    gg.shadow_params_fill(sp, bx, by, bw, bh, gl, dx, dy, amb_r, amb_a, con_r, con_a);
+    gg.shadow_params_fill(sp, bx, by, bw, bh, gl, dx, dy, amb_r, amb_a, con_r, con_a, scrim);
     let o1: i32 = par_slot(g);
     par_put(g, o1, sp, gg.shadow_lanes() * 4);
     let rc: i32 = mtl.session_dispatch_off(sess, g.*.shadow_pipe.obj,
@@ -1297,7 +1334,7 @@ fn sess_glass(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
 
     // 2. The shadow, into the framebuffer.
     if (shadow_on != 0) {
-        if (sess_shadow(sess, g, gl, dx, dy, amb_r, amb_a, con_r, con_a) == 0) { return 0; }
+        if (sess_shadow(sess, g, gl, dx, dy, amb_r, amb_a, con_r, con_a, 0) == 0) { return 0; }
     }
 
     // 3. The blur, on the backdrop.
@@ -1531,7 +1568,8 @@ pub fn fbg_record(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb,
             ok = sess_shadow(sess, g, gs,
                              cmds.lane_at(fb, i, 6), cmds.lane_at(fb, i, 7),
                              cmds.lane_at(fb, i, 8), cmds.lane_at(fb, i, 9),
-                             cmds.lane_at(fb, i, 10), cmds.lane_at(fb, i, 11));
+                             cmds.lane_at(fb, i, 10), cmds.lane_at(fb, i, 11),
+                             cmds.lane_at(fb, i, 18) as i32);
         } else if (kind == cmds.k_glyph()) {
             ok = sess_glyph(sess, g, fb, i);
         } else {

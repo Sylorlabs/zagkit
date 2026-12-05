@@ -170,51 +170,58 @@ pub struct Glass {
     milk: f64,
 }
 
-// The default is the REGULAR liquid-glass material: a thin, clear slab with a
-// strong lens along its rim, a light frost, vibrant transmission and a crisp
-// two-sided specular edge. Pixel-unit fields (bevel, thickness, blur, rim_w,
-// radius) are in DEVICE pixels; `glass_scale` multiplies a Glass laid out in
-// points by the device scale.
+// The default is CLEAR liquid glass: refraction is the material. A wide lens
+// band bends the backdrop smoothly toward the rim (render/glass.zag `eval`,
+// D * (1-u)^3 (1 + 1.5u)), a hairline two-sided specular rim draws the edge,
+// and there is NO tint: no absorption colour, no milky lift, no adaptive
+// dimming, a near-zero face gloss and a 1 px frost. The backdrop is visible
+// and sharp through the face. Legibility of content on top is the content
+// layer's job (`legible_scrim`, `scrim_cmd`), not a panel-wide tint.
+// Pixel-unit fields (bevel, thickness, blur, rim_w, radius) are in DEVICE
+// pixels; `glass_scale` multiplies a Glass laid out in points by the scale.
 //
-// Why these numbers (the old defaults hid the material: a 3 px bevel bends the
-// backdrop over 3 px, which is invisible, and spec 0.07 / rim 0.12 is no edge):
-//   bevel 22, thickness 18  — the lens band. The rim pulls the backdrop ~20 px,
-//                             which is what reads as a liquid lens rather than
-//                             a frosted sticker. `eval` clamps both for shapes
-//                             too small to hold a 22 px bevel.
-//   dispersion 0.10         — 1-2 px of colour fringe at the steepest slope.
-//   blur 8                  — enough frost to calm busy content, not a smear.
-//   vib 1.45, adapt 0.6     — Apple-like vibrancy and light/dark adaptation.
-//   rim 0.85, rim_w 1.25    — a thin, bright, two-sided specular edge.
+//   bevel 24, thickness 40  — the lens band and its strength: the rim shifts
+//                             the backdrop ~10 px (0.4 x the band) and
+//                             magnifies it ~3x just inside the outline.
+//                             `eval` shrinks both for shapes too small to
+//                             hold the band (a capsule is all lens).
+//   dispersion 0.035        — a ~1 px colour fringe at the rim (2x).
+//   blur 1                  — clear: just enough to take aliasing off the
+//                             magnified rim. Frost is opt-in (glass_regular,
+//                             glass_frosted).
+//   spec 0.04               — the capped key/fill lobes are a constant lift
+//                             over the face; at 0.30 that was a 0.05 linear
+//                             milky veil, so clear glass keeps it tiny.
+//   rim 0.60, rim_w 0.8     — a thin, bright, two-sided specular edge.
 pub fn glass_default(x: f64, y: f64, w: f64, h: f64) Glass {
     return Glass{
         .x = x, .y = y, .w = w, .h = h,
         .radius = 0.0,
         .expn = 4.5,
-        .bevel = 22.0,
-        .thickness = 26.0,
+        .bevel = 24.0,
+        .thickness = 40.0,
         .ior = 1.5,
         .refr = 1.0,
-        .dispersion = 0.10,
-        .blur = 5.0,
-        .absorb = 0.0012,
-        .gain = 1.03,
-        .tint = m.v3(0.95, 0.98, 1.0),
+        .dispersion = 0.035,
+        .blur = 1.0,
+        .absorb = 0.0,
+        .gain = 1.0,
+        .tint = m.v3(1.0, 1.0, 1.0),
         .frost = 0.0,
         .lx = -0.42, .ly = -0.74, .lz = 0.52,
-        .spec = 0.30,
+        .spec = 0.04,
         .rough = 0.30,
-        .refl = 0.20,
+        .refl = 0.12,
         .fx = 0.45, .fy = 0.80, .fz = 0.40,
         .fill = 0.30,
-        .rim = 1.10,
-        .rim_w = 1.25,
-        .sheen = 0.012,
+        .rim = 0.60,
+        .rim_w = 0.8,
+        .sheen = 0.0,
         .inner_ao = 0.0,
-        .edge_dark = 0.05,
-        .vib = 1.45,
-        .adapt = 0.60,
-        .glow = 0.10,
+        .edge_dark = 0.0,
+        .vib = 1.06,
+        .adapt = 0.0,
+        .glow = 0.02,
         .mx = 0.0, .my = 0.0, .pglow = 0.0,
         .uk = 0.0,
         .ax = 0.0, .ay = 0.0, .aw = 0.0, .ah = 0.0,
@@ -226,57 +233,56 @@ pub fn glass_default(x: f64, y: f64, w: f64, h: f64) Glass {
 
 // ── presets ───────────────────────────────────────────────────────────────
 //
-// REGULAR is the default. CLEAR is for media and colourful content: almost no
-// frost, so the lens and the rim carry the material. THICK is for large
-// sheets and sidebars that hold dense content: more frost, a deeper lens and
-// stronger adaptation, so text on it stays legible over anything.
+// All three bend the backdrop the same way; they differ only in frost. None
+// tints. `milk` (light frost veil) and `legibility` (backdrop dimming) stay
+// available on any of them but are off by default.
+//
+//   glass_clear    — the default: bending, no tint, 1 px frost.
+//   glass_regular  — bending plus a light frost (3 px) and a touch more
+//                    vibrancy, for surfaces over busy content.
+//   glass_frosted  — opt-in heavier frost (12 px) for sheets that hold dense
+//                    content; still clear (no tint), the lens still reads.
 
-pub fn glass_regular(x: f64, y: f64, w: f64, h: f64) Glass {
+pub fn glass_clear(x: f64, y: f64, w: f64, h: f64) Glass {
     return glass_default(x, y, w, h);
 }
 
-pub fn glass_clear(x: f64, y: f64, w: f64, h: f64) Glass {
+pub fn glass_regular(x: f64, y: f64, w: f64, h: f64) Glass {
     let g: Glass = glass_default(x, y, w, h);
-    g.blur = 1.5;
-    g.vib = 1.20;
-    g.adapt = 0.30;
-    g.gain = 1.02;
-    g.glow = 0.05;
-    g.dispersion = 0.12;
+    g.blur = 3.0;
+    g.vib = 1.15;
     return g;
 }
 
+pub fn glass_frosted(x: f64, y: f64, w: f64, h: f64) Glass {
+    let g: Glass = glass_default(x, y, w, h);
+    g.blur = 12.0;
+    g.vib = 1.25;
+    return g;
+}
+
+// The old THICK preset, kept for callers: frosted with a deeper lens.
 pub fn glass_thick(x: f64, y: f64, w: f64, h: f64) Glass {
-    let g: Glass = glass_default(x, y, w, h);
+    let g: Glass = glass_frosted(x, y, w, h);
     g.bevel = 30.0;
-    g.thickness = 34.0;
+    g.thickness = 50.0;
     g.blur = 16.0;
-    g.vib = 1.60;
-    g.adapt = 0.85;
-    g.absorb = 0.0030;
-    g.gain = 0.98;
-    g.glow = 0.10;
-    g.edge_dark = 0.07;
     return g;
 }
 
-// LIGHT is the light-appearance material: milky white frost over light or
-// dark content, dark ink on top. Legibility is off (it dims for WHITE text);
-// the milk carries the contrast instead. The frost is moderate (blur 14) and
-// the rim strong, because on a white surface the edge is drawn by the rim
-// highlight, the thinning veil at the lens and the shadow under it.
+// LIGHT is the opt-in light-appearance frost: a milky veil (milk 0.70) over
+// the transmission, for dark ink on a white material. It IS a tint, which is
+// why it is not a default; clear glass over a light wallpaper with dark ink
+// is the refraction-first choice.
 pub fn glass_light(x: f64, y: f64, w: f64, h: f64) Glass {
     let g: Glass = glass_default(x, y, w, h);
     g.milk = 0.70;
     g.blur = 14.0;
     g.vib = 1.10;
     g.adapt = 0.60;
-    g.gain = 1.0;
-    g.tint = m.v3(0.97, 0.98, 1.0);
     g.rim = 0.90;
     g.glow = 0.06;
     g.edge_dark = 0.03;
-    g.legibility = 0.0;
     return g;
 }
 
@@ -556,11 +562,28 @@ pub fn eval(g: Glass, fb: @borrows *hdr.Fb, px: f64, py: f64, cov: *f64) m.V3 {
     let tlat: f64 = tk * m.len2(nx, ny);
     let tz: f64 = eta + tk * nz;
     let tanr: f64 = tlat / m.max_d(tz, 0.05);
-    let disp: f64 = thick * g.refr * tanr;
+    let _tanr: f64 = tanr;
+    // ── the lens (refraction-first) ──
+    // The backdrop is displaced toward the centre by D * f(u) across the whole
+    // band, f(u) = (1-u)^3 (1 + 1.5u): f(0) = 1 at the rim, and f, f', f'' are
+    // all 0 at u = 1, so the displacement meets the flat face with no ring or
+    // step (C2) and straight lines behind the glass bend on one smooth curve.
+    // The slope peaks at 1.74 / band just inside the rim, so the edge magnifies
+    // the content under it (a thick convex lens) rather than smearing it. D is
+    // thickness * refr * 0.42 (snap_reach's reach), softly held under half
+    // the band: past D = band / 1.74 the mapping folds and the rim would show
+    // a mirrored seam.
+    let lens_raw: f64 = thick * g.refr * 0.42;
+    let lens_cap: f64 = bev * 0.50;
+    let lr: f64 = lens_raw / lens_cap;
+    let lens_d: f64 = lens_raw / m.sqrt_d(1.0 + lr * lr);
+    let fu: f64 = q * q * q * (1.0 + 1.5 * u);
+    let disp: f64 = lens_d * fu;
     let ox: f64 = 0.0 - fgx * disp;
     let oy: f64 = 0.0 - fgy * disp;
-    // Dispersion: blue refracts more than red.
-    let ds: f64 = g.dispersion * m.saturate(tanr * 1.2);
+    // Dispersion: blue refracts more than red, as a fraction of the shift, so
+    // the fringe lives where the lens is strongest and fades with it.
+    let ds: f64 = g.dispersion;
     let c_r: m.V3 = hdr.snap_sample(fb, px + ox * (1.0 - ds), py + oy * (1.0 - ds));
     let c_g: m.V3 = hdr.snap_sample(fb, px + ox, py + oy);
     let c_b: m.V3 = hdr.snap_sample(fb, px + ox * (1.0 + ds), py + oy * (1.0 + ds));
@@ -823,10 +846,20 @@ pub fn soft_pos(d: f64, w: f64) f64 {
 // does not travel with the key light the way the ambient shadow does.
 pub fn shadow_alpha(g: Glass, px: f64, py: f64, dx: f64, dy: f64,
                     amb_r: f64, amb_a: f64, con_r: f64, con_a: f64) f64 {
+    return shadow_alpha_k(g, px, py, dx, dy, amb_r, amb_a, con_r, con_a, 0);
+}
+
+// `scrim` != 0 drops the casting-shape mask: the lobes darken INSIDE the
+// shape too (a content scrim, see `legible_scrim`), not only around it.
+pub fn shadow_alpha_k(g: Glass, px: f64, py: f64, dx: f64, dy: f64,
+                      amb_r: f64, amb_a: f64, con_r: f64, con_a: f64, scrim: i32) f64 {
     let hw: f64 = g.w * 0.5;
     let hh: f64 = g.h * 0.5;
-    let cast: sdf.Sd = outline(g, g.x + hw, g.y + hh, hw, hh, px, py);
-    let mask: f64 = m.saturate(0.5 + cast.d);
+    let mask: f64 = 1.0;
+    if (scrim == 0) {
+        let cast: sdf.Sd = outline(g, g.x + hw, g.y + hh, hw, hh, px, py);
+        mask = m.saturate(0.5 + cast.d);
+    }
     if (mask <= 0.0) { return 0.0; }
     let da: f64 = soft_pos(shadow_dist(g, px, py, dx, dy), amb_r * 0.25);
     let dc: f64 = soft_pos(shadow_dist(g, px, py, dx * 0.4, dy * 0.4), con_r * 0.5);
@@ -844,6 +877,12 @@ pub fn shadow_alpha(g: Glass, px: f64, py: f64, dx: f64, dy: f64,
 pub fn shadow_px(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
               ambient_r: f64, ambient_a: f64,
               contact_r: f64, contact_a: f64) void {
+    shadow_px_k(g, fb, dx, dy, ambient_r, ambient_a, contact_r, contact_a, 0);
+}
+
+pub fn shadow_px_k(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
+              ambient_r: f64, ambient_a: f64,
+              contact_r: f64, contact_a: f64, scrim: i32) void {
     let x0: i32 = shadow_x0(g, dx, ambient_r, contact_r);
     let x1: i32 = shadow_x1(g, dx, ambient_r, contact_r);
     let y0: i32 = shadow_y0(g, dy, ambient_r, contact_r);
@@ -854,8 +893,8 @@ pub fn shadow_px(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
         while (px < x1) {
             let fx: f64 = (px as f64) + 0.5;
             let fy: f64 = (py as f64) + 0.5;
-            let a: f64 = shadow_alpha(g, fx, fy, dx, dy, ambient_r, ambient_a,
-                                      contact_r, contact_a);
+            let a: f64 = shadow_alpha_k(g, fx, fy, dx, dy, ambient_r, ambient_a,
+                                        contact_r, contact_a, scrim);
             if (a > 0.002) {
                 hdr.fb_blend(fb, px, py, m.v3(0.0, 0.0, 0.0), a);
             }
@@ -863,6 +902,87 @@ pub fn shadow_px(g: Glass, fb: @borrows_mut *hdr.Fb, dx: f64, dy: f64,
         }
         py = py + 1;
     }
+}
+
+// ── legibility without tint: the content scrim ─────────────────────────────
+//
+// Clear glass transmits the wallpaper as it is, so text on it can land on a
+// hot spot. Tinting the whole surface (legibility, milk) fixes that by hiding
+// the glass. A scrim fixes it where the text is: a soft, feathered, low-alpha
+// shade under one text run or control, full strength over the run's box and
+// falling to exactly zero `feather` * 1.9 outside it (the shadow's quartic
+// lobe, so there is no edge to see). The rest of the surface stays clear.
+//
+// `strength` is the shade's alpha over the run (0.25-0.45 is typical);
+// `scrim_strength_for` picks it from a measured backdrop luminance. The
+// component layer calls it BEFORE drawing the text, after the glass:
+//     gp.legible_scrim(fb, x, y, w, h, r, feather, strength)   (CPU or GPU)
+//     glass.legible_scrim(fb, ...)                             (CPU only)
+// Everything is in POINTS (like `shadow`), converted with hdr.fb_scale.
+pub fn scrim_glass(x: f64, y: f64, w: f64, h: f64, r: f64) Glass {
+    let g: Glass = glass_default(x, y, w, h);
+    g.radius = m.max_d(r, 0.01);
+    return g;
+}
+
+pub fn legible_scrim(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                     r: f64, feather: f64, strength: f64) void {
+    if (strength <= 0.0) { return; }
+    let s: f64 = hdr.fb_scale(fb);
+    let g: Glass = glass_scale(scrim_glass(x, y, w, h, r), s);
+    shadow_px_k(g, fb, 0.0, 0.0, feather * s, strength, s, 0.0, 1);
+}
+
+// The `pct` percentile (0..1) of linear luminance over a box (points) of a
+// CPU framebuffer: what a content layer that renders on the CPU, or that
+// probes its backdrop once, feeds to `scrim_strength_for`. 64-bin histogram
+// over [0, 1], so the result is good to 1/64.
+pub fn backdrop_lum(fb: @borrows *hdr.Fb, x: f64, y: f64, w: f64, h: f64, pct: f64) f64 {
+    let s: f64 = hdr.fb_scale(fb);
+    let x0: i32 = m.max_d(m.floor_d(x * s), 0.0) as i32;
+    let y0: i32 = m.max_d(m.floor_d(y * s), 0.0) as i32;
+    let x1: i32 = m.min_d(m.ceil_d((x + w) * s), hdr.fb_w_pt(fb) * s) as i32;
+    let y1: i32 = m.min_d(m.ceil_d((y + h) * s), hdr.fb_h_pt(fb) * s) as i32;
+    // 64 i64 counters: every non-byte element is an 8-byte word here.
+    let hp: *i64 = _zag_malloc(64 * 8) as *i64;
+    let k: i32 = 0;
+    while (k < 64) { hp[k] = 0; k = k + 1; }
+    let n: i64 = 0;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let c: m.V3 = hdr.fb_get(fb, px, py);
+            let l: f64 = m.saturate(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z);
+            let b: i32 = (l * 63.999) as i32;
+            hp[b] = hp[b] + 1;
+            n = n + 1;
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    let want: i64 = ((n as f64) * m.saturate(pct)) as i64;
+    let acc: i64 = 0;
+    let out: f64 = 1.0;
+    let found: bool = false;
+    let i: i32 = 0;
+    while (i < 64) {
+        acc = acc + hp[i];
+        if (!found && acc > want) { out = ((i as f64) + 1.0) / 64.0; found = true; }
+        i = i + 1;
+    }
+    _zag_free(hp as *i8);
+    return out;
+}
+
+// The scrim alpha that brings WHITE text to `target` contrast (e.g. 4.5) over
+// a backdrop of linear luminance `lum` (0 when it already passes). White on a
+// background L has contrast 1.05 / (L + 0.05); a black shade of alpha a
+// leaves L (1 - a).
+pub fn scrim_strength_for(lum: f64, target: f64) f64 {
+    let lmax: f64 = 1.05 / target - 0.05;
+    if (lum <= lmax) { return 0.0; }
+    return m.saturate(1.0 - lmax / lum);
 }
 
 // ── paint a panel ─────────────────────────────────────────────────────────

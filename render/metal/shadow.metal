@@ -7,7 +7,8 @@
 //     under the panel and no crease where the plateau meets the falloff;
 //   * masked by the complement of the CASTING shape's anti-aliased coverage
 //     (the panel's real outline: rounded box, squircle or smooth union);
-//   * a merged pair's lobes measured from the merged outline, not a capsule.
+//   * a merged pair's lobes measured from the merged outline, not a capsule;
+//   * `scrim` = 1 drops the mask: the content scrim (glass.legible_scrim).
 
 #include <metal_stdlib>
 using namespace metal;
@@ -40,6 +41,7 @@ struct S {
     float uby;
     float ubw;
     float ubh;
+    float scrim;      // 1 = content scrim: no casting-shape mask
 };
 
 static inline float sat(float v) { return clamp(v, 0.0f, 1.0f); }
@@ -109,7 +111,7 @@ kernel void shadow(device float *out [[buffer(0)]],
     float px = float(s.bx + x) + 0.5f;
     float py = float(s.by + y) + 0.5f;
     int i = y * s.bw + x;
-    float mask = sat(0.5f + cast_d(s, px, py));
+    float mask = s.scrim > 0.5f ? 1.0f : sat(0.5f + cast_d(s, px, py));
     if (mask <= 0.0f) {
         out[i] = 0.0f;
         return;

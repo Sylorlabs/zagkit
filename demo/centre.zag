@@ -419,19 +419,38 @@ fn inner_a(solid: f64, glassy: f64) f64 {
     return solid;
 }
 
+// The glass is clear at rest in both themes. Only while the theme morphs does
+// it adapt, because the wallpaper behind it passes through mid-tones (linear
+// luminance ~0.1-0.25) where neither white nor dark ink reaches 4.5:1 and a
+// black scrim cannot help dark ink: while the surface's text is still white
+// (skip value below the band) the legibility dimming ramps in, and once the
+// text has flipped dark a milky lift ramps out again. Both are exactly 0 at
+// k = 0 and k = 1, so neither resting theme is tinted.
+fn morph_legib(k: f64, lo: f64) f64 {
+    if (k <= 0.0 || k >= lo) { return 0.0; }
+    return m.smoothstep(0.0, 1.0, k / lo);
+}
+fn morph_milk(k: f64, hi: f64) f64 {
+    if (k < hi || k >= 1.0) { return 0.0; }
+    return 0.70 * (1.0 - m.smoothstep(0.0, 1.0, (k - hi) / (1.0 - hi)));
+}
+
 fn window_glass(fb: @borrows_mut *hdr.Fb, k: f64) void {
-    let gl: glass.Glass = surface_glass(win_x(), win_y(), win_w(), win_h(), R_WINDOW(), 6.0, 8.0, 24.0);
-    gl.refl = 0.04;
+    // Clear liquid glass in both themes: a 36 pt lens band that bends the
+    // wallpaper ~14 pt toward the rim, a 1.5 pt frost, no tint (no
+    // legibility dimming, no milk, unit gain). Text legibility is handled
+    // under the text (scrims), not by smoking the whole window.
+    let gl: glass.Glass = surface_glass(win_x(), win_y(), win_w(), win_h(), R_WINDOW(), 44.0, 90.0, 1.5);
+    gl.refl = 0.06;
     gl.glow = 0.02;
-    // Dark: denser smoke than the panel — the window carries the most text, so
-    // its frost sits darker and calmer (legibility 1, low vibrancy and gain).
-    // Light: the glass's own milk, denser than the panel's.
-    gl.legibility = 1.0 - k;
-    gl.vib = m.mix_d(0.85, 1.10, k);
-    gl.gain = m.mix_d(0.27, 1.02, k);
-    gl.adapt = m.mix_d(0.10, 0.60, k);
-    gl.rim = m.mix_d(0.11, 0.50, k);
-    gl.milk = 0.82 * k;
+    gl.legibility = morph_legib(k, WIN_LO());
+    gl.vib = 1.05;
+    gl.gain = 1.0;
+    // In light the edge is drawn by shade (the light-backdrop band and ring),
+    // since white light on a pastel wallpaper adds nothing.
+    gl.adapt = 0.40 * k;
+    gl.rim = m.mix_d(0.30, 0.55, k);
+    gl.milk = morph_milk(k, WIN_HI());
     let sa: f64 = m.mix_d(0.46, 0.11, k);
     if (hdr.fb_recording(fb)) {
         cmds.glass_cmd(fb, gl, 1, 0.0, 18.0, 56.0, sa, 8.0, sa * 0.35);
@@ -461,6 +480,10 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     draw.fill_circle(fb, wx + 62.0, wy + 22.0, 6.0, srgb(0.16, 0.78, 0.25), 1.0);
 
     // Header: display title, caption subtitle, and a sync status on the right.
+    let wsa: f64 = SCRIM_A() * (1.0 - k);
+    text_scrim(fb, col_x(), subtitle_base() - 15.0, text.width(&ty.*.body, "Display, devices and media"), 19.0, wsa);
+    let ssw: f64 = text.width(&ty.*.caption, "Synced 2 min ago");
+    text_scrim(fb, col_r() - ssw - 16.0, title_base() - 22.0, ssw + 16.0, 17.0, wsa);
     let _e: f64 = text.draw(fb, &ty.*.title, col_x(), title_base(), "Control Centre", p.*.text, A_PRIMARY());
     let _e2: f64 = text.draw(fb, &ty.*.body, col_x(), subtitle_base(), "Display, devices and media",
                              p.*.dim, ui.ta(p, A_SECONDARY()));
@@ -523,6 +546,9 @@ pub fn window_chrome(fb: @borrows_mut *hdr.Fb, p: @borrows *ui.Pal,
     icons.draw(fb, &ty.*.icons, icons.I_BACK(), pcx - 46.0, pcy, p.*.text, 0.82);
 
     // ── Devices ──
+    text_scrim(fb, col_x(), dev_label_base() - 13.0, text.width(&ty.*.label, "Devices"), 16.0, wsa);
+    let cw4: f64 = text.width(&ty.*.caption, "4 connected");
+    text_scrim(fb, col_r() - cw4, dev_label_base() - 13.0, cw4, 16.0, wsa);
     let _d0: f64 = text.draw(fb, &ty.*.label, col_x(), dev_label_base(), "Devices", p.*.dim, ui.ta(p, A_SECONDARY() + 0.10));
     text.draw_right(fb, &ty.*.caption, col_x(), col_w(), dev_label_base(), "4 connected", p.*.dim, ui.ta(p, A_TERTIARY()));
     let gh: f64 = ROW_LIST() * 4.0;
@@ -614,9 +640,10 @@ fn surface_glass(x: f64, y: f64, w: f64, h: f64, radius: f64,
     gl.bevel = bevel;
     gl.thickness = thickness;
     gl.blur = blur;
-    gl.tint = m.v3(0.88, 0.93, 1.0);
-    gl.sheen = 0.003;
-    gl.rim = 0.12;
+    gl.tint = m.v3(1.0, 1.0, 1.0);
+    gl.absorb = 0.0;
+    gl.sheen = 0.0;
+    gl.rim = 0.30;
     gl.rim_w = 0.6;
     return gl;
 }
@@ -627,6 +654,19 @@ fn surface_glass(x: f64, y: f64, w: f64, h: f64, radius: f64,
 fn glass_draw(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, gl: glass.Glass,
               dy: f64, amb_r: f64, amb_a: f64) i32 {
     return gp.panel_fx(gpu, fb, gl, 0.0, dy, amb_r, amb_a, 4.0 + dy * 0.25, amb_a * 0.55);
+}
+
+// Legibility on clear glass without tinting the glass: a soft, feathered,
+// low-alpha shade under one text run (render/glass.zag `legible_scrim`),
+// full strength over the run and gone 17 pt outside it. Only the dark theme
+// needs it (white text over the aurora's hot spots); dark ink on the pastel
+// light wallpaper already clears 5.6:1, so callers fade it with the theme.
+// The plateau is only the run's middle half (a line through its x-height);
+// the 13 pt feather carries the shade over the glyphs and out, so it reads as
+// a soft shadow under the words, not as a dark pill.
+fn SCRIM_A() f64 { return 0.38; }
+fn text_scrim(fb: @borrows_mut *hdr.Fb, x: f64, top: f64, w: f64, h: f64, a: f64) void {
+    gp.legible_scrim(fb, x, top + h * 0.25, w, h * 0.5, h * 0.25, 13.0, a);
 }
 
 // Is the pointer within `pad` points of a box? Raw, this frame — the glass
@@ -694,7 +734,7 @@ fn segmented_liquid(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb, gpu: @bor
     let sy: f64 = 1.0 - st * 0.30;
     if (sx < 1.0) { sy = sy + (1.0 - sx) * 0.35; }
     let gh: f64 = m.min_d(th * sy, h - 2.0);
-    let gl: glass.Glass = surface_glass(left, tcy - gh * 0.5, right - left, gh, gh * 0.5, 6.0, 7.0, 1.5);
+    let gl: glass.Glass = surface_glass(left, tcy - gh * 0.5, right - left, gh, gh * 0.5, 14.0, 22.0, 0.5);
     gl.rim = 0.32;
     gl.glow = 0.05;
     gl.vib = 1.0;
@@ -796,7 +836,15 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
             app: @borrows_mut *App,
             ty: @borrows *tp.Type, a_small_scratch: @borrows_mut *u8) void {
     // ── 1. window content: device rows ──
+    // A scrim under each row's title + subtitle block (dark theme only).
+    let rsa: f64 = SCRIM_A() * (1.0 - p.*.lt);
     let r: i32 = 0;
+    while (r < 4) {
+        let rw: f64 = m.max_d(text.width(&ty.*.body_med, row_title(r)), text.width(&ty.*.caption, row_sub(r)));
+        text_scrim(fb, row_x() + 60.0, row_y(r) + 10.0, rw, 39.0, rsa * 0.55);
+        r = r + 1;
+    }
+    r = 0;
     while (r < 4) {
         let id: i32 = 30 + r * 3;
         let sel: i32 = ui.list_row(c, fb, p, id, &ty.*.body_med, &ty.*.caption, &ty.*.body, row_x(), row_y(r), row_w(), row_h(),
@@ -821,7 +869,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // over the transmission instead.
     let ph: f64 = ui.pulse_k(c, ID_PANEL_HOVER(), near(c, panel_x(), panel_y(), panel_w(), panel_h(), 24.0),
                              90.0, 19.0);
-    let pg: glass.Glass = surface_glass(panel_x(), panel_y(), panel_w(), panel_h(), R_PANEL(), 8.0, 9.0, 24.0);
+    let pg: glass.Glass = surface_glass(panel_x(), panel_y(), panel_w(), panel_h(), R_PANEL(), 40.0, 80.0, 1.5);
     // A hairline edge, not a moulded frame: little environment reflection and
     // inner glow on the bevel, so the rim is one bright line.
     pg.refl = 0.05;
@@ -829,23 +877,32 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     // Dark: smoky (legibility on, low vibrancy and gain, no milky lift — that
     // read as frosted plastic). Light: legibility off, vibrant, a milky veil.
     // Every term lerps with the theme so a switch morphs the material too.
-    pg.legibility = 1.0 - pl;
-    pg.vib = m.mix_d(0.74, 1.15, pl);
-    pg.gain = m.mix_d(0.52, 1.04, pl);
+    // Clear in both themes (refraction-first): no legibility dimming, no
+    // milk, unit gain; the text gets scrims instead.
+    pg.legibility = morph_legib(pl, PANEL_LO());
+    pg.vib = 1.05;
+    pg.gain = 1.0;
     // While the panel is still (or again) dark but the wallpaper behind it has
     // already moved toward light (the frames either side of its theme jump),
     // the frost transmits a brighter backdrop than at rest; the smoke deepens
     // by the gap so white text keeps 4.5:1 on those frames too.
-    pg.gain = pg.gain * (1.0 - m.min_d(1.2 * m.saturate(app.*.theme - pl), 0.6) * (1.0 - pl));
-    pg.adapt = m.mix_d(0.15, 0.60, pl);
-    pg.rim = m.mix_d(0.14, 0.55, pl);
+    pg.adapt = 0.40 * pl;
+    pg.rim = m.mix_d(0.32, 0.55, pl);
     // The light material is the glass's own milk (render/glass.zag): a frost
     // mixed into the transmission that thins across the lens, so the edge
     // still refracts — a painted white veil over the whole panel hid it.
-    pg.milk = 0.70 * pl;
-    if (ph > 0.002) { pg = glass.glass_pointer(pg, c.*.mx, c.*.my, ph * 0.30); }
+    pg.milk = morph_milk(pl, PANEL_HI());
+    // The pointer's face light is held low: on clear glass nothing dims it,
+    // and at 0.30 it lifted the face under the slider values by ~0.03 linear
+    // (62% / 48% fell to 4.2:1 while hovered).
+    if (ph > 0.002) { pg = glass.glass_pointer(pg, c.*.mx, c.*.my, ph * 0.10); }
     let _used_gpu: i32 = glass_draw(gpu, fb, pg, 12.0, 40.0, m.mix_d(0.40, 0.14, pl));
 
+    // Scrims under the panel's secondary runs and the segmented control
+    // (dark theme only): the clear panel shows the aurora's hot orchid.
+    let psa: f64 = SCRIM_A() * (1.0 - pl);
+    text_scrim(fb, content_x(), seg_label_base() - 13.0, text.width(&ty.*.label, "Appearance"), 16.0, psa);
+    text_scrim(fb, content_x() + 4.0, seg_y(), content_w() - 8.0, seg_h(), psa);
     let _t1: f64 = text.draw(fb, &ty.*.title, content_x(), ptitle_base(), "Display", pp_v.text, A_PRIMARY());
 
     let _l0: f64 = text.draw(fb, &ty.*.label, content_x(), seg_label_base(), "Appearance",
@@ -875,6 +932,8 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let pv: i32 = (app.*.brightness * 100.0 + 0.5) as i32;
     let plen: i32 = fmt_pct(pv, a_small_scratch);
     let pct: []u8 = a_small_scratch[0..plen];
+    let pvw: f64 = text.width(&ty.*.body, pct);
+    text_scrim(fb, content_x() + content_w() - pvw, slider_y() + 2.0, pvw, 17.0, psa * 1.2);
     let bright: f64 = app.*.brightness;
     ui.slider_row(c, fb, &cp, 8, &ty.*.body, content_x(), slider_y(), content_w(), slider_h(), ins,
                   "Brightness", &bright, pct);
@@ -885,6 +944,8 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let vv: i32 = (app.*.volume * 100.0 + 0.5) as i32;
     let vlen: i32 = fmt_pct(vv, a_small_scratch);
     let vpct: []u8 = a_small_scratch[0..vlen];
+    let vvw: f64 = text.width(&ty.*.body, vpct);
+    text_scrim(fb, content_x() + content_w() - vvw, slider2_y() + 2.0, vvw, 17.0, psa * 1.2);
     let vol: f64 = app.*.volume;
     ui.slider_row(c, fb, &cp, 20, &ty.*.body, content_x(), slider2_y(), content_w(), slider_h(), ins,
                   "Sound", &vol, vpct);
@@ -934,6 +995,7 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let okc: m.V3 = anim.mix_oklab_via_neutral(tone_l(pp_v.accent, 0.51, 1.0), tone_l(srgb(0.14, 0.70, 0.36), 0.50, 0.88),
                                                m.saturate(ok), 0.85);
     let fy: f64 = apply_btn_y() + apply_btn_h() * 0.5 + 5.0;
+    text_scrim(fb, content_x(), fy - 12.0, text.width(&ty.*.caption, "Applies to 2 displays"), 15.0, psa);
     if (app.*.apply_flash > 0.0) {
         let _f0: f64 = text.draw(fb, &ty.*.caption, content_x(), fy, "Saved to 2 displays", pp_v.dim, ui.ta(&pp_v, A_SECONDARY()));
     } else {
@@ -982,15 +1044,15 @@ pub fn app_draw(c: @borrows_mut *ui.Ctx, fb: @borrows_mut *hdr.Fb,
     let dprs: f64 = ui.pulse_k(c, ID_DOCK_PRESS(), dpress as f64, 520.0, 26.0);
     let shelf_x: f64 = ((W() as f64) - total) * 0.5;
     let dl: f64 = app.*.theme;     // the dock morphs on the continuous theme
-    let dg: glass.Glass = surface_glass(shelf_x, dock_top(), total, dock_h(), 26.0, 5.0, 7.0, 16.0);
+    let dg: glass.Glass = surface_glass(shelf_x, dock_top(), total, dock_h(), 26.0, 28.0, 50.0, 1.5);
     // The shelf's edge is a hairline, not a tube: a thin bevel, almost no
     // environment reflection or inner glow along the top, a faint rim.
-    dg.legibility = 0.35 * (1.0 - dl);
-    dg.rim = 0.12;
+    dg.legibility = 0.0;
     dg.refl = 0.05;
     dg.glow = 0.02;
-    dg.milk = 0.66 * dl;
-    dg.rim = m.mix_d(0.12, 0.40, dl);
+    dg.milk = 0.0;
+    dg.adapt = 0.40 * dl;
+    dg.rim = m.mix_d(0.30, 0.50, dl);
     dg = glass.glass_press(dg, m.max_d(dprs, 0.0) * 0.35);
     if (dh > 0.002) { dg = glass.glass_pointer(dg, c.*.mx, c.*.my, dh * 0.5); }
     let _dock_gpu: i32 = glass_draw(gpu, fb, dg, 8.0, 28.0, m.mix_d(0.30, 0.15, dl));

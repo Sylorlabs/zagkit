@@ -302,6 +302,39 @@ fn main() i32 {
         pass_s = pass_s + 1;
     }
 
+    // ── the content scrim, GPU against the CPU reference ──
+    // glass.legible_scrim / gp.legible_scrim: the shadow kernel with its mask
+    // off. Over white: full strength over the box, zero past its reach.
+    let sc_gpu: hdr.Fb = hdr.fb_new(w, h);
+    let sc_cpu: hdr.Fb = hdr.fb_new(w, h);
+    hdr.fb_clear(&sc_gpu, 1.0, 1.0, 1.0);
+    hdr.fb_clear(&sc_cpu, 1.0, 1.0, 1.0);
+    let scrc: i32 = gp.scrim_probe(&gpu, &sc_gpu, 100.0, 120.0, 180.0, 24.0, 12.0, 14.0, 0.40);
+    glass.legible_scrim(&sc_cpu, 100.0, 120.0, 180.0, 24.0, 12.0, 14.0, 0.40);
+    let scworst: f64 = 0.0;
+    let qy: i32 = 0;
+    while (qy < h) {
+        let qx: i32 = 0;
+        while (qx < w) {
+            let d: f64 = m.abs_d(hdr.fb_get(&sc_cpu, qx, qy).x - hdr.fb_get(&sc_gpu, qx, qy).x);
+            if (d > scworst) { scworst = d; }
+            qx = qx + 1;
+        }
+        qy = qy + 1;
+    }
+    let sc_mid: f64 = hdr.fb_get(&sc_cpu, 190, 132).x;
+    let sc_far: f64 = hdr.fb_get(&sc_cpu, 190, 132 + 12 + 30).x;
+    _zag_print("scrim_gpu="); print_i32(scrc);
+    _zag_print(" scrim_worst="); _zag_print(_zag_i64_to_str((scworst * 10000.0) as i64));
+    _zag_print(" scrim_mid="); _zag_print(_zag_i64_to_str((sc_mid * 1000.0) as i64));
+    _zag_print(" scrim_far="); _zag_println(_zag_i64_to_str((sc_far * 1000.0) as i64));
+    if (scrc == 0) { _zag_println("  FAIL: the GPU scrim did not run"); fails = fails + 1; }
+    if (scworst > 0.01) { _zag_println("  FAIL: the GPU scrim differs from the CPU scrim"); fails = fails + 1; }
+    if (m.abs_d(sc_mid - 0.60) > 0.01) { _zag_println("  FAIL: scrim not at full strength over its box"); fails = fails + 1; }
+    if (sc_far < 0.9999) { _zag_println("  FAIL: scrim reaches past its feather"); fails = fails + 1; }
+    hdr.fb_free(&sc_gpu);
+    hdr.fb_free(&sc_cpu);
+
     // ── the frame encode, GPU against the CPU table ──
     // The encode is the last per-pixel pass of a frame; it must be byte-for-byte
     // the same picture as `hdr.fb_to_rgb8_lut`, including where the tone map
