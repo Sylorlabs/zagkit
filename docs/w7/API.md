@@ -328,3 +328,10 @@ fn chat(ui: @borrows_mut *zk.Ui, s: Chat) Chat {
 3. **Koryphaios during migration.** Must the kit app keep shipping through Phase 3 (screen-by-screen ports, kit frozen but alive)? Or can it pause and be ported in one go (faster, no dual maintenance)?
 4. **znc fixes.** Fix (or file) the two compiler holes: enum and struct types are not checked on call arguments, and struct field defaults are ignored. With them fixed, the token API is fully compile-checked; without them, the lint is load-bearing.
 5. **Lint language.** Is a Python dev tool acceptable (the UI stays pure Zag), or must `zagkit_lint` be Zag as well?
+
+## Decisions taken (user, 2026-12-04)
+- **Density:** per device. `zk.ui_new(Device.desktop)` uses desktop metrics (36 pt controls, 28 pt minimum target, web-like); `.phone` and `.tablet` use touch metrics (44 pt).
+- **Default look:** liquid glass. Clear refractive glass over a colourful backdrop, Inter, system blue. The kit's graphite theme stays available as a theme.
+- **Koryphaios:** keeps shipping. `kit/` freezes, and Koryphaios moves to `zk` screen by screen.
+- **znc bugs** (struct field defaults ignored; enum/struct call arguments not type-checked): fix them in zag-poc with regression tests. The lint stays as the safety net until that lands.
+- **Lint language:** Zag (pure-Zag goal). `tools/zagkit_lint.py` is the prototype to port.
