@@ -1,0 +1,167 @@
+// zk/host.zag — the offline host for zk: a frame in, a PNG out.
+//
+// The same GPU frame path demo/app.zag drives: the static layer (the
+// wallpaper) is recorded and baked on the GPU once per theme, each frame
+// starts from a GPU copy of it, the components record their draws, and the
+// GPU resolves the list, encodes RGB8 and the PNG. With no GPU (or no atlas
+// upload) the same draws are rasterized on the CPU instead. The RGB8 frame
+// stays in `buf` so the audit can sample real composited pixels (contrast).
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/png.zag") as png
+@import("../render/gpu.zag") as gp
+@import("../render/cmds.zag") as cmds
+@import("../render/png_gpu.zag") as gpng
+@import("../ui/type.zag") as tp
+@import("../core/alloc.zag") as al
+@import("art.zag") as art
+
+@resource
+pub struct Host {
+    buf: @owned(_zag_free) *u8,     // the encoded RGB8 frame (audit samples it)
+    gpu: gp.Gpu,
+    fb: hdr.Fb,
+    bg: hdr.Fb,
+    png: gpng.PngGpu,
+    pw: i32,
+    ph: i32,
+    scale: f64,
+    live: i32,        // 0: headless (layout and input only, nothing drawn)
+    gpu_frame: i32,
+    atlases: i32,
+    baked: i32,       // GPU static layer baked at baked_t
+    baked_t: f64,
+    cpu_baked: i32,   // CPU static layer baked at cpu_t
+    cpu_t: f64,
+    on_gpu: i32,      // this frame is recording for the GPU
+    wall: i32,        // wallpaper: 0 aurora, 1 none (flat)
+    frames: i32,
+    cpu_frames: i32,
+}
+
+pub fn host_new(w_pt: i32, h_pt: i32, scale: f64, live: i32) Host {
+    let wp: i32 = w_pt;
+    let hp: i32 = h_pt;
+    if (live == 0) { wp = 1; hp = 1; }
+    let pw: i32 = hdr.fb_px(wp, scale);
+    let ph: i32 = hdr.fb_px(hp, scale);
+    // Staging for the largest glass surface's backdrop (a panel plus its blur
+    // and refraction reach) and its own box; the frame for the shadow box.
+    let bgp: i32 = hdr.fb_px(800, scale) * hdr.fb_px(800, scale);
+    let outp: i32 = hdr.fb_px(680, scale) * hdr.fb_px(600, scale);
+    if (live == 0) { bgp = 1; outp = 1; }
+    let g: gp.Gpu = gp.open(gp.backend_metal(), bgp, outp, pw * ph, pw * ph);
+    let gf: i32 = 0;
+    if (live != 0) { gf = gp.fbg_begin(&g, pw, ph); }
+    let pg: gpng.PngGpu = gpng.png_gpu_new(g.dev.dev, g.dev.queue, pw, ph);
+    return Host{
+        .buf = _zag_malloc(al.round8(pw * ph * 3)) as *u8,
+        .gpu = g,
+        .fb = hdr.fb_new_scaled(wp, hp, scale),
+        .bg = hdr.fb_new_scaled(wp, hp, scale),
+        .png = pg,
+        .pw = pw, .ph = ph, .scale = scale, .live = live,
+        .gpu_frame = gf, .atlases = 0, .baked = 0, .baked_t = 0.0 - 1.0,
+        .cpu_baked = 0, .cpu_t = 0.0 - 1.0, .on_gpu = 0, .wall = 0,
+        .frames = 0, .cpu_frames = 0,
+    };
+}
+
+pub fn host_free(h: @consumes *Host) void {
+    gpng.png_gpu_free(&h.*.png);
+    hdr.fb_free(&h.*.fb);
+    hdr.fb_free(&h.*.bg);
+    gp.close(&h.*.gpu);
+    _zag_free(h.*.buf as *i8);
+}
+
+
+// Upload the type atlases (once). 1 = the GPU path is usable.
+pub fn host_upload(h: @borrows_mut *Host, ty: @borrows *tp.Type) i32 {
+    if (h.*.live == 0 || h.*.gpu_frame == 0) { return 0; }
+    h.*.atlases = tp.type_upload(&h.*.gpu, ty);
+    return h.*.atlases;
+}
+
+fn paint_static(fb: @borrows_mut *hdr.Fb, wall: i32, t: f64) void {
+    if (wall == 0) {
+        art.aurora(fb, t);
+    } else {
+        art.flat(fb, t);
+    }
+}
+
+// Start a frame at theme `t`: re-bake the static layer if the theme moved,
+// then start recording (GPU) or copy the static layer (CPU).
+pub fn host_begin(h: @borrows_mut *Host, t: f64) void {
+    if (h.*.live == 0) { return; }
+    h.*.on_gpu = 0;
+    if (h.*.gpu_frame == 1 && h.*.atlases == 1) {
+        if (h.*.baked == 0 || h.*.baked_t != t) {
+            cmds.reset(&h.*.bg);
+            cmds.glyph_reset(&h.*.bg);
+            hdr.fb_set_record(&h.*.bg, 1);
+            paint_static(&h.*.bg, h.*.wall, t);
+            hdr.fb_set_record(&h.*.bg, 0);
+            if (gp.fbg_bake(&h.*.gpu, &h.*.bg) == 0) { h.*.atlases = 0; }
+            h.*.baked = 1;
+            h.*.baked_t = t;
+        }
+    }
+    if (h.*.gpu_frame == 1 && h.*.atlases == 1) {
+        cmds.reset(&h.*.fb);
+        cmds.glyph_reset(&h.*.fb);
+        cmds.copy_bg(&h.*.fb);
+        hdr.fb_set_record(&h.*.fb, 1);
+        h.*.on_gpu = 1;
+        return;
+    }
+    if (h.*.cpu_baked == 0 || h.*.cpu_t != t) {
+        paint_static(&h.*.bg, h.*.wall, t);
+        h.*.cpu_baked = 1;
+        h.*.cpu_t = t;
+    }
+    hdr.fb_copy(&h.*.fb, &h.*.bg);
+}
+
+// Finish the frame: resolve and encode into `buf`. Returns 1 on the GPU.
+pub fn host_end(h: @borrows_mut *Host) i32 {
+    if (h.*.live == 0) { return 0; }
+    h.*.frames = h.*.frames + 1;
+    if (h.*.on_gpu == 1) {
+        hdr.fb_set_record(&h.*.fb, 0);
+        let n: i32 = gp.fbg_resolve_encode(&h.*.gpu, &h.*.fb, h.*.buf);
+        if (n > 0) { return 1; }
+    }
+    h.*.cpu_frames = h.*.cpu_frames + 1;
+    let ok: i32 = gp.encode_frame(&h.*.gpu, &h.*.fb, h.*.buf);
+    if (ok == 0) { hdr.fb_to_rgb8(&h.*.fb, h.*.buf); }
+    return 0;
+}
+
+// Write the encoded frame. 0 = written.
+pub fn host_write(h: @borrows_mut *Host, path: @borrows []u8) i32 {
+    if (h.*.live == 0) { return 0; }
+    let wrote: i32 = 0 - 1;
+    if (gpng.png_gpu_ok(&h.*.png)) { wrote = gpng.png_gpu_write(&h.*.png, path, h.*.buf); }
+    if (wrote != 0) { wrote = png.write_rgb8(path, h.*.pw, h.*.ph, h.*.buf); }
+    return wrote;
+}
+
+// Linear-light luminance of the encoded pixel at (px, py), 0..1.
+pub fn lum_at(h: @borrows *Host, px: i32, py: i32) f64 {
+    if (px < 0 || py < 0 || px >= h.*.pw || py >= h.*.ph) { return 0.0; }
+    let o: i32 = (py * h.*.pw + px) * 3;
+    let r: f64 = dec((h.*.buf[o] as f64) / 255.0);
+    let g: f64 = dec((h.*.buf[o + 1] as f64) / 255.0);
+    let b: f64 = dec((h.*.buf[o + 2] as f64) / 255.0);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+// The sRGB transfer function, inverted (WCAG's relative luminance).
+fn dec(c: f64) f64 {
+    if (c <= 0.04045) { return c / 12.92; }
+    return m.pow_d((c + 0.055) / 1.055, 2.4);
+}

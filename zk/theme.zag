@@ -1,0 +1,170 @@
+// zk/theme.zag — colour roles, type roles and the liquid-glass look for zk.
+//
+// The one place a colour, an alpha or a type size is chosen for zk. Apps name
+// roles (zk.Role.text_secondary, zk.Type.footnote); this resolves them per
+// theme (0 dark .. 1 light) and per surface (on glass or on the screen).
+//
+// The glass palette is the Control Centre's panel palette (demo/centre.zag
+// pal_panel): the dark text tiers pulled up so secondary text clears 4.5:1 on
+// clear glass. It is duplicated here until the Control Centre itself moves to
+// zk (phase 2), at which point centre.zag's copy goes.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../ui/anim.zag") as anim
+@import("../ui/kit.zag") as kit
+@import("../ui/type.zag") as tp
+@import("../render/hdr.zag") as hdr
+@import("../render/text.zag") as tx
+
+pub fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+pub fn srgb(r: f64, g: f64, b: f64) m.V3 { return m.v3(lin(r), lin(g), lin(b)); }
+
+// ── palettes ───────────────────────────────────────────────────────────────
+
+// Text crossing points (demo/centre.zag C_WINDOW / C_PANEL).
+fn C_SCREEN() f64 { return 0.365; }
+fn C_GLASS() f64 { return 0.28; }
+
+pub fn screen_pal(t: f64) kit.Pal { return kit.palette_mix_c(t, C_SCREEN()); }
+
+pub fn glass_pal(t: f64) kit.Pal {
+    let pp: kit.Pal = kit.palette_mix_c(t, C_GLASS());
+    pp.dim = anim.mix_oklab(pp.dim, pp.text, 0.75 * (1.0 - pp.tk));
+    return pp;
+}
+
+// The frost's own orchid: what translucent chrome (platters, off tracks) is
+// made of on dark glass, so it lifts the glass without greying it.
+pub fn panel_wash() m.V3 { return srgb(0.93, 0.77, 0.98); }
+pub fn PANEL_WASH_A() f64 { return 0.085; }
+// The label on the segmented control's light chip: a deep indigo ink.
+pub fn seg_ink() m.V3 { return srgb(0.13, 0.11, 0.20); }
+
+// Controls' palette: translucent chrome in the frost's colour on dark glass.
+pub fn control_pal(p: kit.Pal, on_glass: bool) kit.Pal {
+    let cp: kit.Pal = p;
+    if (on_glass) {
+        cp.ink = anim.mix_oklab(panel_wash(), p.ink, p.lt);
+        cp.ink_a = m.mix_d(1.15, p.ink_a, p.lt);
+    }
+    return cp;
+}
+
+// A colour at OKLab lightness `l`, chroma scaled by `cs` (hue kept).
+pub fn tone_l(c: m.V3, l: f64, cs: f64) m.V3 {
+    let o: m.V3 = anim.to_oklab(c);
+    return anim.from_oklab(m.v3(l, o.y * cs, o.z * cs));
+}
+
+// ── colour roles ───────────────────────────────────────────────────────────
+// Codes match zk.Role's order: text, text_secondary, text_tertiary,
+// text_on_accent, accent, success, warning, danger, separator, fill,
+// surface_sunken.
+
+pub fn R_TEXT() i64 { return 0; }
+pub fn R_SECONDARY() i64 { return 1; }
+pub fn R_TERTIARY() i64 { return 2; }
+pub fn R_ON_ACCENT() i64 { return 3; }
+pub fn R_ACCENT() i64 { return 4; }
+pub fn R_SUCCESS() i64 { return 5; }
+pub fn R_WARNING() i64 { return 6; }
+pub fn R_DANGER() i64 { return 7; }
+pub fn R_SEPARATOR() i64 { return 8; }
+pub fn R_FILL() i64 { return 9; }
+pub fn R_SUNKEN() i64 { return 10; }
+
+pub fn role_col(p: kit.Pal, r: i64) m.V3 {
+    if (r == R_TEXT()) { return p.text; }
+    if (r == R_SECONDARY()) { return p.dim; }
+    if (r == R_TERTIARY()) { return p.dim; }
+    if (r == R_ON_ACCENT()) { return p.white; }
+    if (r == R_ACCENT()) { return p.accent; }
+    if (r == R_SUCCESS()) { return tone_l(srgb(0.14, 0.70, 0.36), 0.50 + 0.12 * (1.0 - p.lt), 0.88); }
+    if (r == R_WARNING()) { return p.warn; }
+    if (r == R_DANGER()) { return p.danger; }
+    return p.ink;
+}
+
+pub fn role_a(p: kit.Pal, r: i64) f64 {
+    if (r == R_TEXT()) { return 0.96; }
+    if (r == R_SECONDARY()) { return kit.ta(&p, 0.80); }
+    if (r == R_TERTIARY()) { return kit.ta(&p, 0.62); }
+    if (r == R_SEPARATOR()) { return kit.ia(&p, 0.12); }
+    if (r == R_FILL()) { return (0.16 + 0.06 * p.lt) * p.ink_a; }
+    if (r == R_SUNKEN()) { return kit.ia(&p, 0.085); }
+    return 1.0;
+}
+
+// Large text (>= 18 pt, or bold >= 14 pt) needs 3:1, everything else 4.5:1.
+pub fn needs_contrast(type_code: i64) f64 {
+    if (type_code == T_TITLE()) { return 3.0; }
+    return 4.5;
+}
+
+// ── type roles ─────────────────────────────────────────────────────────────
+// Codes match zk.Type's order. Line heights sit on the 4 pt grid.
+
+pub fn T_TITLE() i64 { return 0; }        // 26/32 SemiBold
+pub fn T_HEADLINE() i64 { return 1; }     // 17/24 SemiBold
+pub fn T_BODY() i64 { return 2; }         // 15/20 Regular
+pub fn T_BODY_STRONG() i64 { return 3; }  // 15/20 Medium
+pub fn T_LABEL() i64 { return 4; }        // 13/16 SemiBold (section labels)
+pub fn T_FOOTNOTE() i64 { return 5; }     // 13/16 Regular
+pub fn T_CAPTION() i64 { return 6; }      // 12/16 Regular
+
+pub fn type_size(t: i64) f64 {
+    if (t == T_TITLE()) { return 26.0; }
+    if (t == T_HEADLINE()) { return 17.0; }
+    if (t == T_LABEL() || t == T_FOOTNOTE()) { return 13.0; }
+    if (t == T_CAPTION()) { return 12.0; }
+    return 15.0;
+}
+
+pub fn type_lh(t: i64) f64 {
+    if (t == T_TITLE()) { return 32.0; }
+    if (t == T_HEADLINE()) { return 24.0; }
+    if (t == T_BODY() || t == T_BODY_STRONG()) { return 20.0; }
+    return 16.0;
+}
+
+// Inter's cap height (1490 / 2048 em). Labels are centred on their cap
+// height, in the component, never with a per-font constant at a call site
+// (AUDIT C15).
+pub fn cap_h(t: i64) f64 { return type_size(t) * 0.7275; }
+
+// The baseline that centres a role's caps in a box [y, y + h].
+pub fn baseline(t: i64, y: f64, h: f64) f64 { return y + h * 0.5 + cap_h(t) * 0.5; }
+
+// The secondary roles a component uses by default for a type role.
+pub fn default_role(t: i64) i64 {
+    if (t == T_LABEL() || t == T_FOOTNOTE() || t == T_CAPTION()) { return R_SECONDARY(); }
+    return R_TEXT();
+}
+
+pub fn width(ty: @borrows *tp.Type, t: i64, s: @borrows []u8) f64 {
+    if (t == T_TITLE()) { return tx.width(&ty.*.title, s); }
+    if (t == T_HEADLINE()) { return tx.width(&ty.*.head, s); }
+    if (t == T_BODY_STRONG()) { return tx.width(&ty.*.body_med, s); }
+    if (t == T_LABEL()) { return tx.width(&ty.*.label, s); }
+    if (t == T_FOOTNOTE()) { return tx.width(&ty.*.caption, s); }
+    if (t == T_CAPTION()) { return tx.width(&ty.*.small, s); }
+    return tx.width(&ty.*.body, s);
+}
+
+pub fn draw(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: f64, y: f64,
+            s: @borrows []u8, c: m.V3, a: f64) void {
+    if (t == T_TITLE()) { let _a: f64 = tx.draw(fb, &ty.*.title, x, y, s, c, a); return; }
+    if (t == T_HEADLINE()) { let _b: f64 = tx.draw(fb, &ty.*.head, x, y, s, c, a); return; }
+    if (t == T_BODY_STRONG()) { let _c: f64 = tx.draw(fb, &ty.*.body_med, x, y, s, c, a); return; }
+    if (t == T_LABEL()) { let _d: f64 = tx.draw(fb, &ty.*.label, x, y, s, c, a); return; }
+    if (t == T_FOOTNOTE()) { let _e: f64 = tx.draw(fb, &ty.*.caption, x, y, s, c, a); return; }
+    if (t == T_CAPTION()) { let _f: f64 = tx.draw(fb, &ty.*.small, x, y, s, c, a); return; }
+    let _g: f64 = tx.draw(fb, &ty.*.body, x, y, s, c, a);
+}
+
+pub fn draw_clipped(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: f64, y: f64,
+                    s: @borrows []u8, c: m.V3, a: f64, x0: f64, y0: f64, x1: f64, y1: f64) void {
+    if (t == T_BODY_STRONG()) { let _c: f64 = tx.draw_clipped(fb, &ty.*.body_med, x, y, s, c, a, x0, y0, x1, y1); return; }
+    let _g: f64 = tx.draw_clipped(fb, &ty.*.body, x, y, s, c, a, x0, y0, x1, y1);
+}

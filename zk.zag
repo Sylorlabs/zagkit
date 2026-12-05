@@ -1,0 +1,957 @@
+// zk.zag — ZagKit's public API. The only import an app needs:
+//
+//     @import("zagkit/zk.zag") as zk        // (from inside this repo: "../zk.zag")
+//
+// Declare, then lay out, then draw (docs/w7/API.md D2). Each frame the app
+// calls open ... close in order; zk measures, arranges, snaps to device
+// pixels, audits and draws at the end of the frame. There is no coordinate
+// and no numeric size anywhere in this API: gaps, padding, sizes, radii, type
+// and colour are enum tokens, and components own their anatomy.
+//
+//     fn view(ui: @borrows_mut *zk.Ui, s: State) State {
+//         let n: State = s;
+//         zk.screen(ui);
+//             n.night = zk.toggle(ui, "Night Shift", n.night);
+//         zk.close(ui);
+//         return n;
+//     }
+//     fn main() i32 {
+//         let ui: zk.Ui = zk.ui_new(zk.Device.desktop);
+//         let s: State = State{ .night = false };
+//         while (zk.frame(&ui)) { s = view(&ui, s); }
+//         zk.ui_free(&ui);
+//         return 0;
+//     }
+//
+// Phase 1 (docs/w7/PROGRESS.md): tokens, stacks, the Display panel's
+// components, the runtime audit and the offline host (one PNG per run:
+// `app [out.png] [dark|light] [scale]`). The cheatsheet is
+// docs/w7/CHEATSHEET.md.
+
+@import("std:rt")
+@import("core/math.zag") as m
+@import("ui/stack.zag") as stk
+@import("ui/type.zag") as tp
+@import("ui/kit.zag") as kit
+@import("ui/icons.zag") as icons
+@import("render/hdr.zag") as hdr
+@import("zk/state.zag") as state
+@import("zk/rec.zag") as rec
+@import("zk/theme.zag") as th
+@import("zk/paint.zag") as pt
+@import("zk/host.zag") as hst
+@import("zk/audit.zag") as aud
+
+// ══ tokens ═══════════════════════════════════════════════════════════════
+
+// Which metrics: desktop pointer (36 pt controls, 28 pt minimum target) or
+// touch (44 pt controls and targets).
+pub enum Device { desktop, tablet, phone }
+
+// Spacing (gap, padding), Tailwind numbering: sp4 = 16 pt = `gap-4`.
+pub enum Space { none, sp1, sp2, sp3, sp4, sp5, sp6, sp8, sp10, sp12, sp16 }
+
+// Fixed sizes. `auto` = not fixed (hug). Semantic: panel 352, sidebar 280,
+// sheet 540, readable 680.
+pub enum Dim { auto, d16, d20, d24, d28, d32, d36, d40, d44, d48, d56, d64, d88, d120, d240, d320,
+               panel, sidebar, sheet, readable }
+
+// Corner radii. `auto` = the component's own (concentric by construction).
+pub enum Radius { auto, none, sm, md, lg, xl, xxl, full }
+
+// Text roles (Inter; line heights on the 4 pt grid).
+pub enum Type { title, headline, body, body_strong, label, footnote, caption }
+
+// Colour roles. Light and dark resolve automatically.
+pub enum Role { text, text_secondary, text_tertiary, text_on_accent, accent, success, warning,
+                danger, separator, fill, surface_sunken }
+
+pub enum Elev { flat, raised, floating, overlay }
+pub enum Motion { snappy, smooth, bouncy, gentle }
+pub enum Glass { regular, clear, thick }
+pub enum Btn { primary, secondary, plain }
+pub enum Align { stretch, start, center, end }
+pub enum Justify { start, center, end, between }
+pub enum Appearance { light, dark, auto }
+pub enum Icon { sun_lo, sun_hi, speaker, speaker_hi, moon, tone, check, play, pause, back, forward,
+                display, headphones, keyboard, trackpad }
+
+pub fn space_pt(s: Space) f64 {
+    switch (s) {
+        .none => { return 0.0; }
+        .sp1 => { return 4.0; }
+        .sp2 => { return 8.0; }
+        .sp3 => { return 12.0; }
+        .sp4 => { return 16.0; }
+        .sp5 => { return 20.0; }
+        .sp6 => { return 24.0; }
+        .sp8 => { return 32.0; }
+        .sp10 => { return 40.0; }
+        .sp12 => { return 48.0; }
+        .sp16 => { return 64.0; }
+    }
+    return 0.0;
+}
+
+pub fn dim_pt(d: Dim) f64 {
+    switch (d) {
+        .auto => { return 0.0; }
+        .d16 => { return 16.0; }
+        .d20 => { return 20.0; }
+        .d24 => { return 24.0; }
+        .d28 => { return 28.0; }
+        .d32 => { return 32.0; }
+        .d36 => { return 36.0; }
+        .d40 => { return 40.0; }
+        .d44 => { return 44.0; }
+        .d48 => { return 48.0; }
+        .d56 => { return 56.0; }
+        .d64 => { return 64.0; }
+        .d88 => { return 88.0; }
+        .d120 => { return 120.0; }
+        .d240 => { return 240.0; }
+        .d320 => { return 320.0; }
+        .panel => { return 352.0; }
+        .sidebar => { return 280.0; }
+        .sheet => { return 540.0; }
+        .readable => { return 680.0; }
+    }
+    return 0.0;
+}
+
+// 0 = the component's own radius; `full` = a capsule.
+pub fn radius_pt(r: Radius) f64 {
+    switch (r) {
+        .auto => { return 0.0; }
+        .none => { return 0.01; }
+        .sm => { return 6.0; }
+        .md => { return 10.0; }
+        .lg => { return 14.0; }
+        .xl => { return 20.0; }
+        .xxl => { return 28.0; }
+        .full => { return 10000.0; }
+    }
+    return 0.0;
+}
+
+fn type_code(t: Type) i64 {
+    switch (t) {
+        .title => { return th.T_TITLE(); }
+        .headline => { return th.T_HEADLINE(); }
+        .body => { return th.T_BODY(); }
+        .body_strong => { return th.T_BODY_STRONG(); }
+        .label => { return th.T_LABEL(); }
+        .footnote => { return th.T_FOOTNOTE(); }
+        .caption => { return th.T_CAPTION(); }
+    }
+    return th.T_BODY();
+}
+
+fn role_code(r: Role) i64 {
+    switch (r) {
+        .text => { return th.R_TEXT(); }
+        .text_secondary => { return th.R_SECONDARY(); }
+        .text_tertiary => { return th.R_TERTIARY(); }
+        .text_on_accent => { return th.R_ON_ACCENT(); }
+        .accent => { return th.R_ACCENT(); }
+        .success => { return th.R_SUCCESS(); }
+        .warning => { return th.R_WARNING(); }
+        .danger => { return th.R_DANGER(); }
+        .separator => { return th.R_SEPARATOR(); }
+        .fill => { return th.R_FILL(); }
+        .surface_sunken => { return th.R_SUNKEN(); }
+    }
+    return th.R_TEXT();
+}
+
+fn icon_id(i: Icon) i32 {
+    switch (i) {
+        .sun_lo => { return icons.I_SUN_LO(); }
+        .sun_hi => { return icons.I_SUN_HI(); }
+        .speaker => { return icons.I_SPK(); }
+        .speaker_hi => { return icons.I_SPK_HI(); }
+        .moon => { return icons.I_MOON(); }
+        .tone => { return icons.I_TONE(); }
+        .check => { return icons.I_CHECK(); }
+        .play => { return icons.I_PLAY(); }
+        .pause => { return icons.I_PAUSE(); }
+        .back => { return icons.I_BACK(); }
+        .forward => { return icons.I_FWD(); }
+        .display => { return icons.I_DISPLAY(); }
+        .headphones => { return icons.I_HEADPHONES(); }
+        .keyboard => { return icons.I_KEYBOARD(); }
+        .trackpad => { return icons.I_TRACKPAD(); }
+    }
+    return icons.I_CHECK();
+}
+
+// Spring presets: (stiffness, damping). Damping ratio = d / (2 sqrt(k)).
+fn motion_k(mo: Motion) f64 {
+    switch (mo) {
+        .snappy => { return 520.0; }
+        .smooth => { return 240.0; }
+        .bouncy => { return 260.0; }
+        .gentle => { return 90.0; }
+    }
+    return 240.0;
+}
+
+fn motion_d(mo: Motion) f64 {
+    switch (mo) {
+        .snappy => { return 30.0; }
+        .smooth => { return 26.0; }
+        .bouncy => { return 20.0; }
+        .gentle => { return 19.0; }
+    }
+    return 26.0;
+}
+
+// The appearance at a segmented index ("Light|Dark|Auto").
+pub fn appearance_at(i: i32) Appearance {
+    if (i == 0) { return Appearance.light; }
+    if (i == 2) { return Appearance.auto; }
+    return Appearance.dark;
+}
+
+// ══ the Ui ═══════════════════════════════════════════════════════════════
+
+fn NODE_CAP() i32 { return 512; }
+fn SEEN_CAP() i32 { return 128; }
+
+@resource
+pub struct Ui {
+    scratch: @owned(_zag_free) *u8,  // number formatting (64 bytes)
+    printed: @owned(_zag_free) *i64, // audit messages already printed (hashes)
+    st: stk.Stack,
+    rc: rec.Recs,
+    io: state.State,
+    ty: tp.Type,
+    hs: hst.Host,
+    device: i32,       // 0 desktop, 1 tablet, 2 phone
+    scale: f64,
+    w_pt: f64,
+    h_pt: f64,
+    theme: f64,        // 0 dark .. 1 light
+    forced: i32,       // -1 none, else the host's --appearance (0 dark, 1 light)
+    glass_open: i32,
+    key: i64,
+    keyed: i32,
+    top_kids: i64,
+    started: i32,
+    settled: i32,
+    frames_want: i32,
+    frames_done: i32,
+    out_arg: i32,      // argv index of the output path (0 = default)
+    extra_close: i32,
+    unclosed: i32,
+    anim_ord: i64,
+    nprinted: i32,
+    problems: i32,     // audit problems found in the last settled frame
+    ptr_x: f64,        // the pointer the next frame sees
+    ptr_y: f64,
+    ptr_down: i32,
+}
+
+fn canvas_w(d: i32) f64 {
+    if (d == 2) { return 390.0; }
+    if (d == 1) { return 820.0; }
+    return 1100.0;
+}
+
+fn canvas_h(d: i32) f64 {
+    if (d == 2) { return 844.0; }
+    if (d == 1) { return 1180.0; }
+    return 720.0;
+}
+
+fn device_code(d: Device) i32 {
+    switch (d) {
+        .desktop => { return 0; }
+        .tablet => { return 1; }
+        .phone => { return 2; }
+    }
+    return 0;
+}
+
+fn make(dev: i32, live: i32, scale: f64, forced: i32, out_arg: i32) Ui {
+    let sc: f64 = scale;
+    let printed: *i64 = _zag_malloc(SEEN_CAP() * 8) as *i64;
+    return Ui{
+        .scratch = _zag_malloc(64) as *u8,
+        .printed = printed,
+        .st = stk.stack_new(NODE_CAP()),
+        .rc = rec.recs_new(NODE_CAP()),
+        .io = state.state_new(),
+        .ty = tp.type_new(sc),
+        .hs = hst.host_new(canvas_w(dev) as i32, canvas_h(dev) as i32, sc, live),
+        .device = dev, .scale = sc, .w_pt = canvas_w(dev), .h_pt = canvas_h(dev),
+        .theme = 0.0, .forced = forced, .glass_open = 0, .key = 0, .keyed = 0, .top_kids = 0,
+        .started = 0, .settled = 0, .frames_want = 1, .frames_done = 0, .out_arg = out_arg,
+        .extra_close = 0, .unclosed = 0, .anim_ord = 0, .nprinted = 0, .problems = 0,
+        .ptr_x = 0.0 - 1000.0, .ptr_y = 0.0 - 1000.0, .ptr_down = 0,
+    };
+}
+
+// A Ui on the offline host: `app [out.png] [dark|light] [scale]` writes one
+// PNG of the first frame (springs settled) and prints the audit.
+pub fn ui_new(d: Device) Ui {
+    let forced: i32 = 0 - 1;
+    let out_arg: i32 = 0;
+    let scale: f64 = 2.0;
+    if (_zag_argc() > 1) { out_arg = 1; }
+    if (_zag_argc() > 2) {
+        if (_zag_strcmp(_zag_arg(2), "light")) { forced = 1; }
+        if (_zag_strcmp(_zag_arg(2), "dark")) { forced = 0; }
+    }
+    if (_zag_argc() > 3) {
+        let s: i64 = _zag_str_to_i64(_zag_arg(3));
+        if (s >= 1 && s <= 4) { scale = s as f64; }
+    }
+    let u: Ui = make(device_code(d), 1, scale, forced, out_arg);
+    let _ok: i32 = hst.host_upload(&u.hs, &u.ty);
+    return u;
+}
+
+// A Ui with no window and no drawing: layout, input and the structural audit
+// only. For tests (zk.settle, zk.frame_of, zk.test_pointer).
+pub fn ui_new_headless(d: Device) Ui {
+    return make(device_code(d), 0, 2.0, 0 - 1, 0);
+}
+
+pub fn ui_free(ui: @consumes *Ui) void {
+    _zag_free(ui.*.scratch as *i8);
+    _zag_free(ui.*.printed as *i8);
+    stk.stack_free(&ui.*.st);
+    rec.recs_free(&ui.*.rc);
+    state.state_free(&ui.*.io);
+    tp.type_free(&ui.*.ty);
+    hst.host_free(&ui.*.hs);
+}
+
+// ── frame lifecycle ────────────────────────────────────────────────────────
+
+fn begin_frame(ui: @borrows_mut *Ui) void {
+    state.begin(&ui.*.io, ui.*.ptr_x, ui.*.ptr_y, ui.*.ptr_down, 0.0333);
+    stk.begin(&ui.*.st, ui.*.w_pt, ui.*.h_pt);
+    rec.reset(&ui.*.rc);
+    ui.*.glass_open = 0;
+    ui.*.keyed = 0;
+    ui.*.top_kids = 0;
+    ui.*.anim_ord = 0;
+    ui.*.extra_close = 0;
+    ui.*.unclosed = 0;
+    ui.*.settled = 0;
+}
+
+// Present the previous frame (lay out, audit, draw, write) and begin the next
+// declaration. Returns false when the host is done (a still: after one frame).
+pub fn frame(ui: @borrows_mut *Ui) bool {
+    if (ui.*.started != 0) {
+        settle(ui);
+        ui.*.frames_done = ui.*.frames_done + 1;
+        if (ui.*.hs.live != 0 && ui.*.frames_done >= ui.*.frames_want) { return false; }
+    }
+    begin_frame(ui);
+    ui.*.started = 1;
+    return true;
+}
+
+// Finish the current declaration: close what was left open (the audit names
+// it), lay out, snap to device pixels, register hit rects, audit and (with a
+// host) draw and write the frame. Idempotent within a frame.
+pub fn settle(ui: @borrows_mut *Ui) void {
+    if (ui.*.settled != 0) { return; }
+    ui.*.settled = 1;
+    let open: i32 = stk.depth(&ui.*.st);
+    ui.*.unclosed = open;
+    let innermost: i32 = stk.open_id(&ui.*.st);
+    while (stk.depth(&ui.*.st) > 0) { stk.close(&ui.*.st); }
+    let _bad: i32 = stk.layout(&ui.*.st);
+    stk.snap(&ui.*.st, ui.*.scale);
+    register_rects(ui);
+    let mt: f64 = min_target(ui);
+    let found: i32 = aud.structural(&ui.*.st, &ui.*.rc, &ui.*.ty, ui.*.scale, mt,
+                                    ui.*.unclosed, innermost, ui.*.extra_close,
+                                    ui.*.printed, &ui.*.nprinted, SEEN_CAP());
+    if (ui.*.hs.live != 0) {
+        hst.host_begin(&ui.*.hs, ui.*.theme);
+        paint_all(ui);
+        let _g: i32 = hst.host_end(&ui.*.hs);
+        // Legibility without tint: measure every run on the composited frame;
+        // where one falls short, repaint with a tight scrim under just that run.
+        let pass: i32 = 0;
+        while (pass < 3 && aud.contrast(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false) > 0) {
+            hst.host_begin(&ui.*.hs, ui.*.theme);
+            paint_all(ui);
+            let _g2: i32 = hst.host_end(&ui.*.hs);
+            pass = pass + 1;
+        }
+        let verbose: bool = _zag_argc() > 4 && _zag_strcmp(_zag_arg(4), "verbose");
+        found = found + aud.contrast(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), verbose, true);
+        let path: []u8 = "out/zk.png";
+        if (ui.*.out_arg > 0) { path = _zag_arg(ui.*.out_arg); }
+        if (hst.host_write(&ui.*.hs, path) != 0) {
+            _zag_println("zk: PNG write failed (bad path, or no space)");
+        }
+        aud.summary(found, ui.*.hs.on_gpu, ui.*.hs.cpu_frames, path);
+    }
+    ui.*.problems = found;
+}
+
+// Problems the audit found in the last settled frame (0 = clean).
+pub fn audit_count(ui: @borrows *Ui) i32 { return ui.*.problems; }
+
+// The pointer the next frame sees (tests and scripted hosts).
+pub fn test_pointer(ui: @borrows_mut *Ui, x: f64, y: f64, down: bool) void {
+    ui.*.ptr_x = x;
+    ui.*.ptr_y = y;
+    ui.*.ptr_down = 0;
+    if (down) { ui.*.ptr_down = 1; }
+}
+
+pub struct Rect { x: f64, y: f64, w: f64, h: f64, }
+
+// The node just declared (for tests), and a node's frame after zk.settle.
+pub fn last(ui: @borrows *Ui) i32 { return stk.last_id(&ui.*.st); }
+pub fn frame_of(ui: @borrows *Ui, id: i32) Rect {
+    let f: stk.Frame = stk.frame(&ui.*.st, id);
+    return Rect{ .x = f.x, .y = f.y, .w = f.w, .h = f.h };
+}
+
+// Follow the host appearance (`auto` resolves to dark: the demo's evening).
+// A host given --appearance on its command line keeps that one.
+pub fn theme(ui: @borrows_mut *Ui, a: Appearance) void {
+    let t: f64 = 0.0;
+    if (a == Appearance.light) { t = 1.0; }
+    if (ui.*.forced >= 0) { t = ui.*.forced as f64; }
+    ui.*.theme = t;
+}
+
+// ── declaration helpers ────────────────────────────────────────────────────
+
+fn flags_now(ui: @borrows *Ui) i64 {
+    if (ui.*.glass_open > 0) { return rec.F_ON_GLASS(); }
+    return 0;
+}
+
+fn kid_of(ui: @borrows_mut *Ui, parent: i32) i64 {
+    if (parent < 0) {
+        let t: i64 = ui.*.top_kids;
+        ui.*.top_kids = t + 1;
+        return t;
+    }
+    return rec.next_kid(&ui.*.rc, parent);
+}
+
+fn take_key(ui: @borrows_mut *Ui, h: i64) i64 {
+    if (ui.*.keyed == 0) { return h; }
+    ui.*.keyed = 0;
+    return state.mix(h, ui.*.key);
+}
+
+// Open a container of `kind`. axis 0 column, 1 row, 2 layers.
+fn open(ui: @borrows_mut *Ui, axis: i32, gap: f64, pad: f64, kind: i64) i32 {
+    let parent: i32 = stk.open_id(&ui.*.st);
+    let k: i64 = kid_of(ui, parent);
+    let fl: i64 = flags_now(ui);
+    let id: i32 = stk.open_pt(&ui.*.st, axis, gap, pad);
+    rec.init(&ui.*.rc, id, kind, fl);
+    let h: i64 = state.mix(state.mix(rec.ph(&ui.*.rc, parent), k + 1), kind);
+    h = take_key(ui, h);
+    rec.set_ph(&ui.*.rc, id, h);
+    if (kind == rec.K_GLASS()) { ui.*.glass_open = ui.*.glass_open + 1; }
+    return id;
+}
+
+// A leaf of `kind` with an intrinsic size.
+fn leaf(ui: @borrows_mut *Ui, kind: i64, w: f64, h: f64) i32 {
+    let parent: i32 = stk.open_id(&ui.*.st);
+    let _k: i64 = kid_of(ui, parent);
+    let fl: i64 = flags_now(ui);
+    let id: i32 = stk.leaf(&ui.*.st, w, h);
+    rec.init(&ui.*.rc, id, kind, fl);
+    return id;
+}
+
+// A widget's identity: its parent's path, its kind and its label (plus its
+// position when it has no label, plus zk.key). Returns the state slot. The
+// caller passes the node once it is pushed to `bind`.
+fn ident(ui: @borrows_mut *Ui, kind: i64, label: @borrows []u8) i64 {
+    let parent: i32 = stk.open_id(&ui.*.st);
+    let h: i64 = state.mix(rec.ph(&ui.*.rc, parent), kind + 100);
+    h = state.hash_str(h, label);
+    if (label.len == 0) { h = state.mix(h, rec.next_kid(&ui.*.rc, parent) + 1000); }
+    return take_key(ui, h);
+}
+
+fn bind(ui: @borrows_mut *Ui, id: i32, slot: i32, dups_before: i32) void {
+    rec.set_slot(&ui.*.rc, id, slot);
+    if (ui.*.io.dups > dups_before) { rec.add_flag(&ui.*.rc, id, aud.F_DUP()); }
+}
+
+fn ctl_h(ui: @borrows *Ui) f64 {
+    if (ui.*.device == 0) { return 36.0; }
+    return 44.0;
+}
+
+fn min_target(ui: @borrows *Ui) f64 {
+    if (ui.*.device == 0) { return 28.0; }
+    return 44.0;
+}
+
+fn row_h(ui: @borrows *Ui) f64 {
+    if (ui.*.device == 0) { return 44.0; }
+    return 52.0;
+}
+
+// ══ layout ═══════════════════════════════════════════════════════════════
+
+// Column: children top to bottom, `gap` between them, `pad` inside the edge.
+pub fn vstack(ui: @borrows_mut *Ui, gap: Space, pad: Space) void {
+    let _i: i32 = open(ui, 0, space_pt(gap), space_pt(pad), rec.K_STACK());
+}
+
+// Row: children left to right.
+pub fn hstack(ui: @borrows_mut *Ui, gap: Space, pad: Space) void {
+    let _i: i32 = open(ui, 1, space_pt(gap), space_pt(pad), rec.K_STACK());
+}
+
+// Layers: children on top of each other (align = x, justify = y).
+pub fn zstack(ui: @borrows_mut *Ui, pad: Space) void {
+    let _i: i32 = open(ui, 2, 0.0, space_pt(pad), rec.K_STACK());
+}
+
+// The root: a column filling the window's safe area.
+pub fn screen(ui: @borrows_mut *Ui) void {
+    let _i: i32 = open(ui, 0, 0.0, 0.0, rec.K_SCREEN());
+    stk.fill(&ui.*.st);
+}
+
+// Close the innermost open stack (and every component that opens one:
+// glass, section, group).
+pub fn close(ui: @borrows_mut *Ui) void {
+    let o: i32 = stk.open_id(&ui.*.st);
+    if (o < 0) {
+        ui.*.extra_close = ui.*.extra_close + 1;
+        return;
+    }
+    if (rec.kind(&ui.*.rc, o) == rec.K_GLASS()) { ui.*.glass_open = ui.*.glass_open - 1; }
+    stk.close(&ui.*.st);
+}
+
+// Take the free space along the parent's main axis.
+pub fn spacer(ui: @borrows_mut *Ui) void {
+    let parent: i32 = stk.open_id(&ui.*.st);
+    let _k: i64 = kid_of(ui, parent);
+    let fl: i64 = flags_now(ui);
+    let id: i32 = stk.spacer(&ui.*.st);
+    rec.init(&ui.*.rc, id, rec.K_SPACER(), fl);
+}
+
+// Modifiers: act on the node just opened, added or closed.
+pub fn fill_w(ui: @borrows_mut *Ui) void { stk.fill_w(&ui.*.st); }
+pub fn fill_h(ui: @borrows_mut *Ui) void { stk.fill_h(&ui.*.st); }
+pub fn fill(ui: @borrows_mut *Ui) void { stk.fill(&ui.*.st); }
+pub fn fixed(ui: @borrows_mut *Ui, w: Dim, h: Dim) void { stk.fixed_pt(&ui.*.st, dim_pt(w), dim_pt(h)); }
+pub fn pad_xy(ui: @borrows_mut *Ui, x: Space, y: Space) void { stk.pad_pt(&ui.*.st, space_pt(x), space_pt(y)); }
+
+pub fn align(ui: @borrows_mut *Ui, a: Align) void {
+    let c: i32 = 0;
+    if (a == Align.start) { c = 1; }
+    if (a == Align.center) { c = 2; }
+    if (a == Align.end) { c = 3; }
+    stk.align_i(&ui.*.st, c);
+}
+
+pub fn justify(ui: @borrows_mut *Ui, j: Justify) void {
+    let c: i32 = 0;
+    if (j == Justify.center) { c = 1; }
+    if (j == Justify.end) { c = 2; }
+    if (j == Justify.between) { c = 3; }
+    stk.justify_i(&ui.*.st, c);
+}
+
+// Identity inside a loop: call first in the loop body with the item's index.
+pub fn key(ui: @borrows_mut *Ui, i: i32) void {
+    ui.*.key = state.mix(9173, (i as i64) + 1);
+    ui.*.keyed = 1;
+}
+
+// A corner radius for the surface just opened (glass, group).
+pub fn radius(ui: @borrows_mut *Ui, r: Radius) void {
+    let t: i32 = stk.last_id(&ui.*.st);
+    rec.set_lane(&ui.*.rc, t, 1, radius_pt(r));
+}
+
+// An elevation for the surface just opened (its shadow).
+pub fn elevation(ui: @borrows_mut *Ui, e: Elev) void {
+    let t: i32 = stk.last_id(&ui.*.st);
+    let c: f64 = 2.0;
+    if (e == Elev.flat) { c = 0.0; }
+    if (e == Elev.raised) { c = 1.0; }
+    if (e == Elev.overlay) { c = 3.0; }
+    rec.set_lane(&ui.*.rc, t, 2, c);
+}
+
+// A colour role for the text or icon just added.
+pub fn color(ui: @borrows_mut *Ui, r: Role) void {
+    let t: i32 = stk.last_id(&ui.*.st);
+    rec.set_role(&ui.*.rc, t, role_code(r));
+}
+
+// A value that animates to `target` on a spring preset (custom motion only:
+// components animate their own state).
+pub fn animate(ui: @borrows_mut *Ui, target: f64, mo: Motion) f64 {
+    let o: i64 = ui.*.anim_ord;
+    ui.*.anim_ord = o + 1;
+    let s: i32 = state.slot_for(&ui.*.io, state.mix(31337, o + 1));
+    return state.spring(&ui.*.io, s, 0, target, motion_k(mo), motion_d(mo));
+}
+
+// ══ components ═══════════════════════════════════════════════════════════
+
+// Text in a type role. Default colour: Role.text (title, headline, body,
+// body_strong) or Role.text_secondary (label, footnote, caption).
+pub fn text(ui: @borrows_mut *Ui, s: @borrows []u8, t: Type) void {
+    let c: i64 = type_code(t);
+    let w: f64 = th.width(&ui.*.ty, c, s);
+    let id: i32 = leaf(ui, rec.K_TEXT(), w, th.type_lh(c));
+    rec.set_tstyle(&ui.*.rc, id, c);
+    rec.set_role(&ui.*.rc, id, th.default_role(c));
+    rec.set_lane(&ui.*.rc, id, 0, w);
+    rec.set_str(&ui.*.rc, id, s);
+}
+
+// A percentage, "62%", from a 0..1 value (formatted without allocating).
+pub fn text_pct(ui: @borrows_mut *Ui, v: f64, t: Type) void {
+    let n: i32 = fmt_pct(v, ui.*.scratch);
+    let c: i64 = type_code(t);
+    let w: f64 = th.width(&ui.*.ty, c, ui.*.scratch[0..n]);
+    let id: i32 = leaf(ui, rec.K_TEXT(), w, th.type_lh(c));
+    rec.set_tstyle(&ui.*.rc, id, c);
+    rec.set_role(&ui.*.rc, id, th.default_role(c));
+    rec.set_lane(&ui.*.rc, id, 0, w);
+    rec.set_bytes(&ui.*.rc, id, ui.*.scratch, n);
+}
+
+fn fmt_pct(v: f64, buf: @borrows_mut *u8) i32 {
+    let n: i32 = (m.saturate(v) * 100.0 + 0.5) as i32;
+    let i: i32 = 0;
+    if (n >= 100) {
+        buf[0] = 49; buf[1] = 48; buf[2] = 48; i = 3;
+    } else if (n >= 10) {
+        buf[0] = (48 + n / 10) as u8;
+        buf[1] = (48 + n - (n / 10) * 10) as u8;
+        i = 2;
+    } else {
+        buf[0] = (48 + n) as u8;
+        i = 1;
+    }
+    buf[i] = 37;
+    return i + 1;
+}
+
+// An icon centred in a square slot of `size`. Colour: Role.text_secondary.
+pub fn icon(ui: @borrows_mut *Ui, i: Icon, size: Dim) void {
+    let s: f64 = dim_pt(size);
+    if (s <= 0.0) { s = 24.0; }
+    let id: i32 = leaf(ui, rec.K_ICON(), s, s);
+    rec.set_lane(&ui.*.rc, id, 0, icon_id(i) as f64);
+    rec.set_role(&ui.*.rc, id, th.R_SECONDARY());
+}
+
+// A liquid-glass surface: a column with pad sp6 and gap sp6, radius xxl,
+// Elev.floating. Text on it gets a content scrim where the backdrop needs one.
+pub fn glass(ui: @borrows_mut *Ui, g: Glass) void {
+    let id: i32 = open(ui, 0, 24.0, 24.0, rec.K_GLASS());
+    let pc: f64 = 0.0;
+    if (g == Glass.clear) { pc = 1.0; }
+    if (g == Glass.thick) { pc = 2.0; }
+    rec.set_lane(&ui.*.rc, id, 0, pc);
+    rec.set_lane(&ui.*.rc, id, 1, 28.0);
+    rec.set_lane(&ui.*.rc, id, 2, 2.0);
+}
+
+// A titled section: its label (Type.label, Role.text_secondary) and its
+// content, 12 pt apart. Close it with zk.close(ui).
+pub fn section(ui: @borrows_mut *Ui, label: @borrows []u8) void {
+    let _id: i32 = open(ui, 0, 12.0, 0.0, rec.K_SECTION());
+    text(ui, label, Type.label);
+}
+
+// An inset group: a platter whose rows get hairlines that start at the text
+// column. Close it with zk.close(ui).
+pub fn group(ui: @borrows_mut *Ui) void {
+    let id: i32 = open(ui, 0, 0.0, 0.0, rec.K_GROUP());
+    rec.set_lane(&ui.*.rc, id, 1, 14.0);
+}
+
+// Row anatomy: inset 16 | glyph slot 24 | gap 12 | title ... control | inset 16.
+fn ROW_INSET() f64 { return 16.0; }
+fn ROW_SLOT() f64 { return 24.0; }
+fn ROW_GAP() f64 { return 12.0; }
+
+fn toggle_impl(ui: @borrows_mut *Ui, has_icon: bool, i: Icon, title: @borrows []u8, v: bool) bool {
+    let h: i64 = ident(ui, rec.K_ROW(), title);
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let nv: bool = v;
+    if (state.clicked(&ui.*.io, sl)) { nv = !v; }
+    let row: i32 = open(ui, 1, ROW_GAP(), 0.0, rec.K_ROW());
+    rec.set_ph(&ui.*.rc, row, h);
+    stk.pad_pt(&ui.*.st, ROW_INSET(), 0.0);
+    stk.fixed_pt(&ui.*.st, 0.0, row_h(ui));
+    stk.align_i(&ui.*.st, 2);
+    bind(ui, row, sl, d0);
+    let on: f64 = 0.0;
+    if (nv) { on = 1.0; }
+    rec.set_lane(&ui.*.rc, row, 0, on);
+    let lead: f64 = ROW_INSET();
+    if (has_icon) {
+        lead = ROW_INSET() + ROW_SLOT() + ROW_GAP();
+        let ic: i32 = leaf(ui, rec.K_ICON(), ROW_SLOT(), ROW_SLOT());
+        rec.set_lane(&ui.*.rc, ic, 0, icon_id(i) as f64);
+        rec.set_role(&ui.*.rc, ic, th.R_TEXT());
+    }
+    rec.set_lane(&ui.*.rc, row, 1, lead);
+    text(ui, title, Type.body);
+    spacer(ui);
+    let sw: i32 = leaf(ui, rec.K_SWITCH(), pt.SWITCH_W(), pt.SWITCH_H());
+    rec.set_slot(&ui.*.rc, sw, sl);
+    stk.close(&ui.*.st);
+    return nv;
+}
+
+// A row with a leading glyph, a title and a switch. Returns the new value.
+pub fn toggle_row(ui: @borrows_mut *Ui, i: Icon, title: @borrows []u8, v: bool) bool {
+    return toggle_impl(ui, true, i, title, v);
+}
+
+// A row with a title and a switch. Returns the new value.
+pub fn toggle(ui: @borrows_mut *Ui, title: @borrows []u8, v: bool) bool {
+    return toggle_impl(ui, false, Icon.check, title, v);
+}
+
+fn slider_impl(ui: @borrows_mut *Ui, title: @borrows []u8, has_icons: bool, lo: Icon, hi: Icon, v: f64) f64 {
+    let h: i64 = ident(ui, rec.K_SLIDER(), title);
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let nv: f64 = m.saturate(v);
+    if (state.held(&ui.*.io, sl) && ui.*.io.down != 0) {
+        let tx: f64 = state.aux_x(&ui.*.io, sl);
+        let tw: f64 = state.aux_w(&ui.*.io, sl);
+        if (tw > pt.KNOB()) {
+            nv = m.saturate((ui.*.io.mx - tx - pt.KNOB() * 0.5) / (tw - pt.KNOB()));
+        }
+    }
+    let outer: i32 = open(ui, 0, 4.0, 0.0, rec.K_SLIDER());
+    rec.set_ph(&ui.*.rc, outer, h);
+    bind(ui, outer, sl, d0);
+    rec.set_lane(&ui.*.rc, outer, 0, nv);
+    if (title.len > 0) {
+        let _l: i32 = open(ui, 1, 8.0, 0.0, rec.K_STACK());
+        stk.align_i(&ui.*.st, 2);
+        text(ui, title, Type.body);
+        spacer(ui);
+        text_pct(ui, nv, Type.body);
+        rec.set_role(&ui.*.rc, stk.last_id(&ui.*.st), th.R_SECONDARY());
+        stk.close(&ui.*.st);
+    }
+    let _t: i32 = open(ui, 1, 8.0, 0.0, rec.K_STACK());
+    stk.align_i(&ui.*.st, 2);
+    if (has_icons) {
+        let a: i32 = leaf(ui, rec.K_ICON(), ROW_SLOT(), ROW_SLOT());
+        rec.set_lane(&ui.*.rc, a, 0, icon_id(lo) as f64);
+        rec.set_role(&ui.*.rc, a, th.R_SECONDARY());
+    }
+    // A bare slider is its own hit target, so its line is the device minimum.
+    let th_: f64 = ROW_SLOT();
+    if (title.len == 0) { th_ = min_target(ui); }
+    let tr: i32 = leaf(ui, rec.K_TRACK(), 0.0, th_);
+    stk.fill_w(&ui.*.st);
+    rec.set_slot(&ui.*.rc, tr, sl);
+    if (has_icons) {
+        let b: i32 = leaf(ui, rec.K_ICON(), ROW_SLOT(), ROW_SLOT());
+        rec.set_lane(&ui.*.rc, b, 0, icon_id(hi) as f64);
+        rec.set_role(&ui.*.rc, b, th.R_SECONDARY());
+    }
+    stk.close(&ui.*.st);
+    stk.close(&ui.*.st);
+    return nv;
+}
+
+// A 0..1 slider with a title and its value above the track, and a glyph in
+// a symmetric slot at either end. Returns the new value.
+pub fn slider_row(ui: @borrows_mut *Ui, title: @borrows []u8, lo: Icon, hi: Icon, v: f64) f64 {
+    return slider_impl(ui, title, true, lo, hi, v);
+}
+
+// A bare 0..1 slider track. Returns the new value.
+pub fn slider(ui: @borrows_mut *Ui, v: f64) f64 {
+    return slider_impl(ui, "", false, Icon.sun_lo, Icon.sun_hi, v);
+}
+
+// A segmented control: labels separated by '|' ("Light|Dark|Auto"), the
+// liquid glass thumb on the selected one. Returns the new index.
+pub fn segmented(ui: @borrows_mut *Ui, labels: @borrows []u8, sel: i32) i32 {
+    let h: i64 = ident(ui, rec.K_SEGMENTED(), labels);
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let n: i32 = pt.seg_count(labels);
+    let ns: i32 = sel;
+    if (state.clicked(&ui.*.io, sl)) {
+        let rw: f64 = state.rect_w(&ui.*.io, sl);
+        if (rw > 0.0) {
+            let si: i32 = ((ui.*.io.mx - state.rect_x(&ui.*.io, sl)) / rw * (n as f64)) as i32;
+            if (si < 0) { si = 0; }
+            if (si > n - 1) { si = n - 1; }
+            ns = si;
+        }
+    }
+    if (ns < 0) { ns = 0; }
+    if (ns > n - 1) { ns = n - 1; }
+    let id: i32 = leaf(ui, rec.K_SEGMENTED(), 0.0, ctl_h(ui));
+    stk.fill_w(&ui.*.st);
+    bind(ui, id, sl, d0);
+    rec.set_lane(&ui.*.rc, id, 0, ns as f64);
+    rec.set_str(&ui.*.rc, id, labels);
+    return ns;
+}
+
+// A capsule button, control height (36 pt desktop, 44 pt touch). Returns
+// true on the frame it is clicked.
+pub fn button(ui: @borrows_mut *Ui, title: @borrows []u8, kind: Btn) bool {
+    let h: i64 = ident(ui, rec.K_BUTTON(), title);
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let hit: bool = state.clicked(&ui.*.io, sl);
+    let tw: f64 = th.width(&ui.*.ty, th.T_BODY_STRONG(), title);
+    let id: i32 = leaf(ui, rec.K_BUTTON(), tw + 40.0, ctl_h(ui));
+    bind(ui, id, sl, d0);
+    let kc: f64 = 0.0;
+    if (kind == Btn.secondary) { kc = 1.0; }
+    if (kind == Btn.plain) { kc = 2.0; }
+    rec.set_lane(&ui.*.rc, id, 0, kc);
+    rec.set_lane(&ui.*.rc, id, 3, tw);
+    rec.set_str(&ui.*.rc, id, title);
+    return hit;
+}
+
+// A hairline across the column (the column is the text column).
+pub fn divider(ui: @borrows_mut *Ui) void {
+    let _id: i32 = leaf(ui, rec.K_DIVIDER(), 0.0, 1.0);
+    stk.fill_w(&ui.*.st);
+}
+
+// ══ after layout: hit rects and drawing ══════════════════════════════════
+
+fn register_rects(ui: @borrows_mut *Ui) void {
+    let n: i32 = stk.count(&ui.*.st);
+    let i: i32 = 0;
+    while (i < n) {
+        let k: i64 = rec.kind(&ui.*.rc, i);
+        let sl: i32 = rec.slot(&ui.*.rc, i);
+        if (sl >= 0) {
+            let f: stk.Frame = stk.frame(&ui.*.st, i);
+            if (k == rec.K_TRACK()) {
+                state.set_aux(&ui.*.io, sl, f.x, f.y, f.w, f.h);
+            } else if (k != rec.K_SWITCH()) {
+                state.register(&ui.*.io, sl, f.x, f.y, f.w, f.h);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn b2f(b: bool) f64 {
+    if (b) { return 1.0; }
+    return 0.0;
+}
+
+fn paint_all(ui: @borrows_mut *Ui) void {
+    let t: f64 = ui.*.theme;
+    let gp_: kit.Pal = th.glass_pal(t);
+    let sp_: kit.Pal = th.screen_pal(t);
+    let n: i32 = stk.count(&ui.*.st);
+    let i: i32 = 0;
+    while (i < n) {
+        let k: i64 = rec.kind(&ui.*.rc, i);
+        let f: stk.Frame = stk.frame(&ui.*.st, i);
+        let on_glass: bool = rec.has(&ui.*.rc, i, rec.F_ON_GLASS());
+        let p: kit.Pal = sp_;
+        if (on_glass) { p = gp_; }
+        let cp: kit.Pal = th.control_pal(p, on_glass);
+        let sa: f64 = 0.0;
+        if (on_glass) { sa = pt.SCRIM_A() * (1.0 - p.lt); }
+        let sl: i32 = rec.slot(&ui.*.rc, i);
+        if (k == rec.K_GLASS()) {
+            pt.glass_surface(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 1),
+                             rec.lane(&ui.*.rc, i, 0) as i64, rec.lane(&ui.*.rc, i, 2) as i64, gp_.lt,
+                             ui.*.io.mx, ui.*.io.my, 0.0);
+        } else if (k == rec.K_GROUP()) {
+            pt.group(&ui.*.hs.fb, p, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 1));
+            // Hairlines between rows, from each row's text column.
+            let nd: stk.Node = stk.node_at(&ui.*.st, i);
+            let c: i32 = nd.first as i32;
+            let first: bool = true;
+            while (c >= 0) {
+                let cf: stk.Frame = stk.frame(&ui.*.st, c);
+                if (!first) {
+                    let lead: f64 = rec.lane(&ui.*.rc, c, 1);
+                    pt.separator(&ui.*.hs.fb, p, cf.x + lead, cf.y, f.x + f.w - cf.x - lead);
+                }
+                first = false;
+                let cn: stk.Node = stk.node_at(&ui.*.st, c);
+                c = cn.next as i32;
+            }
+        } else if (k == rec.K_TEXT()) {
+            let s: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
+            let ts: i64 = rec.tstyle(&ui.*.rc, i);
+            let r: i64 = rec.role(&ui.*.rc, i);
+            let w: f64 = rec.lane(&ui.*.rc, i, 0);
+            let sca: f64 = rec.lane(&ui.*.rc, i, 1);
+            if (sca > 0.0) { pt.tight_scrim(&ui.*.hs.fb, ts, f.x, f.y, w, f.h, sca); }
+            pt.text_run(&ui.*.hs.fb, &ui.*.ty, ts, f.x, f.y, f.h, s, th.role_col(p, r), th.role_a(p, r));
+        } else if (k == rec.K_ICON()) {
+            let r: i64 = rec.role(&ui.*.rc, i);
+            let ia: f64 = 0.80;
+            if (r == th.R_SECONDARY()) { ia = 0.72; }
+            pt.icon(&ui.*.hs.fb, &ui.*.ty, rec.lane(&ui.*.rc, i, 0) as i32, f.x, f.y, f.w, f.h, th.role_col(p, r), ia);
+        } else if (k == rec.K_ROW()) {
+            let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
+            let _pr: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 520.0, 40.0);
+            let _on: f64 = state.spring(&ui.*.io, sl, 2, rec.lane(&ui.*.rc, i, 0), 340.0, 24.0);
+            pt.row_wash(&ui.*.hs.fb, cp, f.x, f.y, f.w, f.h, 14.0, hot);
+        } else if (k == rec.K_SWITCH()) {
+            let on: f64 = state.spring_val(&ui.*.io, sl, 2);
+            let pr: f64 = state.spring_val(&ui.*.io, sl, 1);
+            let hot: f64 = state.spring_val(&ui.*.io, sl, 0);
+            let sp: f64 = m.abs_d(state.spring_vel(&ui.*.io, sl, 2));
+            pt.toggle_switch(&ui.*.hs.fb, cp, f.x, f.y, on, pr, sp, hot);
+        } else if (k == rec.K_SLIDER()) {
+            let _h: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
+            let _a: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 420.0, 30.0);
+            let _v: f64 = state.spring(&ui.*.io, sl, 2, rec.lane(&ui.*.rc, i, 0), 900.0, 52.0);
+        } else if (k == rec.K_TRACK()) {
+            pt.track(&ui.*.hs.fb, cp, f.x, f.y, f.w, f.h, m.saturate(state.spring_val(&ui.*.io, sl, 2)),
+                     state.spring_vel(&ui.*.io, sl, 2), state.spring_val(&ui.*.io, sl, 0),
+                     state.spring_val(&ui.*.io, sl, 1));
+        } else if (k == rec.K_SEGMENTED()) {
+            let selv: f64 = rec.lane(&ui.*.rc, i, 0);
+            let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
+            let cur: f64 = state.spring(&ui.*.io, sl, 1, selv, 260.0, 20.0);
+            let prs: f64 = state.spring(&ui.*.io, sl, 2, b2f(state.held(&ui.*.io, sl)), 520.0, 30.0);
+            let labels: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
+            pt.segmented(&ui.*.hs.fb, &ui.*.hs.gpu, &ui.*.ty, p, f.x, f.y, f.w, f.h, labels, cur,
+                         state.spring_vel(&ui.*.io, sl, 1), selv as i32, hot, prs, ui.*.io.mx, ui.*.io.my, sa);
+        } else if (k == rec.K_BUTTON()) {
+            let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
+            let prs: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 600.0, 27.0);
+            let title: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
+            pt.button(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, title, rec.lane(&ui.*.rc, i, 0) as i64, hot, prs);
+        } else if (k == rec.K_DIVIDER()) {
+            pt.divider(&ui.*.hs.fb, p, f.x, f.y, f.w, f.h);
+        }
+        i = i + 1;
+    }
+}

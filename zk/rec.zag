@@ -1,0 +1,181 @@
+// zk/rec.zag — per-node draw records for zk.
+//
+// The layout arena (ui/stack.zag) knows boxes; this knows what each box *is*:
+// a kind (text, icon, glass, segmented ...), its colour and text roles, the
+// widget slot it reports to, a few value lanes, and its string, copied into a
+// per-frame byte arena so the app's strings need not outlive the call. Indexed
+// by the stack node id, filled during declaration, read by the draw pass and
+// the audit. All elements are 8 bytes except the byte arena.
+
+@import("std:rt")
+@import("../core/alloc.zag") as al
+
+pub fn lanes() i32 { return 4; }
+pub fn arena_cap() i32 { return 16384; }
+
+// Node kinds.
+pub fn K_NONE() i64 { return 0; }        // plain stack / spacer
+pub fn K_SCREEN() i64 { return 1; }
+pub fn K_GLASS() i64 { return 2; }
+pub fn K_SECTION() i64 { return 3; }
+pub fn K_GROUP() i64 { return 4; }
+pub fn K_TEXT() i64 { return 5; }
+pub fn K_ICON() i64 { return 6; }
+pub fn K_SEGMENTED() i64 { return 7; }
+pub fn K_SLIDER() i64 { return 8; }      // the slider's interactive container
+pub fn K_TRACK() i64 { return 9; }       // the slider's track leaf
+pub fn K_ROW() i64 { return 10; }        // a toggle row (interactive container)
+pub fn K_SWITCH() i64 { return 11; }
+pub fn K_BUTTON() i64 { return 12; }
+pub fn K_DIVIDER() i64 { return 13; }
+pub fn K_SPACER() i64 { return 14; }
+pub fn K_STACK() i64 { return 15; }
+
+// Flags.
+pub fn F_ON_GLASS() i64 { return 1; }
+pub fn F_KEYED() i64 { return 2; }
+
+@resource
+pub struct Recs {
+    kind: @owned(_zag_free) *i64,
+    role: @owned(_zag_free) *i64,
+    tstyle: @owned(_zag_free) *i64,
+    slot: @owned(_zag_free) *i64,
+    sb: @owned(_zag_free) *i64,
+    sl: @owned(_zag_free) *i64,
+    flags: @owned(_zag_free) *i64,
+    ph: @owned(_zag_free) *i64,      // path hash (identity of a container)
+    kidx: @owned(_zag_free) *i64,    // children declared so far (for path hashes)
+    v: @owned(_zag_free) *f64,       // lanes() value lanes per node
+    arena: @owned(_zag_free) *u8,
+    cap: i32,
+    used: i32,
+    lost: i32,                        // strings dropped (arena full)
+}
+
+pub fn recs_new(cap: i32) Recs {
+    let c: i32 = cap;
+    let kind: *i64 = _zag_malloc(c * 8) as *i64;
+    let role: *i64 = _zag_malloc(c * 8) as *i64;
+    let tstyle: *i64 = _zag_malloc(c * 8) as *i64;
+    let slot: *i64 = _zag_malloc(c * 8) as *i64;
+    let sb: *i64 = _zag_malloc(c * 8) as *i64;
+    let sl: *i64 = _zag_malloc(c * 8) as *i64;
+    let flags: *i64 = _zag_malloc(c * 8) as *i64;
+    let ph: *i64 = _zag_malloc(c * 8) as *i64;
+    let kidx: *i64 = _zag_malloc(c * 8) as *i64;
+    let v: *f64 = _zag_malloc(c * lanes() * 8) as *f64;
+    let arena: *u8 = _zag_malloc(al.round8(arena_cap())) as *u8;
+    return Recs{
+        .kind = kind, .role = role, .tstyle = tstyle, .slot = slot, .sb = sb, .sl = sl,
+        .flags = flags, .ph = ph, .kidx = kidx, .v = v, .arena = arena,
+        .cap = c, .used = 0, .lost = 0,
+    };
+}
+
+pub fn recs_free(r: @consumes *Recs) void {
+    _zag_free(r.*.kind as *i8);
+    _zag_free(r.*.role as *i8);
+    _zag_free(r.*.tstyle as *i8);
+    _zag_free(r.*.slot as *i8);
+    _zag_free(r.*.sb as *i8);
+    _zag_free(r.*.sl as *i8);
+    _zag_free(r.*.flags as *i8);
+    _zag_free(r.*.ph as *i8);
+    _zag_free(r.*.kidx as *i8);
+    _zag_free(r.*.v as *i8);
+    _zag_free(r.*.arena as *i8);
+}
+
+pub fn reset(r: @borrows_mut *Recs) void {
+    r.*.used = 0;
+    r.*.lost = 0;
+}
+
+// A fresh record for node `id`.
+pub fn init(r: @borrows_mut *Recs, id: i32, kind: i64, flags: i64) void {
+    if (id < 0 || id >= r.*.cap) { return; }
+    r.*.kind[id] = kind;
+    r.*.role[id] = 0;
+    r.*.tstyle[id] = 0;
+    r.*.slot[id] = 0 - 1;
+    r.*.sb[id] = 0;
+    r.*.sl[id] = 0;
+    r.*.flags[id] = flags;
+    r.*.ph[id] = 0;
+    r.*.kidx[id] = 0;
+    let b: i32 = id * lanes();
+    r.*.v[b] = 0.0;
+    r.*.v[b + 1] = 0.0;
+    r.*.v[b + 2] = 0.0;
+    r.*.v[b + 3] = 0.0;
+}
+
+// Copy `s` into the arena as node `id`'s string.
+pub fn set_str(r: @borrows_mut *Recs, id: i32, s: @borrows []u8) void {
+    if (id < 0 || id >= r.*.cap) { return; }
+    if (r.*.used + s.len > arena_cap()) {
+        r.*.lost = r.*.lost + 1;
+        return;
+    }
+    let o: i32 = r.*.used;
+    let i: i32 = 0;
+    while (i < s.len) {
+        r.*.arena[o + i] = s[i];
+        i = i + 1;
+    }
+    r.*.sb[id] = o as i64;
+    r.*.sl[id] = s.len as i64;
+    r.*.used = o + s.len;
+}
+
+// Append raw bytes from a scratch buffer as node `id`'s string.
+pub fn set_bytes(r: @borrows_mut *Recs, id: i32, b: @borrows *u8, n: i32) void {
+    if (id < 0 || id >= r.*.cap) { return; }
+    if (r.*.used + n > arena_cap()) {
+        r.*.lost = r.*.lost + 1;
+        return;
+    }
+    let o: i32 = r.*.used;
+    let i: i32 = 0;
+    while (i < n) {
+        r.*.arena[o + i] = b[i];
+        i = i + 1;
+    }
+    r.*.sb[id] = o as i64;
+    r.*.sl[id] = n as i64;
+    r.*.used = o + n;
+}
+
+// A node's string is r.*.arena[sbeg(r, id)..send(r, id)] (sliced at the use
+// site: a borrowed view cannot be returned).
+pub fn sbeg(r: @borrows *Recs, id: i32) i32 { return r.*.sb[id] as i32; }
+pub fn send(r: @borrows *Recs, id: i32) i32 { return (r.*.sb[id] + r.*.sl[id]) as i32; }
+
+pub fn kind(r: @borrows *Recs, id: i32) i64 {
+    if (id < 0 || id >= r.*.cap) { return 0; }
+    return r.*.kind[id];
+}
+pub fn lane(r: @borrows *Recs, id: i32, k: i32) f64 { return r.*.v[id * lanes() + k]; }
+pub fn set_lane(r: @borrows_mut *Recs, id: i32, k: i32, x: f64) void {
+    if (id < 0 || id >= r.*.cap) { return; }
+    r.*.v[id * lanes() + k] = x;
+}
+pub fn set_role(r: @borrows_mut *Recs, id: i32, x: i64) void { if (id >= 0 && id < r.*.cap) { r.*.role[id] = x; } }
+pub fn set_tstyle(r: @borrows_mut *Recs, id: i32, x: i64) void { if (id >= 0 && id < r.*.cap) { r.*.tstyle[id] = x; } }
+pub fn set_slot(r: @borrows_mut *Recs, id: i32, x: i32) void { if (id >= 0 && id < r.*.cap) { r.*.slot[id] = x as i64; } }
+pub fn set_ph(r: @borrows_mut *Recs, id: i32, x: i64) void { if (id >= 0 && id < r.*.cap) { r.*.ph[id] = x; } }
+pub fn add_flag(r: @borrows_mut *Recs, id: i32, f: i64) void { if (id >= 0 && id < r.*.cap) { r.*.flags[id] = r.*.flags[id] | f; } }
+pub fn role(r: @borrows *Recs, id: i32) i64 { return r.*.role[id]; }
+pub fn tstyle(r: @borrows *Recs, id: i32) i64 { return r.*.tstyle[id]; }
+pub fn slot(r: @borrows *Recs, id: i32) i32 { return r.*.slot[id] as i32; }
+pub fn ph(r: @borrows *Recs, id: i32) i64 { if (id < 0) { return 7; } return r.*.ph[id]; }
+pub fn flags(r: @borrows *Recs, id: i32) i64 { return r.*.flags[id]; }
+pub fn has(r: @borrows *Recs, id: i32, f: i64) bool { return (r.*.flags[id] & f) != 0; }
+// Next child index under container `id` (and count it).
+pub fn next_kid(r: @borrows_mut *Recs, id: i32) i64 {
+    if (id < 0 || id >= r.*.cap) { return 0; }
+    let k: i64 = r.*.kidx[id];
+    r.*.kidx[id] = k + 1;
+    return k;
+}

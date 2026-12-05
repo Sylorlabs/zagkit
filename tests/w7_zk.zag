@@ -1,0 +1,281 @@
+// tests/w7_zk.zag — zk phase 1: the Display panel's frames, its interaction
+// (value in, value out) and the runtime audit, headless (no drawing).
+//
+// The panel is declared exactly as demo/zk_display.zag declares it, with
+// zk.last() captured after the calls whose frames are asserted. Every
+// expected number below is a sum of tokens (pad sp6 = 24, gap sp6 = 24,
+// section gap sp3 = 12, ...), so a frame that moves means a token moved.
+
+@import("std:rt")
+@import("../zk.zag") as zk
+
+struct Settings {
+    appearance: i32,
+    brightness: f64,
+    volume: f64,
+    night: bool,
+    true_tone: bool,
+    applied: i32,
+}
+
+struct Ids {
+    glass: i32,
+    title: i32,
+    section: i32,
+    seg: i32,
+    s1: i32,
+    s2: i32,
+    group: i32,
+    row1: i32,
+    row2: i32,
+    divider: i32,
+    footer: i32,
+    button: i32,
+}
+
+fn feq(a: f64, b: f64) bool {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d < 0.001;
+}
+
+fn num(v: f64, sep: @borrows []u8) void {
+    let t: []u8 = _zag_i64_to_str((v * 100.0) as i64);
+    _zag_print(t);
+    _zag_print(sep);
+    _zag_str_free(t);
+}
+
+fn check(ui: @borrows *zk.Ui, id: i32, x: f64, y: f64, w: f64, h: f64,
+         name: @borrows []u8, fails: @borrows_mut *i32) void {
+    let f: zk.Rect = zk.frame_of(ui, id);
+    let ok: bool = (x < 0.0 || feq(f.x, x)) && (y < 0.0 || feq(f.y, y)) && (w < 0.0 || feq(f.w, w)) && (h < 0.0 || feq(f.h, h));
+    if (!ok) {
+        _zag_print("  FAIL ");
+        _zag_print(name);
+        _zag_print(" got (x100) ");
+        num(f.x, ",");
+        num(f.y, " ");
+        num(f.w, "x");
+        num(f.h, "\n");
+        fails.* = fails.* + 1;
+    }
+}
+
+fn expect(cond: bool, name: @borrows []u8, fails: @borrows_mut *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(name);
+        fails.* = fails.* + 1;
+    }
+}
+
+// demo/zk_display.zag's view, with ids captured for the assertions.
+fn panel(ui: @borrows_mut *zk.Ui, s: Settings, ids: @borrows_mut *Ids) Settings {
+    let n: Settings = s;
+    zk.theme(ui, zk.appearance_at(n.appearance));
+    zk.screen(ui);
+        zk.hstack(ui, zk.Space.none, zk.Space.sp10);
+        zk.fill(ui);
+        zk.align(ui, zk.Align.start);
+            zk.spacer(ui);
+            zk.glass(ui, zk.Glass.regular);
+            zk.fixed(ui, zk.Dim.panel, zk.Dim.auto);
+            ids.*.glass = zk.last(ui);
+                zk.text(ui, "Display", zk.Type.title);
+                ids.*.title = zk.last(ui);
+                zk.section(ui, "Appearance");
+                    n.appearance = zk.segmented(ui, "Light|Dark|Auto", n.appearance);
+                    ids.*.seg = zk.last(ui);
+                zk.close(ui);
+                ids.*.section = zk.last(ui);
+                zk.vstack(ui, zk.Space.sp3, zk.Space.none);
+                    n.brightness = zk.slider_row(ui, "Brightness", zk.Icon.sun_lo, zk.Icon.sun_hi, n.brightness);
+                    ids.*.s1 = zk.last(ui);
+                    n.volume = zk.slider_row(ui, "Sound", zk.Icon.speaker, zk.Icon.speaker_hi, n.volume);
+                    ids.*.s2 = zk.last(ui);
+                zk.close(ui);
+                zk.group(ui);
+                ids.*.group = zk.last(ui);
+                    n.night = zk.toggle_row(ui, zk.Icon.moon, "Night Shift", n.night);
+                    ids.*.row1 = zk.last(ui);
+                    n.true_tone = zk.toggle_row(ui, zk.Icon.tone, "True Tone", n.true_tone);
+                    ids.*.row2 = zk.last(ui);
+                zk.close(ui);
+                zk.divider(ui);
+                ids.*.divider = zk.last(ui);
+                zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+                zk.align(ui, zk.Align.center);
+                ids.*.footer = zk.last(ui);
+                    zk.text(ui, "Applies to 2 displays", zk.Type.footnote);
+                    zk.spacer(ui);
+                    if (zk.button(ui, "Apply", zk.Btn.primary)) { n.applied = n.applied + 1; }
+                    ids.*.button = zk.last(ui);
+                zk.close(ui);
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}
+
+fn new_ids() Ids {
+    return Ids{ .glass = 0, .title = 0, .section = 0, .seg = 0, .s1 = 0, .s2 = 0, .group = 0,
+                .row1 = 0, .row2 = 0, .divider = 0, .footer = 0, .button = 0 };
+}
+
+// One frame: begin, declare, settle.
+fn step(ui: @borrows_mut *zk.Ui, s: Settings, ids: @borrows_mut *Ids) Settings {
+    let _b: bool = zk.frame(ui);
+    let n: Settings = panel(ui, s, ids);
+    zk.settle(ui);
+    return n;
+}
+
+fn cx(r: zk.Rect) f64 { return r.x + r.w * 0.5; }
+fn cy(r: zk.Rect) f64 { return r.y + r.h * 0.5; }
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let ui: zk.Ui = zk.ui_new_headless(zk.Device.desktop);
+    let ids: Ids = new_ids();
+    let s: Settings = Settings{ .appearance = 1, .brightness = 0.62, .volume = 0.48,
+                                .night = true, .true_tone = false, .applied = 0 };
+
+    // ── 1. frames: every edge is a sum of tokens ──
+    s = step(&ui, s, &ids);
+    expect(zk.audit_count(&ui) == 0, "panel: audit clean", &fails);
+    // Glass: right edge at canvas - sp10 (1100 - 40), width Dim.panel, top sp10.
+    check(&ui, ids.glass, 708.0, 40.0, 352.0, 497.0, "glass (352 wide, hugs 24+32+24+64+24+108+24+88+24+1+24+36+24)", &fails);
+    check(&ui, ids.title, 732.0, 64.0, 0.0 - 1.0, 32.0, "title (pad 24, line 32)", &fails);
+    check(&ui, ids.section, 732.0, 120.0, 304.0, 64.0, "section (label 16 + 12 + control 36)", &fails);
+    check(&ui, ids.seg, 732.0, 148.0, 304.0, 36.0, "segmented (desktop control 36, full column)", &fails);
+    check(&ui, ids.s1, 732.0, 208.0, 304.0, 48.0, "slider 1 (line 20 + 4 + slot 24)", &fails);
+    check(&ui, ids.s2, 732.0, 268.0, 304.0, 48.0, "slider 2 (12 below)", &fails);
+    check(&ui, ids.group, 732.0, 340.0, 304.0, 88.0, "group (two 44 rows)", &fails);
+    check(&ui, ids.row1, 732.0, 340.0, 304.0, 44.0, "row 1", &fails);
+    check(&ui, ids.row2, 732.0, 384.0, 304.0, 44.0, "row 2", &fails);
+    check(&ui, ids.divider, 732.0, 452.0, 304.0, 1.0, "divider (24 below the group)", &fails);
+    check(&ui, ids.footer, 732.0, 477.0, 304.0, 36.0, "footer (24 below the rule)", &fails);
+    check(&ui, ids.button, 0.0 - 1.0, 477.0, 0.0 - 1.0, 36.0, "apply (control 36, flush right)", &fails);
+    let bf: zk.Rect = zk.frame_of(&ui, ids.button);
+    expect(feq(bf.x + bf.w, 1036.0), "apply ends at the content edge (1060 - 24)", &fails);
+    // Slider anatomy: glyph slots of 24 at both ends, 8 to the track (C7).
+    let lo: zk.Rect = zk.frame_of(&ui, ids.s1 + 6);
+    let tr: zk.Rect = zk.frame_of(&ui, ids.s1 + 7);
+    let hi: zk.Rect = zk.frame_of(&ui, ids.s1 + 8);
+    check(&ui, ids.s1 + 6, 732.0, 232.0, 24.0, 24.0, "brightness lo glyph slot", &fails);
+    check(&ui, ids.s1 + 7, 764.0, 232.0, 240.0, 24.0, "brightness track (8 from each slot)", &fails);
+    check(&ui, ids.s1 + 8, 1012.0, 232.0, 24.0, 24.0, "brightness hi glyph slot (flush right)", &fails);
+    expect(feq(tr.x - (lo.x + lo.w), hi.x - (tr.x + tr.w)), "slider gaps symmetric", &fails);
+    // Row anatomy: inset 16 | slot 24 | 12 | title ... switch | inset 16 (C8).
+    check(&ui, ids.row1 + 1, 748.0, 350.0, 24.0, 24.0, "row icon (inset 16, centred)", &fails);
+    check(&ui, ids.row1 + 2, 784.0, 352.0, 0.0 - 1.0, 20.0, "row title (text column 52)", &fails);
+    check(&ui, ids.row1 + 4, 978.0, 349.0, 42.0, 26.0, "row switch (inset 16 right)", &fails);
+
+    // ── 2. value in, value out ──
+    let r1: zk.Rect = zk.frame_of(&ui, ids.row1);
+    zk.test_pointer(&ui, cx(r1), cy(r1), true);
+    s = step(&ui, s, &ids);
+    zk.test_pointer(&ui, cx(r1), cy(r1), false);
+    s = step(&ui, s, &ids);
+    expect(!s.night, "click Night Shift turns it off", &fails);
+    s = step(&ui, s, &ids);
+    expect(!s.night, "and it stays off", &fails);
+
+    let sg: zk.Rect = zk.frame_of(&ui, ids.seg);
+    zk.test_pointer(&ui, sg.x + sg.w / 6.0, cy(sg), true);
+    s = step(&ui, s, &ids);
+    zk.test_pointer(&ui, sg.x + sg.w / 6.0, cy(sg), false);
+    s = step(&ui, s, &ids);
+    expect(s.appearance == 0, "click Light selects segment 0", &fails);
+
+    let t1: zk.Rect = zk.frame_of(&ui, ids.s1 + 7);
+    let want: f64 = 0.25;
+    let px: f64 = t1.x + 11.0 + (t1.w - 22.0) * want;
+    zk.test_pointer(&ui, px, cy(t1), true);
+    s = step(&ui, s, &ids);
+    s = step(&ui, s, &ids);
+    expect(feq(s.brightness, want), "drag brightness to 25%", &fails);
+    zk.test_pointer(&ui, px, cy(t1), false);
+    s = step(&ui, s, &ids);
+
+    let bt: zk.Rect = zk.frame_of(&ui, ids.button);
+    zk.test_pointer(&ui, cx(bt), cy(bt), true);
+    s = step(&ui, s, &ids);
+    zk.test_pointer(&ui, cx(bt), cy(bt), false);
+    s = step(&ui, s, &ids);
+    expect(s.applied == 1, "click Apply returns true once", &fails);
+    s = step(&ui, s, &ids);
+    expect(s.applied == 1, "and only once", &fails);
+    expect(zk.audit_count(&ui) == 0, "panel still clean after interaction", &fails);
+
+    // ── 3. the audit catches each class of mistake ──
+    // Unclosed stack.
+    let _f1: bool = zk.frame(&ui);
+    zk.screen(&ui);
+        zk.vstack(&ui, zk.Space.sp4, zk.Space.sp4);
+            zk.text(&ui, "Never closed", zk.Type.body);
+    zk.close(&ui);
+    zk.settle(&ui);
+    expect(zk.audit_count(&ui) == 1, "audit: unclosed stack", &fails);
+
+    // Extra close.
+    let _f2: bool = zk.frame(&ui);
+    zk.screen(&ui);
+    zk.close(&ui);
+    zk.close(&ui);
+    zk.settle(&ui);
+    expect(zk.audit_count(&ui) == 1, "audit: extra close", &fails);
+
+    // Overflow: a long run in a fixed 120 pt row.
+    let _f3: bool = zk.frame(&ui);
+    zk.screen(&ui);
+        zk.hstack(&ui, zk.Space.sp2, zk.Space.none);
+        zk.fixed(&ui, zk.Dim.d120, zk.Dim.auto);
+            zk.text(&ui, "Thunderbolt, 5K at 60 Hz", zk.Type.body);
+        zk.close(&ui);
+    zk.close(&ui);
+    zk.settle(&ui);
+    expect(zk.audit_count(&ui) >= 1, "audit: overflow", &fails);
+
+    // Target below the desktop minimum (28 pt).
+    let _f4: bool = zk.frame(&ui);
+    zk.screen(&ui);
+        let _b: bool = zk.button(&ui, "Go", zk.Btn.plain);
+        zk.fixed(&ui, zk.Dim.d48, zk.Dim.d20);
+    zk.close(&ui);
+    zk.settle(&ui);
+    expect(zk.audit_count(&ui) == 1, "audit: small target", &fails);
+
+    // Missing key: two rows with one identity; then keyed, clean.
+    let _f5: bool = zk.frame(&ui);
+    zk.screen(&ui);
+        let i: i32 = 0;
+        let v: bool = false;
+        while (i < 2) {
+            v = zk.toggle(&ui, "Item", v);
+            i = i + 1;
+        }
+    zk.close(&ui);
+    zk.settle(&ui);
+    expect(zk.audit_count(&ui) == 1, "audit: missing zk.key", &fails);
+    let _f6: bool = zk.frame(&ui);
+    zk.screen(&ui);
+        let j: i32 = 0;
+        while (j < 2) {
+            zk.key(&ui, j);
+            v = zk.toggle(&ui, "Item", v);
+            j = j + 1;
+        }
+    zk.close(&ui);
+    zk.settle(&ui);
+    expect(zk.audit_count(&ui) == 0, "audit: keyed loop is clean", &fails);
+
+    zk.ui_free(&ui);
+    if (fails == 0) {
+        _zag_println("w7_zk: PASS (33 checks)");
+        return 0;
+    }
+    _zag_println("w7_zk: FAIL");
+    return 1;
+}

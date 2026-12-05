@@ -570,3 +570,103 @@ pub fn overflow(st: @borrows *Stack, id: i32) f64 {
 }
 
 pub fn count(st: @borrows *Stack) i32 { return st.*.count; }
+
+// ── point-level entry points (for zk.zag) ──────────────────────────────────
+//
+// zk.zag owns the public token enums (an app imports only zk), so it maps its
+// tokens to points and calls these. App code never sees them: the lint rejects
+// raw numbers in app files, and these take numbers.
+
+pub fn open_pt(st: @borrows_mut *Stack, axis: i32, gap: f64, pad: f64) i32 {
+    let n: Node = blank();
+    n.axis = AX_V();
+    if (axis == 1) { n.axis = AX_H(); }
+    if (axis == 2) { n.axis = AX_Z(); }
+    n.gap = gap;
+    n.pt = pad;
+    n.pb = pad;
+    n.pl = pad;
+    n.pr = pad;
+    let id: i32 = push(st, n);
+    if (id >= 0) {
+        st.*.open = id;
+        st.*.depth = st.*.depth + 1;
+    }
+    return id;
+}
+
+// Fixed size in points; 0 leaves that axis as it was.
+pub fn fixed_pt(st: @borrows_mut *Stack, w: f64, h: f64) void {
+    let t: i32 = target(st);
+    if (t < 0) { return; }
+    let n: Node = st.*.nodes[t];
+    if (w > 0.0) { n.wmode = SZ_FIXED(); n.fw = w; }
+    if (h > 0.0) { n.hmode = SZ_FIXED(); n.fh = h; }
+    st.*.nodes[t] = n;
+}
+
+// align / justify by code: align 0 stretch 1 start 2 center 3 end;
+// justify 0 start 1 center 2 end 3 between.
+pub fn align_i(st: @borrows_mut *Stack, code: i32) void {
+    let t: i32 = target(st);
+    if (t < 0) { return; }
+    let n: Node = st.*.nodes[t];
+    n.align = code as i64;
+    st.*.nodes[t] = n;
+}
+
+pub fn justify_i(st: @borrows_mut *Stack, code: i32) void {
+    let t: i32 = target(st);
+    if (t < 0) { return; }
+    let n: Node = st.*.nodes[t];
+    n.justify = code as i64;
+    st.*.nodes[t] = n;
+}
+
+pub fn pad_pt(st: @borrows_mut *Stack, x: f64, y: f64) void {
+    let t: i32 = target(st);
+    if (t < 0) { return; }
+    let n: Node = st.*.nodes[t];
+    n.pl = x;
+    n.pr = x;
+    n.pt = y;
+    n.pb = y;
+    st.*.nodes[t] = n;
+}
+
+// Snap every frame edge to the device-pixel grid (`scale` px per pt), so no
+// hairline lands on a fractional pixel (AUDIT K4). Edges round, not sizes, so
+// adjacent frames stay adjacent.
+pub fn snap(st: @borrows_mut *Stack, scale: f64) void {
+    let i: i32 = 0;
+    while (i < st.*.count) {
+        let n: Node = st.*.nodes[i];
+        let x0: f64 = rnd(n.x * scale) / scale;
+        let y0: f64 = rnd(n.y * scale) / scale;
+        let x1: f64 = rnd((n.x + n.w) * scale) / scale;
+        let y1: f64 = rnd((n.y + n.h) * scale) / scale;
+        n.x = x0;
+        n.y = y0;
+        n.w = x1 - x0;
+        n.h = y1 - y0;
+        st.*.nodes[i] = n;
+        i = i + 1;
+    }
+}
+
+fn rnd(v: f64) f64 {
+    let t: i64 = (v + 0.5) as i64;
+    let f: f64 = t as f64;
+    if (f > v + 0.5) { f = f - 1.0; }   // truncation toward zero for negatives
+    return f;
+}
+
+// Read access for the draw pass and the audit.
+pub fn node_at(st: @borrows *Stack, id: i32) Node { return st.*.nodes[id]; }
+pub fn open_id(st: @borrows *Stack) i32 { return st.*.open; }
+pub fn depth(st: @borrows *Stack) i32 { return st.*.depth; }
+pub fn lost(st: @borrows *Stack) i32 { return st.*.lost; }
+pub fn last_id(st: @borrows *Stack) i32 { return st.*.last; }
+pub fn is_container(n: Node) bool { return n.axis != AX_LEAF(); }
+pub fn is_hrow(n: Node) bool { return n.axis == AX_H(); }
+pub fn is_layers(n: Node) bool { return n.axis == AX_Z(); }

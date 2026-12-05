@@ -1,0 +1,316 @@
+// zk/paint.zag — how each zk component looks, given its laid-out frame.
+//
+// Everything here receives a final frame (points) from the layout pass and
+// the animated values zk.zag stepped for it; nothing here chooses a position
+// relative to a sibling. The visual language is the Control Centre's
+// (demo/centre.zag, ui/kit.zag), with the anatomy fixed by construction:
+// symmetric glyph slots, one row inset, one separator rule, labels centred on
+// their cap height. Draws go through render/ (recorded for the GPU when the
+// framebuffer is recording, rasterized on the CPU otherwise).
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/glass.zag") as glass
+@import("../render/gpu.zag") as gp
+@import("../ui/anim.zag") as anim
+@import("../ui/kit.zag") as kit
+@import("../ui/type.zag") as tp
+@import("../ui/icons.zag") as icons
+@import("theme.zag") as th
+
+// ── anatomy (the only numbers; components own them) ────────────────────────
+
+pub fn KNOB() f64 { return 22.0; }          // slider and switch knob diameter
+pub fn TRACK_H() f64 { return 6.0; }        // slider track thickness
+pub fn SWITCH_W() f64 { return 42.0; }
+pub fn SWITCH_H() f64 { return 26.0; }
+pub fn SEG_INSET() f64 { return 4.0; }      // thumb inset in the segmented track (Space.sp1)
+pub fn ROW_WASH_INSET() f64 { return 4.0; } // hover wash inset in a row (Space.sp1)
+pub fn SCRIM_A() f64 { return 0.0; }        // no blanket scrims: see tight_scrim       // content scrim under secondary text on clear glass
+pub fn SCRIM_FEATHER() f64 { return 13.0; }
+
+// ── glass surface ──────────────────────────────────────────────────────────
+
+// preset: 0 regular, 1 clear, 2 thick. elev: 0 flat, 1 raised, 2 floating, 3 overlay.
+pub fn glass_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
+                     x: f64, y: f64, w: f64, h: f64, radius: f64, preset: i64, elev: i64,
+                     lt: f64, mx: f64, my: f64, hover: f64) void {
+    let gl: glass.Glass = glass.glass_regular(x, y, w, h);
+    if (preset == 1) { gl = glass.glass_clear(x, y, w, h); }
+    if (preset == 2) { gl = glass.glass_frosted(x, y, w, h); }
+    gl.radius = radius;
+    gl.expn = 4.5;
+    // A wide, shallow lens: the rim bends the backdrop, the face stays clear.
+    gl.bevel = 40.0;
+    gl.thickness = 80.0;
+    gl.tint = m.v3(1.0, 1.0, 1.0);
+    gl.absorb = 0.0;
+    gl.sheen = 0.0;
+    gl.refl = 0.05;
+    gl.glow = 0.03;
+    gl.rim = m.mix_d(0.32, 0.55, lt);
+    gl.rim_w = 0.6;
+    gl.adapt = 0.40 * lt;
+    if (hover > 0.002) { gl = glass.glass_pointer(gl, mx, my, hover * 0.10); }
+    let dy: f64 = 12.0;
+    let amb_r: f64 = 40.0;
+    let amb_a: f64 = m.mix_d(0.40, 0.14, lt);
+    if (elev == 0) { amb_a = 0.0; }
+    if (elev == 1) { dy = 4.0; amb_r = 16.0; amb_a = amb_a * 0.6; }
+    if (elev == 3) { dy = 20.0; amb_r = 56.0; amb_a = amb_a * 1.2; }
+    let _u: i32 = gp.panel_fx(gpu, fb, gl, 0.0, dy, amb_r, amb_a, 4.0 + dy * 0.25, amb_a * 0.55);
+}
+
+// Legibility on clear glass without tinting it: a feathered shade under one
+// run (render/glass.zag legible_scrim), its plateau over the run's middle.
+pub fn scrim(fb: @borrows_mut *hdr.Fb, x: f64, top: f64, w: f64, h: f64, a: f64) void {
+    if (a <= 0.0) { return; }
+    gp.legible_scrim(fb, x, top + h * 0.25, w, h * 0.5, h * 0.25, SCRIM_FEATHER(), a);
+}
+
+// The adaptive content scrim: hugs one run's cap band (2 pt above and below,
+// a 6 pt feather), so it reads as the glass being a touch deeper under the
+// words, never as a shape beside them. `a` comes from the audit's measurement
+// of that run on the composited frame (0 = not needed, nothing drawn).
+pub fn tight_scrim(fb: @borrows_mut *hdr.Fb, t: i64, x: f64, y: f64, w: f64, h: f64, a: f64) void {
+    if (a <= 0.0) { return; }
+    let base: f64 = th.baseline(t, y, h);
+    let ch: f64 = th.cap_h(t);
+    gp.legible_scrim(fb, x, base - ch - 2.0, w, ch + 4.0, (ch + 4.0) * 0.5, 6.0, a);
+}
+
+// ── text and icons ─────────────────────────────────────────────────────────
+
+pub fn text_run(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64,
+                x: f64, y: f64, h: f64, s: @borrows []u8, c: m.V3, a: f64) void {
+    th.draw(fb, ty, t, x, th.baseline(t, y, h), s, c, a);
+}
+
+pub fn icon(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, id: i32,
+            x: f64, y: f64, w: f64, h: f64, c: m.V3, a: f64) void {
+    icons.draw(fb, &ty.*.icons, id, x + w * 0.5, y + h * 0.5, c, a);
+}
+
+// ── containers ─────────────────────────────────────────────────────────────
+
+// An inset platter: the frost's orchid lifted on dark glass, a white module
+// on light glass.
+pub fn group(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, r: f64) void {
+    draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(th.panel_wash(), p.white, p.lt),
+                  m.mix_d(th.PANEL_WASH_A(), 0.55, p.lt * p.lt));
+}
+
+// A hairline from the text column `x` to the group's trailing edge.
+pub fn separator(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64) void {
+    draw.fill_box(fb, x, y - 0.5, w, 1.0, 0.0, p.ink, kit.ia(&p, 0.09));
+}
+
+pub fn divider(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64) void {
+    draw.fill_box(fb, x, y, w, h, 0.0, p.ink, kit.ia(&p, 0.12));
+}
+
+pub fn row_wash(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, r: f64, hot: f64) void {
+    if (hot <= 0.002) { return; }
+    let i: f64 = ROW_WASH_INSET();
+    draw.fill_box(fb, x + i, y + i, w - i * 2.0, h - i * 2.0, m.max_d(r - i, 2.0), p.ink, 0.02 * hot * p.ink_a);
+}
+
+// ── controls ───────────────────────────────────────────────────────────────
+
+// A switch in its frame (SWITCH_W x SWITCH_H). sw_on 0..1 (spring), speed is
+// the knob's |velocity| (it stretches along its travel).
+pub fn toggle_switch(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64,
+              sw_on: f64, pressed: f64, speed: f64, hot: f64) void {
+    let sw: f64 = SWITCH_W();
+    let sh: f64 = SWITCH_H();
+    let fill: f64 = m.smoothstep(0.10, 0.90, sw_on);
+    let off_a: f64 = (0.16 + 0.06 * p.lt + hot * 0.04) * p.ink_a;
+    let lead: f64 = 1.0 - (1.0 - fill) * (1.0 - fill) * (1.0 - fill);
+    let tcol: m.V3 = anim.mix_oklab(p.ink, p.accent, fill);
+    draw.fill_box(fb, x, y, sw, sh, sh * 0.5, tcol, m.mix_d(off_a, 1.0, lead));
+    let kd: f64 = KNOB();
+    let kw: f64 = kd + pressed * 5.0 + m.min_d(speed * 1.1, 7.0);
+    let kh: f64 = kd - m.min_d(speed * 0.25, 1.5);
+    let gap: f64 = (sh - kd) * 0.5;
+    let kx: f64 = m.mix_d(x + gap, x + sw - gap - kw, sw_on);
+    let ky: f64 = y + gap + (kd - kh) * 0.5;
+    kit.soft_shadow(fb, kx, ky, kw, kh, kh * 0.5, 3.0, 1.5, 0.18 + 0.10 * p.lt);
+    if (p.lt > 0.01) { draw.fill_box(fb, kx - 0.5, ky - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.black, 0.09 * p.lt); }
+    draw.fill_box(fb, kx, ky, kw, kh, kh * 0.5, p.white, 1.0);
+}
+
+// The knob's centre for value v on a track [x, x + w] (it travels inside).
+pub fn knob_x(x: f64, w: f64, v: f64) f64 {
+    let r: f64 = KNOB() * 0.5;
+    return x + r + (w - KNOB()) * m.saturate(v);
+}
+
+// A slider track filling its frame's width, centred in its height.
+pub fn track(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+             v: f64, vel: f64, hot: f64, act: f64) void {
+    let thk: f64 = TRACK_H() + act * 2.0;
+    let cy: f64 = y + h * 0.5;
+    let ty: f64 = cy - thk * 0.5;
+    draw.fill_box(fb, x, ty, w, thk, thk * 0.5, p.ink, (0.16 + 0.06 * p.lt + hot * 0.03 + act * 0.04) * p.ink_a);
+    let kx: f64 = knob_x(x, w, v);
+    draw.fill_box(fb, x, ty, kx - x, thk, thk * 0.5, p.accent, 1.0);
+    let kk: f64 = KNOB() * 0.5 + act * 3.0;
+    let stretch: f64 = m.min_d(m.abs_d(vel) * 9.0, 7.0);
+    let kw: f64 = kk * 2.0 + stretch;
+    let kh: f64 = kk * 2.0 - stretch * 0.25;
+    kit.soft_shadow(fb, kx - kw * 0.5, cy - kh * 0.5, kw, kh, kh * 0.5, 3.0 + act * 2.0, 1.5 + act * 1.0,
+                    0.18 + act * 0.06 + 0.10 * p.lt);
+    if (p.lt > 0.01) {
+        draw.fill_box(fb, kx - kw * 0.5 - 0.5, cy - kh * 0.5 - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.black, 0.09 * p.lt);
+    }
+    draw.fill_box(fb, kx - kw * 0.5, cy - kh * 0.5, kw, kh, kh * 0.5, p.white, 1.0);
+}
+
+// Byte range of segment `i` in "A|B|C".
+fn seg_start(s: @borrows []u8, i: i32) i32 {
+    let k: i32 = 0;
+    let at: i32 = 0;
+    while (at < s.len && k < i) {
+        if (s[at] == 124) { k = k + 1; }
+        at = at + 1;
+    }
+    return at;
+}
+
+fn seg_end(s: @borrows []u8, start: i32) i32 {
+    let at: i32 = start;
+    while (at < s.len && s[at] != 124) { at = at + 1; }
+    return at;
+}
+
+pub fn seg_count(s: @borrows []u8) i32 {
+    let n: i32 = 1;
+    let i: i32 = 0;
+    while (i < s.len) {
+        if (s[i] == 124) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// The liquid segmented control (demo/centre.zag segmented_liquid): a glass
+// thumb on an under-damped spring that stretches with its velocity, grows a
+// droplet at its destination mid-flight and swells under the finger; labels
+// riding the light chip switch to dark ink, clipped exactly at its edge.
+pub fn segmented(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, ty: @borrows *tp.Type,
+                 p: kit.Pal, x: f64, y: f64, w: f64, h: f64, labels: @borrows []u8,
+                 cur: f64, vel: f64, sel: i32, hot: f64, prs: f64, mx: f64, my: f64,
+                 scrim_a: f64) void {
+    let n: i32 = seg_count(labels);
+    let nf: f64 = n as f64;
+    let r: f64 = h * 0.5;
+    scrim(fb, x + SEG_INSET(), y, w - SEG_INSET() * 2.0, h, scrim_a);
+    draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(th.panel_wash(), p.ink, p.lt),
+                  kit.ia(&p, m.mix_d(th.PANEL_WASH_A(), 0.085, p.lt) + hot * 0.01));
+    let inset: f64 = SEG_INSET();
+    let seg: f64 = (w - inset * 2.0) / nf;
+    let thh: f64 = h - inset * 2.0;
+    let tcx: f64 = x + inset + seg * (cur + 0.5);
+    let tcy: f64 = y + h * 0.5;
+    let st: f64 = m.min_d(m.abs_d(vel) * 0.055, 0.42);
+    let half: f64 = seg * (1.0 + st) * 0.5;
+    let left: f64 = m.max_d(tcx - half, x + inset);
+    let right: f64 = m.min_d(tcx + half, x + w - inset);
+    if (right - left < thh) {
+        if (left <= x + inset + 0.01) { right = left + thh; } else { left = right - thh; }
+    }
+    let sx: f64 = (right - left) / seg;
+    let sy: f64 = 1.0 - st * 0.30;
+    if (sx < 1.0) { sy = sy + (1.0 - sx) * 0.35; }
+    let gh: f64 = m.min_d(thh * sy, h - 2.0);
+    let gl: glass.Glass = glass.glass_clear(left, tcy - gh * 0.5, right - left, gh);
+    gl.radius = gh * 0.5;
+    gl.expn = 4.5;
+    gl.bevel = 14.0;
+    gl.thickness = 22.0;
+    gl.blur = 0.5;
+    gl.rim = 0.32;
+    gl.rim_w = 0.6;
+    gl.glow = 0.05;
+    gl.vib = 1.0;
+    gl = glass.glass_press(gl, prs * 0.9);
+    let dist: f64 = m.abs_d((sel as f64) - cur);
+    let amt: f64 = m.saturate(dist * 3.0) * m.saturate((0.95 - dist) * 2.5);
+    if (amt > 0.02) {
+        let dcx: f64 = x + inset + seg * ((sel as f64) + 0.5);
+        let bw: f64 = seg * 0.42 * amt;
+        let bh: f64 = thh * 0.66 * amt;
+        gl = glass.glass_merge(gl, dcx - bw * 0.5, tcy - bh * 0.5, bw, bh, 4.0 + 10.0 * amt);
+    }
+    gl = glass.glass_pointer(gl, mx, my, hot * 0.6);
+    let lt_s: f64 = p.lt;
+    let s_dy: f64 = m.mix_d(1.5, 2.0, lt_s);
+    let s_aa: f64 = m.mix_d(0.22, 0.02, lt_s);
+    let _g: i32 = gp.panel_fx(gpu, fb, gl, 0.0, s_dy, m.mix_d(8.0, 5.0, lt_s), s_aa,
+                              m.mix_d(4.0 + s_dy * 0.25, 1.5, lt_s), m.mix_d(s_aa * 0.55, 0.03, lt_s));
+    let wy0: f64 = tcy - gh * 0.5;
+    let wy1: f64 = tcy + gh * 0.5;
+    draw.fill_box(fb, left, wy0, right - left, gh, gh * 0.5, p.white,
+                  m.mix_d(0.28 + prs * 0.05, 0.86 + prs * 0.06, p.lt));
+
+    let t: i64 = th.T_BODY_STRONG();
+    let by: f64 = th.baseline(t, y, h);
+    let ink: m.V3 = anim.mix_oklab(p.text, th.seg_ink(), 1.0 - p.tk);
+    let al_on: f64 = kit.ta(&p, 1.0);
+    let al_off: f64 = kit.ta(&p, 0.96);
+    let big: f64 = 100000.0;
+    let capt: f64 = by - th.cap_h(t) - 3.0;
+    let capb: f64 = by + 5.0;
+    let i: i32 = 0;
+    while (i < n) {
+        let a0: i32 = seg_start(labels, i);
+        let a1: i32 = seg_end(labels, a0);
+        let lab: []u8 = labels[a0..a1];
+        let cx: f64 = x + inset + seg * (i as f64);
+        let tw: f64 = th.width(ty, t, lab);
+        let t0: f64 = cx + (seg - tw) * 0.5;
+        let t1: f64 = t0 + tw;
+        let covered: bool = left < t1 && right > t0 && wy0 < capb && wy1 > capt;
+        if (!covered) {
+            th.draw(fb, ty, t, t0, by, lab, p.text, al_off);
+        } else if (left <= t0 && right >= t1 && wy0 <= capt && wy1 >= capb) {
+            th.draw(fb, ty, t, t0, by, lab, ink, al_on);
+        } else {
+            th.draw_clipped(fb, ty, t, t0, by, lab, ink, al_on, left, wy0, right, wy1);
+            th.draw_clipped(fb, ty, t, t0, by, lab, p.text, al_off, 0.0 - big, 0.0 - big, left, big);
+            th.draw_clipped(fb, ty, t, t0, by, lab, p.text, al_off, right, 0.0 - big, big, big);
+            th.draw_clipped(fb, ty, t, t0, by, lab, p.text, al_off, left, 0.0 - big, right, wy0);
+            th.draw_clipped(fb, ty, t, t0, by, lab, p.text, al_off, left, wy1, right, big);
+        }
+        i = i + 1;
+    }
+}
+
+// A capsule button. kind: 0 primary, 1 secondary, 2 plain.
+pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
+              x: f64, y: f64, w: f64, h: f64, title: @borrows []u8, kind: i64,
+              hot: f64, prs: f64) void {
+    let bw: f64 = w * (1.0 + 0.030 * prs);
+    let bh: f64 = h * (1.0 - 0.070 * prs);
+    let bx: f64 = x + (w - bw) * 0.5;
+    let by: f64 = y + (h - bh) * 0.5;
+    let r: f64 = bh * 0.5;
+    // The primary is the accent deepened to a fixed OKLab lightness so white
+    // text keeps 4.5:1 on every frame, hover and press included.
+    let fillc: m.V3 = th.tone_l(p.accent, 0.51, 1.0);
+    let fill_a: f64 = 1.0;
+    let ink: m.V3 = p.white;
+    if (kind == 1) { fillc = p.ink; fill_a = kit.ia(&p, 0.14); ink = p.text; }
+    if (kind == 2) { fill_a = 0.0; ink = p.accent; }
+    if (fill_a > 0.5) { kit.soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12); }
+    let k: f64 = 1.0 + hot * 0.08 + prs * 0.06;
+    if (fill_a > 0.0) {
+        draw.fill_box(fb, bx, by, bw, bh, r, m.v3(fillc.x * k, fillc.y * k, fillc.z * k),
+                      m.saturate(fill_a * (1.0 + hot * 0.35)));
+    }
+    let t: i64 = th.T_BODY_STRONG();
+    let tw: f64 = th.width(ty, t, title);
+    th.draw(fb, ty, t, x + (w - tw) * 0.5, th.baseline(t, y, h), title, ink, 1.0);
+}

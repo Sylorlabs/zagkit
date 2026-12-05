@@ -1,0 +1,63 @@
+// demo/zk_display.zag — the Control Centre's Display panel, written with zk.
+//
+// The whole app: state, one view function, the loop. No coordinates, no
+// sizes, no colours: every gap is a Space token and every component owns its
+// anatomy (docs/w7/API.md). Renders one PNG over the aurora wallpaper:
+//
+//   zk_display [out.png] [dark|light] [scale] [verbose]
+
+@import("std:rt")
+@import("../zk.zag") as zk
+
+struct Settings {
+    appearance: i32,
+    brightness: f64,
+    volume: f64,
+    night: bool,
+    true_tone: bool,
+    applied: i32,
+}
+
+fn display_panel(ui: @borrows_mut *zk.Ui, s: Settings) Settings {
+    let n: Settings = s;
+    zk.theme(ui, zk.appearance_at(n.appearance));
+    zk.screen(ui);
+        zk.hstack(ui, zk.Space.none, zk.Space.sp10);
+        zk.fill(ui);
+        zk.align(ui, zk.Align.start);
+            zk.spacer(ui);
+            zk.glass(ui, zk.Glass.regular);
+            zk.fixed(ui, zk.Dim.panel, zk.Dim.auto);
+                zk.text(ui, "Display", zk.Type.title);
+                zk.section(ui, "Appearance");
+                    n.appearance = zk.segmented(ui, "Light|Dark|Auto", n.appearance);
+                zk.close(ui);
+                zk.vstack(ui, zk.Space.sp3, zk.Space.none);
+                    n.brightness = zk.slider_row(ui, "Brightness", zk.Icon.sun_lo, zk.Icon.sun_hi, n.brightness);
+                    n.volume = zk.slider_row(ui, "Sound", zk.Icon.speaker, zk.Icon.speaker_hi, n.volume);
+                zk.close(ui);
+                zk.group(ui);
+                    n.night = zk.toggle_row(ui, zk.Icon.moon, "Night Shift", n.night);
+                    n.true_tone = zk.toggle_row(ui, zk.Icon.tone, "True Tone", n.true_tone);
+                zk.close(ui);
+                zk.divider(ui);
+                zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+                zk.align(ui, zk.Align.center);
+                    zk.text(ui, "Applies to 2 displays", zk.Type.footnote);
+                    zk.spacer(ui);
+                    if (zk.button(ui, "Apply", zk.Btn.primary)) { n.applied = n.applied + 1; }
+                zk.close(ui);
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}
+
+fn main() i32 {
+    let ui: zk.Ui = zk.ui_new(zk.Device.desktop);
+    let s: Settings = Settings{ .appearance = 1, .brightness = 0.62, .volume = 0.48,
+                                .night = true, .true_tone = false, .applied = 0 };
+    while (zk.frame(&ui)) { s = display_panel(&ui, s); }
+    zk.ui_free(&ui);
+    return 0;
+}

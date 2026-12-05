@@ -6,6 +6,7 @@ Usage: python3 tools/zagkit_lint.py <app.zag>... [--max N]
 App code must not choose sizes, gaps or colours: those come from tokens and
 components. This rejects, with a fix in every message:
   Z001  float literal (a coordinate, size, alpha) other than 0.0 / 1.0 / 0.5
+        (struct field initializers such as `.level = 0.62` are data and allowed)
   Z002  token parameter given a number: vstack/hstack/zstack/pad_xy/fixed/
         align/justify/gap args must be Space./Dim./Align./Justify. tokens
         (znc does not type-check enum call arguments yet)
@@ -69,6 +70,10 @@ def lint(path):
         if not line.strip() or line.lstrip().startswith("@import"):
             continue
         for m in re.finditer(r"(?<![\w.])(\d+\.\d+)(?![\w.])", line):
+            # A field initializer (`.brightness = 0.62`) is app data (a model
+            # value), not a layout number: zk takes no numeric layout argument.
+            if re.search(r"\.\w+\s*=\s*$", line[:m.start()]):
+                continue
             if m.group(1) not in ALLOWED_FLOATS:
                 found.append((n, "Z001", f"raw number {m.group(1)}: use a Space./Dim. token, "
                               "a type role, or let the component size itself"))

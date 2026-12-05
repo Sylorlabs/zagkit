@@ -1,0 +1,244 @@
+// zk/state.zag — widget identity, pointer input and springs for zk.
+//
+// Widgets are keyed by an identity hash (parent path + kind + label + key), not
+// by hand-picked ids: the app never names a slot. Each identity maps to a slot
+// in a fixed open-addressed table that lives as long as the Ui. A slot holds
+// last frame's hit rect, an auxiliary rect (a slider's track), and four spring
+// lanes. Hit testing resolves against last frame's rects (the one-frame lag
+// ui/kit.zag's Ctx documents); the rects are registered after layout, so a
+// widget is never hit through a layout it did not have.
+//
+// Every array is 8-byte elements (*i64 / *f64): the backend's word rule.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../ui/anim.zag") as anim
+
+pub fn cap() i32 { return 256; }
+
+@resource
+pub struct State {
+    keys: @owned(_zag_free) *i64,   // identity hash per slot, 0 = empty
+    seen: @owned(_zag_free) *i64,   // frame number the slot was last declared
+    order: @owned(_zag_free) *i64,  // registration order last frame (topmost wins)
+    rects: @owned(_zag_free) *f64,  // hit rect per slot: x, y, w, h (last frame)
+    aux: @owned(_zag_free) *f64,    // auxiliary rect per slot (slider track)
+    sv: @owned(_zag_free) *f64,     // 4 spring values per slot
+    svel: @owned(_zag_free) *f64,   // 4 spring velocities per slot
+    born: @owned(_zag_free) *i64,   // frame the slot was created (springs snap then)
+    mx: f64,
+    my: f64,
+    down: i32,
+    press: i32,
+    release: i32,
+    hover: i32,      // slot under the pointer (-1 none)
+    active: i32,     // slot pressed and held (-1 none)
+    clicked: i32,    // slot clicked this frame (-1 none)
+    dt: f64,
+    frame: i64,
+    nreg: i64,       // registrations this frame
+    dups: i32,       // identities declared twice this frame (audit: key)
+    full: i32,       // identities that found no slot (table full)
+}
+
+pub fn state_new() State {
+    let n: i32 = cap();
+    let keys: *i64 = _zag_malloc(n * 8) as *i64;
+    let seen: *i64 = _zag_malloc(n * 8) as *i64;
+    let order: *i64 = _zag_malloc(n * 8) as *i64;
+    let born: *i64 = _zag_malloc(n * 8) as *i64;
+    let rects: *f64 = _zag_malloc(n * 4 * 8) as *f64;
+    let aux: *f64 = _zag_malloc(n * 4 * 8) as *f64;
+    let sv: *f64 = _zag_malloc(n * 4 * 8) as *f64;
+    let svel: *f64 = _zag_malloc(n * 4 * 8) as *f64;
+    let i: i32 = 0;
+    while (i < n) {
+        keys[i] = 0;
+        seen[i] = 0 - 1;
+        order[i] = 0 - 1;
+        born[i] = 0;
+        i = i + 1;
+    }
+    let j: i32 = 0;
+    while (j < n * 4) {
+        rects[j] = 0.0;
+        aux[j] = 0.0;
+        sv[j] = 0.0;
+        svel[j] = 0.0;
+        j = j + 1;
+    }
+    return State{
+        .keys = keys, .seen = seen, .order = order, .rects = rects, .aux = aux,
+        .sv = sv, .svel = svel, .born = born,
+        .mx = 0.0 - 1000.0, .my = 0.0 - 1000.0, .down = 0, .press = 0, .release = 0,
+        .hover = 0 - 1, .active = 0 - 1, .clicked = 0 - 1,
+        .dt = 0.0333, .frame = 0, .nreg = 0, .dups = 0, .full = 0,
+    };
+}
+
+pub fn state_free(s: @consumes *State) void {
+    _zag_free(s.*.keys as *i8);
+    _zag_free(s.*.seen as *i8);
+    _zag_free(s.*.order as *i8);
+    _zag_free(s.*.rects as *i8);
+    _zag_free(s.*.aux as *i8);
+    _zag_free(s.*.sv as *i8);
+    _zag_free(s.*.svel as *i8);
+    _zag_free(s.*.born as *i8);
+}
+
+// ── hashing ────────────────────────────────────────────────────────────────
+
+// FNV-1a style mixing, kept positive and non-zero (0 marks an empty slot).
+pub fn mix(h: i64, v: i64) i64 {
+    // Kept under 2^31 so the multiply cannot overflow an i64.
+    let a: i64 = (h ^ v) % 2147483647;
+    if (a < 0) { a = 0 - a; }
+    let x: i64 = (a * 16777619 + 2166136261) % 2147483647;
+    if (x == 0) { x = 1469598103; }
+    return x;
+}
+
+pub fn hash_str(h: i64, s: @borrows []u8) i64 {
+    let x: i64 = h;
+    let i: i32 = 0;
+    while (i < s.len) {
+        x = mix(x, (s[i] as i64) + 7);
+        i = i + 1;
+    }
+    return mix(x, (s.len as i64) + 1);
+}
+
+// ── frame ──────────────────────────────────────────────────────────────────
+
+// Latch this frame's pointer and resolve hover / press / click against last
+// frame's registered rects.
+pub fn begin(s: @borrows_mut *State, mx: f64, my: f64, down: i32, dt: f64) void {
+    let was: i32 = s.*.down;
+    s.*.mx = mx;
+    s.*.my = my;
+    s.*.down = down;
+    s.*.press = 0;
+    s.*.release = 0;
+    if (down != 0 && was == 0) { s.*.press = 1; }
+    if (down == 0 && was != 0) { s.*.release = 1; }
+    s.*.dt = dt;
+    s.*.frame = s.*.frame + 1;
+    s.*.clicked = 0 - 1;
+    s.*.dups = 0;
+    s.*.full = 0;
+
+    let hot: i32 = 0 - 1;
+    let best: i64 = 0 - 1;
+    let i: i32 = 0;
+    while (i < cap()) {
+        if (s.*.keys[i] != 0 && s.*.seen[i] == s.*.frame - 1 && s.*.order[i] >= 0) {
+            let b: i32 = i * 4;
+            let x: f64 = s.*.rects[b];
+            let y: f64 = s.*.rects[b + 1];
+            let w: f64 = s.*.rects[b + 2];
+            let h: f64 = s.*.rects[b + 3];
+            if (mx >= x && mx < x + w && my >= y && my < y + h && s.*.order[i] > best) {
+                hot = i;
+                best = s.*.order[i];
+            }
+        }
+        i = i + 1;
+    }
+    s.*.hover = hot;
+    if (s.*.press != 0 && hot >= 0) { s.*.active = hot; }
+    if (s.*.release != 0) {
+        if (hot >= 0 && hot == s.*.active) { s.*.clicked = hot; }
+        s.*.active = 0 - 1;
+    }
+    s.*.nreg = 0;
+}
+
+// The slot for identity `key`, created on first use. Declaring the same
+// identity twice in one frame is counted (the audit asks for zk.key).
+pub fn slot_for(s: @borrows_mut *State, key: i64) i32 {
+    let k: i64 = key;
+    if (k == 0) { k = 1; }
+    let n: i32 = cap();
+    let h: i32 = (k % (n as i64)) as i32;
+    let probe: i32 = 0;
+    while (probe < n) {
+        let i: i32 = (h + probe) % n;
+        if (s.*.keys[i] == k) {
+            if (s.*.seen[i] == s.*.frame) { s.*.dups = s.*.dups + 1; }
+            s.*.seen[i] = s.*.frame;
+            return i;
+        }
+        if (s.*.keys[i] == 0) {
+            s.*.keys[i] = k;
+            s.*.seen[i] = s.*.frame;
+            s.*.born[i] = s.*.frame;
+            s.*.order[i] = 0 - 1;
+            return i;
+        }
+        probe = probe + 1;
+    }
+    s.*.full = s.*.full + 1;
+    return 0 - 1;
+}
+
+// After layout: this frame's hit rect for slot `i` (drawn later = on top).
+pub fn register(s: @borrows_mut *State, i: i32, x: f64, y: f64, w: f64, h: f64) void {
+    if (i < 0 || i >= cap()) { return; }
+    let b: i32 = i * 4;
+    s.*.rects[b] = x;
+    s.*.rects[b + 1] = y;
+    s.*.rects[b + 2] = w;
+    s.*.rects[b + 3] = h;
+    s.*.order[i] = s.*.nreg;
+    s.*.nreg = s.*.nreg + 1;
+}
+
+pub fn set_aux(s: @borrows_mut *State, i: i32, x: f64, y: f64, w: f64, h: f64) void {
+    if (i < 0 || i >= cap()) { return; }
+    let b: i32 = i * 4;
+    s.*.aux[b] = x;
+    s.*.aux[b + 1] = y;
+    s.*.aux[b + 2] = w;
+    s.*.aux[b + 3] = h;
+}
+
+pub fn aux_x(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.aux[i * 4]; }
+pub fn aux_w(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.aux[i * 4 + 2]; }
+pub fn rect_x(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.rects[i * 4]; }
+pub fn rect_w(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.rects[i * 4 + 2]; }
+
+pub fn hovered(s: @borrows *State, i: i32) bool { return i >= 0 && s.*.hover == i; }
+pub fn held(s: @borrows *State, i: i32) bool { return i >= 0 && s.*.active == i; }
+pub fn clicked(s: @borrows *State, i: i32) bool { return i >= 0 && s.*.clicked == i; }
+
+// ── springs ────────────────────────────────────────────────────────────────
+
+// Step lane `lane` (0..3) of slot `i` toward `target` with stiffness k and
+// damping d; returns the value. A new slot (or the first frame) snaps, so a
+// still shows settled state.
+pub fn spring(s: @borrows_mut *State, i: i32, lane: i32, target: f64, k: f64, d: f64) f64 {
+    if (i < 0 || i >= cap()) { return target; }
+    let o: i32 = i * 4 + lane;
+    if (s.*.born[i] >= s.*.frame || s.*.frame <= 1) {
+        s.*.sv[o] = target;
+        s.*.svel[o] = 0.0;
+        return target;
+    }
+    let sp: anim.Spring = anim.Spring{ .v = s.*.sv[o], .vel = s.*.svel[o] };
+    let nx: anim.Spring = anim.spring_to(sp, target, s.*.dt, k, d);
+    s.*.sv[o] = nx.v;
+    s.*.svel[o] = nx.vel;
+    return nx.v;
+}
+
+pub fn spring_vel(s: @borrows *State, i: i32, lane: i32) f64 {
+    if (i < 0 || i >= cap()) { return 0.0; }
+    return s.*.svel[i * 4 + lane];
+}
+
+// The value a lane holds (what its last `spring` returned), not stepped.
+pub fn spring_val(s: @borrows *State, i: i32, lane: i32) f64 {
+    if (i < 0 || i >= cap()) { return 0.0; }
+    return s.*.sv[i * 4 + lane];
+}
