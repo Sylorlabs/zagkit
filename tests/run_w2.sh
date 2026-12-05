@@ -6,7 +6,7 @@ ZNC="${ZNC:-$HOME/Documents/zag/zag-poc/znc-macos-arm64}"
 OUT="${OUT:-$(pwd)/out/w2}"
 mkdir -p "$OUT"
 FAIL=0
-for t in w2_color w2_geom w2_layout w2_loop_headless w2_render_iface w2_tokens w2_widget_tree x11_cpu_smoke; do
+for t in w2_color w2_geom w2_layout w2_loop_headless w2_render_iface w2_tokens w2_widget_tree x11_cpu_smoke w7_stack; do
     rm -f "$OUT/$t"
     if ! "$ZNC" "tests/$t.zag" -o "$OUT/$t" > "$OUT/$t.build.log" 2>&1; then
         echo "$t: BUILD FAIL"; grep error "$OUT/$t.build.log" | head -3; FAIL=1; continue

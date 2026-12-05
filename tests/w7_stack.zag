@@ -1,0 +1,130 @@
+// tests/w7_stack.zag — ui/stack.zag golden frames (W7 layout primitive).
+//
+// Lays out the Control Centre's Display panel as nested stacks with token gaps
+// and padding only, and asserts every frame to the point. Then an overflow
+// case (the audit must report it) and a zstack centring case.
+
+@import("std:rt")
+@import("../ui/stack.zag") as s
+
+fn feq(a: f64, b: f64) bool {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d < 0.001;
+}
+
+fn num(v: f64, sep: @borrows []u8) void {
+    let t: []u8 = _zag_i64_to_str(v as i64);
+    _zag_print(t);
+    _zag_print(sep);
+    _zag_str_free(t);
+}
+
+fn check(st: @borrows *s.Stack, id: i32, x: f64, y: f64, w: f64, h: f64,
+         name: @borrows []u8, fails: @borrows_mut *i32) void {
+    let f: s.Frame = s.frame(st, id);
+    if (!(feq(f.x, x) && feq(f.y, y) && feq(f.w, w) && feq(f.h, h))) {
+        _zag_print("  FAIL ");
+        _zag_print(name);
+        _zag_print(" got ");
+        num(f.x, ",");
+        num(f.y, " ");
+        num(f.w, "x");
+        num(f.h, "\n");
+        fails.* = fails.* + 1;
+    }
+}
+
+fn expect(cond: bool, name: @borrows []u8, fails: @borrows_mut *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(name);
+        fails.* = fails.* + 1;
+    }
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let st: s.Stack = s.stack_new(64);
+
+    // ── 1. the Display panel: 352 x 522 pt, 24 pt padding, 32 pt section gap ──
+    s.begin(&st, 352.0, 522.0);
+    let root: i32 = s.vstack(&st, s.Space.sp8, s.Space.sp6);
+    s.fill(&st);
+    let title: i32 = s.leaf(&st, 120.0, 32.0);                  // "Display"
+    let sec: i32 = s.vstack(&st, s.Space.sp3, s.Space.none);     // Appearance
+    let lab: i32 = s.leaf(&st, 90.0, 16.0);
+    let seg: i32 = s.leaf(&st, 0.0, 36.0);
+    s.fill_w(&st);
+    s.close(&st);
+    let srow: i32 = s.hstack(&st, s.Space.sp3, s.Space.none);    // slider
+    s.align(&st, s.Align.center);
+    let lo: i32 = s.leaf(&st, 20.0, 20.0);
+    let track: i32 = s.leaf(&st, 0.0, 6.0);
+    s.fill_w(&st);
+    let hi: i32 = s.leaf(&st, 24.0, 24.0);
+    s.close(&st);
+    let gapz: i32 = s.spacer(&st);
+    let foot: i32 = s.hstack(&st, s.Space.none, s.Space.none);
+    let status: i32 = s.leaf(&st, 140.0, 16.0);
+    let apply: i32 = s.leaf(&st, 108.0, 44.0);
+    s.close(&st);
+    s.justify(&st, s.Justify.between);    // modifiers after close() act on the closed stack
+    s.align(&st, s.Align.center);
+    s.close(&st);
+    let bad: i32 = s.layout(&st);
+
+    expect(bad == 0, "panel: audit clean", &fails);
+    check(&st, root, 0.0, 0.0, 352.0, 522.0, "root", &fails);
+    check(&st, title, 24.0, 24.0, 120.0, 32.0, "title", &fails);
+    check(&st, sec, 24.0, 88.0, 304.0, 64.0, "appearance section", &fails);
+    check(&st, lab, 24.0, 88.0, 90.0, 16.0, "appearance label", &fails);
+    check(&st, seg, 24.0, 116.0, 304.0, 36.0, "segmented (fill_w)", &fails);
+    check(&st, srow, 24.0, 184.0, 304.0, 24.0, "slider row", &fails);
+    check(&st, lo, 24.0, 186.0, 20.0, 20.0, "slider lo glyph (centred)", &fails);
+    check(&st, track, 56.0, 193.0, 236.0, 6.0, "slider track (fill)", &fails);
+    check(&st, hi, 304.0, 184.0, 24.0, 24.0, "slider hi glyph", &fails);
+    check(&st, gapz, 24.0, 240.0, 304.0, 182.0, "spacer", &fails);
+    check(&st, foot, 24.0, 454.0, 304.0, 44.0, "footer", &fails);
+    check(&st, status, 24.0, 468.0, 140.0, 16.0, "footer status", &fails);
+    check(&st, apply, 220.0, 454.0, 108.0, 44.0, "apply (justify between)", &fails);
+
+    // ── 2. overflow: two 80 pt leaves + an 8 pt gap in a fixed 120 pt row ──
+    s.begin(&st, 400.0, 400.0);
+    let tight: i32 = s.hstack(&st, s.Space.sp2, s.Space.none);
+    s.fixed(&st, s.Dim.d120, s.Dim.auto);
+    let a: i32 = s.leaf(&st, 80.0, 20.0);
+    let b: i32 = s.leaf(&st, 80.0, 20.0);
+    s.close(&st);
+    let bad2: i32 = s.layout(&st);
+    expect(bad2 == 1, "overflow: audit reports one stack", &fails);
+    expect(feq(s.overflow(&st, tight), 48.0), "overflow: by 48 pt", &fails);
+    check(&st, tight, 0.0, 0.0, 120.0, 20.0, "tight row keeps its fixed width", &fails);
+    check(&st, a, 0.0, 0.0, 80.0, 20.0, "first leaf", &fails);
+    check(&st, b, 88.0, 0.0, 80.0, 20.0, "second leaf placed after the gap", &fails);
+
+    // ── 3. zstack: a 44 pt badge centred on a 120 pt tile; pad_xy; unclosed ──
+    s.begin(&st, 400.0, 400.0);
+    let tile: i32 = s.zstack(&st, s.Space.none);
+    s.fixed(&st, s.Dim.d120, s.Dim.d120);
+    s.align(&st, s.Align.center);
+    s.justify(&st, s.Justify.center);
+    let badge: i32 = s.leaf(&st, 44.0, 44.0);
+    s.close(&st);
+    let row2: i32 = s.hstack(&st, s.Space.none, s.Space.none);
+    s.pad_xy(&st, s.Space.sp4, s.Space.sp2);
+    let _t: i32 = s.leaf(&st, 10.0, 10.0);
+    let bad3: i32 = s.layout(&st);   // row2 never closed
+    check(&st, tile, 0.0, 0.0, 120.0, 120.0, "zstack tile", &fails);
+    check(&st, badge, 38.0, 38.0, 44.0, 44.0, "zstack centred badge", &fails);
+    expect(bad3 == 1, "unclosed stack is reported", &fails);
+    check(&st, row2, 0.0, 0.0, 42.0, 26.0, "pad_xy hug", &fails);
+
+    s.stack_free(&st);
+    if (fails == 0) {
+        _zag_println("w7_stack: PASS (23 checks)");
+        return 0;
+    }
+    _zag_println("w7_stack: FAIL");
+    return 1;
+}
