@@ -789,6 +789,20 @@ pub fn theme(ui: @borrows_mut *Ui, a: Appearance) void {
     ui.*.theme = t;
 }
 
+// The Light|Dark|Auto picker's state and the theme in one call: applies the
+// appearance at `sel` (0 light, 1 dark, 2 auto) and returns the selection
+// that agrees with what is shown. A host started with `light` or `dark`
+// overrides a Light or Dark selection (Auto already follows the host), so a
+// segmented control bound to the result never shows "Dark" over a light UI:
+//   n.appearance = zk.appearance(ui, n.appearance);
+pub fn appearance(ui: @borrows_mut *Ui, sel: i32) i32 {
+    let s: i32 = sel;
+    if (ui.*.forced == 1 && s != 2) { s = 0; }
+    if (ui.*.forced == 0 && s != 2) { s = 1; }
+    theme(ui, appearance_at(s));
+    return s;
+}
+
 // ── declaration helpers ────────────────────────────────────────────────────
 
 fn flags_now(ui: @borrows *Ui) i64 {
@@ -1313,10 +1327,24 @@ pub fn icon(ui: @borrows_mut *Ui, i: Icon, size: Dim) void {
     rec.set_role(&ui.*.rc, id, th.R_SECONDARY());
 }
 
+// A floating surface (glass panel, window) in a row hugs its content and sits
+// at the row's top, like any floating object: it does not stretch to a taller
+// sibling, so a footer declared last follows the content instead of being
+// pushed to an empty bottom (a spacer inside it takes nothing). zk.fill_h on
+// the surface opts back in to equal heights. Cards still stretch (tiles line up).
+fn float_in_row(ui: @borrows_mut *Ui, id: i32) void {
+    if (id < 0) { return; }
+    let p: i64 = stk.node_at(&ui.*.st, id).parent;
+    if (p < 0) { return; }
+    if (stk.is_hrow(stk.node_at(&ui.*.st, p as i32))) { stk.set_self_align(&ui.*.st, id, 1); }
+}
+
 // A liquid-glass surface: a column with pad sp6 and gap sp6, radius xxl,
 // Elev.floating. Text on it gets a content scrim where the backdrop needs one.
+// In a row it hugs its content (see float_in_row).
 pub fn glass(ui: @borrows_mut *Ui, g: Glass) void {
     let id: i32 = open(ui, 0, 24.0, 24.0, rec.K_GLASS());
+    float_in_row(ui, id);
     let pc: f64 = 0.0;
     if (g == Glass.clear) { pc = 1.0; }
     if (g == Glass.thick) { pc = 2.0; }
@@ -1447,6 +1475,7 @@ fn slider_impl(ui: @borrows_mut *Ui, title: @borrows []u8, has_icons: bool, lo: 
     if (has_icons) {
         let a: i32 = leaf(ui, rec.K_ICON(), ROW_SLOT(), ROW_SLOT());
         rec.set_lane(&ui.*.rc, a, 0, icon_code(lo) as f64);
+        rec.set_lane(&ui.*.rc, a, 5, 1.0);   // ink on the track side (C7)
         rec.set_role(&ui.*.rc, a, th.R_SECONDARY());
     }
     // A bare slider is its own hit target, so its line is the device minimum.
@@ -1458,6 +1487,7 @@ fn slider_impl(ui: @borrows_mut *Ui, title: @borrows []u8, has_icons: bool, lo: 
     if (has_icons) {
         let b: i32 = leaf(ui, rec.K_ICON(), ROW_SLOT(), ROW_SLOT());
         rec.set_lane(&ui.*.rc, b, 0, icon_code(hi) as f64);
+        rec.set_lane(&ui.*.rc, b, 5, 2.0);
         rec.set_role(&ui.*.rc, b, th.R_SECONDARY());
     }
     stk.close(&ui.*.st);
@@ -1466,7 +1496,10 @@ fn slider_impl(ui: @borrows_mut *Ui, title: @borrows []u8, has_icons: bool, lo: 
 }
 
 // A 0..1 slider with a title and its value above the track, and a glyph in
-// a symmetric slot at either end. Returns the new value.
+// a 24 pt slot at either end (stacked sliders' tracks line up). Each glyph's
+// ink sits on the track side of its slot, so the visible glyph->track gap is
+// sp2 at both ends even when the glyphs differ in size (small sun, large
+// sun). Returns the new value.
 pub fn slider_row(ui: @borrows_mut *Ui, title: @borrows []u8, lo: Icon, hi: Icon, v: f64) f64 {
     return slider_impl(ui, title, true, lo, hi, v);
 }
@@ -1551,6 +1584,7 @@ pub fn divider(ui: @borrows_mut *Ui) void {
 // it with zk.close(ui). Modifiers (zk.full_width, zk.fill_w ...) act on it.
 pub fn window(ui: @borrows_mut *Ui) void {
     let id: i32 = open(ui, 0, 24.0, 24.0, rec.K_GLASS());
+    float_in_row(ui, id);
     rec.set_lane(&ui.*.rc, id, 0, 0.0);
     rec.set_lane(&ui.*.rc, id, 1, 28.0);
     rec.set_lane(&ui.*.rc, id, 2, 2.0);
@@ -3364,6 +3398,11 @@ fn paint_icon(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
             gx = f.x + f.w - gs * 0.21;
         }
         gl.draw_glyph(&ui.*.hs.fb, code - 100, gx, f.y + f.h * 0.5, gs, gc, 1.0);
+        return;
+    }
+    let side: i32 = rec.lane(&ui.*.rc, i, 5) as i32;
+    if (side > 0) {
+        pt.icon_edge(&ui.*.hs.fb, &ui.*.ty, code, f.x, f.y, f.w, f.h, col, ia, side);
         return;
     }
     pt.icon(&ui.*.hs.fb, &ui.*.ty, code, f.x, f.y, f.w, f.h, col, ia);

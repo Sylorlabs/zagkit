@@ -220,7 +220,6 @@ fn display_panel(ui: @borrows_mut *zk.Ui, s: Settings) Settings {
     let n: Settings = s;
     zk.glass(ui, zk.Glass.regular);
     zk.fixed(ui, zk.Dim.panel, zk.Dim.auto);
-    zk.fill_h(ui);
         zk.text(ui, "Display", zk.Type.title);
         zk.section(ui, "Appearance");
             n.appearance = zk.segmented(ui, "Light|Dark|Auto", n.appearance);
@@ -231,7 +230,6 @@ fn display_panel(ui: @borrows_mut *zk.Ui, s: Settings) Settings {
             n.night = zk.toggle_row(ui, zk.Icon.moon, "Night Shift", n.night);
             n.true_tone = zk.toggle_row(ui, zk.Icon.tone, "True Tone", n.true_tone);
         zk.close(ui);
-        zk.spacer(ui);
         zk.divider(ui);
         zk.hstack(ui, zk.Space.sp3, zk.Space.none);
         zk.align(ui, zk.Align.center);

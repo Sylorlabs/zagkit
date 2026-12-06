@@ -148,6 +148,8 @@ pub struct Node {
     cols: i64,    // grid: columns
     maxw: f64,    // max width (pt), 0 = none: clamps the width it would get and
                   // centres it in the space it was offered (CSS max-width + mx-auto)
+    selfal: i64,  // own cross-axis align in a stretching parent (CSS align-self):
+                  // 0 = the parent's, else 1 start 2 center 3 end (hug, placed)
 }
 
 pub struct Frame {
@@ -212,7 +214,7 @@ fn blank() Node {
         .fw = 0.0, .fh = 0.0, .weight = 1.0, .mw = 0.0, .mh = 0.0,
         .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0, .over = 0.0,
         .minw = 0.0 - 1.0, .mnw = 0.0, .scroll = 0, .soff = 0.0, .stick = 0, .cext = 0.0,
-        .ret = 0 - 2, .cols = 1, .maxw = 0.0,
+        .ret = 0 - 2, .cols = 1, .maxw = 0.0, .selfal = 0,
     };
 }
 
@@ -724,8 +726,9 @@ fn arrange_axis(st: @borrows_mut *Stack, hx: bool) void {
                 let k: i32 = n.first as i32;
                 while (k >= 0) {
                     let c: Node = st.*.nodes[k];
-                    let cs: f64 = cross_size(c, hx, avail, n.align);
                     let al: i64 = n.align;
+                    if (al == 0 && c.selfal > 0) { al = c.selfal; }
+                    let cs: f64 = cross_size(c, hx, avail, al);
                     if (hx && c.maxw > 0.0 && cs > c.maxw - 0.01) {
                         cs = m_min(cs, c.maxw);
                         al = 2;   // a capped child centres (mx-auto)
@@ -1000,6 +1003,15 @@ pub fn set_max_w(st: @borrows_mut *Stack, id: i32, w: f64) void {
     if (id < 0 || id >= st.*.count) { return; }
     let n: Node = st.*.nodes[id];
     n.maxw = w;
+    st.*.nodes[id] = n;
+}
+
+// Node `id`'s own cross-axis align (0 = follow the parent; 1 start, 2 center,
+// 3 end). Only a stretching parent defers to it; an explicit parent align wins.
+pub fn set_self_align(st: @borrows_mut *Stack, id: i32, code: i32) void {
+    if (id < 0 || id >= st.*.count) { return; }
+    let n: Node = st.*.nodes[id];
+    n.selfal = code as i64;
     st.*.nodes[id] = n;
 }
 

@@ -110,7 +110,7 @@ Sizing: nodes hug their content; `fill` shares free space; stacks stretch across
 | `zk.field_text(ui, f)` (pass it straight to a call) · `zk.field_len` · `zk.submitted(ui, f)` · `zk.field_clear` · `zk.field_set(ui, f, "x")` · `zk.focus(ui, f)` | — |
 | `if (zk.list_row(ui, zk.Icon.bell, "Alerts", "Banners", "On")) { … }` (Icon.none / "" to omit) | tapped |
 | `zk.nav_row(ui, zk.Icon.wifi, "Wi-Fi", "Home")` · `zk.person_row(ui, "Ada Lovelace", "Hello", "9:41")` | tapped |
-| `zk.card(ui)` … `close` (glass, pad 16, gap 12, radius 20) · `zk.glass(ui, zk.Glass.regular)` … `close` (pad 24) | — |
+| `zk.card(ui)` … `close` (glass, pad 16, gap 12, radius 20) · `zk.glass(ui, zk.Glass.regular)` … `close` (pad 24; in a row it hugs its content at the top, so a footer follows the content; `zk.fill_h` for equal heights) | — |
 | `zk.section(ui, "Appearance")` … `close` · `zk.group(ui)` … `close` (platter; rows get hairlines) | — |
 | `zk.toolbar(ui)` … `close` (glass capsule for icon buttons) | — |
 | `n.open = zk.sheet(ui, n.open)` … `close` (modal glass sheet; tap outside dismisses) | still open |
@@ -123,7 +123,7 @@ Sizing: nodes hug their content; `fill` shares free space; stacks stretch across
 | `zk.image(ui, "assets/photo.png", zk.Dim.d240, zk.Dim.auto, zk.Fit.cover, zk.Radius.lg)` (PNG or SVG; `Fit`: `fill contain cover`; give one size and the other follows the aspect) | — |
 | `zk.avatar_img(ui, "assets/ada.png", zk.Dim.d40)` · `zk.icon_img(ui, "assets/logo.svg", zk.Dim.d24, zk.Role.text)` (tinted) | — |
 | `zk.bubble(ui, "text", zk.Side.me)` · `zk.typing_dots(ui)` | — |
-| `zk.divider(ui)` · `zk.theme(ui, zk.appearance_at(n.i))` | — |
+| `zk.divider(ui)` · `n.i = zk.appearance(ui, n.i)` (applies Light/Dark/Auto and returns the index that agrees with the host: bind the segmented control to it) | — |
 | `zk.window(ui)` … `close` (desktop window: glass, pad sp6, gap sp6, traffic lights first; add `zk.full_width(ui)` beside a panel) | — |
 | `zk.heading(ui, "Control Centre", "Display, devices and media")` (title over a secondary subtitle; "" for none) | — |
 | `zk.section_detail(ui, "Devices", "4 connected")` … `close` (a section whose label row has a trailing detail) | — |
