@@ -63,12 +63,21 @@ pub struct Fb {
     // executor draws.
     rec: @owned(_zag_free) *u8,
     rec_on: i32,
+    // A clip rectangle in device pixels (zk scroll viewports). While on, the
+    // CPU primitives drop writes outside it (fb_blend / fb_add) and recorded
+    // fill and glyph commands carry it to the GPU (render/cmds.zag). Glass and
+    // shadow commands are not clipped.
+    clip_on: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
 }
 
 // Command-list geometry. render/cmds.zag is the only writer and reader; the
 // numbers live here because the framebuffer allocates the buffer.
 pub fn rec_header_bytes() i32 { return 64; }
-pub fn rec_lanes() i32 { return 44; }
+pub fn rec_lanes() i32 { return 48; }   // 44-47: clip (render/cmds.zag)
 pub fn rec_max() i32 { return 8192; }
 pub fn rec_bytes() i32 { return rec_header_bytes() + rec_max() * rec_lanes() * 8; }
 pub fn glyph_max() i32 { return 16384; }
@@ -120,7 +129,29 @@ pub fn fb_new(w: i32, h: i32) Fb {
         .snap_h = hi,
         .rec = _zag_malloc(al.round8(rec_bytes() + glyph_bytes())) as *u8,
         .rec_on = 0,
+        .clip_on = 0, .clip_x0 = 0, .clip_y0 = 0, .clip_x1 = wi, .clip_y1 = hi,
     };
+}
+
+// Reuse a framebuffer's memory at a new pixel size (a window resize): fits
+// when the new surface is no larger than the one it was allocated for.
+// Returns 1 when reshaped. Pixels are not preserved.
+pub fn fb_reshape(fb: @borrows_mut *Fb, w: i32, h: i32) i32 {
+    if (w < 1 || h < 1) { return 0; }
+    let npx: i32 = w * h * 3;
+    if (npx * 4 > fb.*.mem_len) { return 0; }
+    fb.*.w = w;
+    fb.*.h = h;
+    fb.*.off_px = 0;
+    fb.*.off_snap = npx;
+    fb.*.off_blur = npx * 2;
+    fb.*.off_row = npx * 3;
+    fb.*.snap_x = 0;
+    fb.*.snap_y = 0;
+    fb.*.snap_w = w;
+    fb.*.snap_h = h;
+    fb.*.clip_on = 0;
+    return 1;
 }
 
 // Device scale (pixels per point) and the surface size in points.
@@ -165,6 +196,27 @@ pub fn fb_glyphs(fb: @borrows_mut *Fb) i64 {
 // Reads clamp, writes are dropped outside the frame: a material that overhangs
 // the canvas must not produce a hard edge where its shader samples.
 
+// Clip every later primitive to the device-pixel box [x0, x1) x [y0, y1).
+pub fn fb_clip(fb: @borrows_mut *Fb, x0: i32, y0: i32, x1: i32, y1: i32) void {
+    fb.*.clip_on = 1;
+    fb.*.clip_x0 = x0;
+    fb.*.clip_y0 = y0;
+    fb.*.clip_x1 = x1;
+    fb.*.clip_y1 = y1;
+}
+
+pub fn fb_unclip(fb: @borrows_mut *Fb) void { fb.*.clip_on = 0; }
+pub fn fb_clipped(fb: @borrows *Fb) bool { return fb.*.clip_on != 0; }
+pub fn fb_clip_x0(fb: @borrows *Fb) i32 { return fb.*.clip_x0; }
+pub fn fb_clip_y0(fb: @borrows *Fb) i32 { return fb.*.clip_y0; }
+pub fn fb_clip_x1(fb: @borrows *Fb) i32 { return fb.*.clip_x1; }
+pub fn fb_clip_y1(fb: @borrows *Fb) i32 { return fb.*.clip_y1; }
+
+fn in_clip(fb: @borrows *Fb, x: i32, y: i32) bool {
+    if (fb.*.clip_on == 0) { return true; }
+    return x >= fb.*.clip_x0 && y >= fb.*.clip_y0 && x < fb.*.clip_x1 && y < fb.*.clip_y1;
+}
+
 pub fn fb_inside(fb: @borrows *Fb, x: i32, y: i32) bool {
     return x >= 0 && y >= 0 && x < fb.*.w && y < fb.*.h;
 }
@@ -194,7 +246,7 @@ pub fn fb_set(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3) void {
 // Source-over in linear light; `a` is coverage*alpha in [0,1].
 pub fn fb_blend(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3, a: f64) void {
     if (a <= 0.0) { return; }
-    if (!fb_inside(fb, x, y)) { return; }
+    if (!fb_inside(fb, x, y) || !in_clip(fb, x, y)) { return; }
     let ia: f64 = 1.0 - a;
     let o: i32 = fb.*.off_px + (y * fb.*.w + x) * 3;
     let r: f64 = fb.*.mem[o] * ia + c.x * a;
@@ -208,7 +260,7 @@ pub fn fb_blend(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3, a: f64) void {
 // Additive light: emissive layers, bloom seeds, specular glints.
 pub fn fb_add(fb: @borrows_mut *Fb, x: i32, y: i32, c: m.V3, a: f64) void {
     if (a <= 0.0) { return; }
-    if (!fb_inside(fb, x, y)) { return; }
+    if (!fb_inside(fb, x, y) || !in_clip(fb, x, y)) { return; }
     let o: i32 = fb.*.off_px + (y * fb.*.w + x) * 3;
     let r: f64 = fb.*.mem[o] + c.x * a;
     let g: f64 = fb.*.mem[o + 1] + c.y * a;

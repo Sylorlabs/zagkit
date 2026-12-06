@@ -60,6 +60,38 @@ pub fn fill_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
     }
 }
 
+// The outline of a rounded box (a ring when r = w / 2 = h / 2): the band of
+// `width` centred on the box's edge.
+pub fn stroke_box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                  radius: f64, width: f64, c: m.V3, a: f64) void {
+    let s: f64 = hdr.fb_scale(fb);
+    x = x * s; y = y * s; w = w * s; h = h * s; radius = radius * s;
+    let hw: f64 = width * s * 0.5;
+    if (hdr.fb_recording(fb)) {
+        cmds.stroke(fb, x, y, w, h, radius, hw * 2.0, c, a);
+        return;
+    }
+    let x0: i32 = m.floor_d(x - hw - 1.0) as i32;
+    let x1: i32 = m.ceil_d(x + w + hw + 1.0) as i32;
+    let y0: i32 = m.floor_d(y - hw - 1.0) as i32;
+    let y1: i32 = m.ceil_d(y + h + hw + 1.0) as i32;
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    let py: i32 = y0;
+    while (py < y1) {
+        let px: i32 = x0;
+        while (px < x1) {
+            let fx: f64 = (px as f64) + 0.5;
+            let fy: f64 = (py as f64) + 0.5;
+            let d: f64 = m.abs_d(sdf_box(cx, cy, w * 0.5, h * 0.5, radius, fx, fy)) - hw;
+            let cov: f64 = m.saturate(0.5 - d);
+            if (cov > 0.0) { hdr.fb_blend(fb, px, py, c, a * cov); }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
 pub fn fill_circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
                    c: m.V3, a: f64) void {
     let s: f64 = hdr.fb_scale(fb);

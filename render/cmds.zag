@@ -49,6 +49,7 @@ pub fn k_glow_box() i32 { return 6; }
 pub fn k_rings() i32 { return 7; }
 pub fn k_bands() i32 { return 8; }
 pub fn k_grain() i32 { return 9; }
+pub fn k_stroke() i32 { return 10; }   // rounded-box outline, width in p0
 pub fn k_copy_bg() i32 { return 100; }
 pub fn k_glass() i32 { return 101; }
 pub fn k_glyph() i32 { return 102; }
@@ -86,6 +87,15 @@ fn record(fb: @borrows_mut *hdr.Fb, kind: i32) i32 {
         k = k + 1;
     }
     base[o] = kind as f64;
+    // Every kind carries the framebuffer's clip (device px) in lanes 44-47
+    // (x0 y0 x1 y1; x1 <= x0 = none). The executor narrows fill dispatches,
+    // glass composites and shadow blends to it (render/gpu.zag).
+    if (hdr.fb_clipped(fb)) {
+        base[o + 44] = hdr.fb_clip_x0(fb) as f64;
+        base[o + 45] = hdr.fb_clip_y0(fb) as f64;
+        base[o + 46] = hdr.fb_clip_x1(fb) as f64;
+        base[o + 47] = hdr.fb_clip_y1(fb) as f64;
+    }
     return i;
 }
 
@@ -135,6 +145,17 @@ pub fn box(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
     put(fb, i, 5, r);
     put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
     put(fb, i, 12, a);
+}
+
+// The outline of a rounded box: the band |sdf| <= width / 2 (lane 13).
+pub fn stroke(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+              width: f64, c: m.V3, a: f64) void {
+    let i: i32 = record(fb, k_stroke());
+    put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
+    put(fb, i, 5, r);
+    put(fb, i, 6, c.x); put(fb, i, 7, c.y); put(fb, i, 8, c.z);
+    put(fb, i, 12, a);
+    put(fb, i, 13, width);
 }
 
 pub fn circle(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64,
@@ -215,8 +236,18 @@ pub fn glyph_run(fb: @borrows_mut *hdr.Fb, offset: i32, n: i32,
     put(fb, i, 5, c.x); put(fb, i, 6, c.y); put(fb, i, 7, c.z);
     put(fb, i, 8, a);
     // Clip rectangle in device pixels (lanes 9-12); coverage is scaled by the
-    // pixel's fractional overlap with it.
-    put(fb, i, 9, cx0); put(fb, i, 10, cy0); put(fb, i, 11, cx1); put(fb, i, 12, cy1);
+    // pixel's fractional overlap with it. The framebuffer's clip narrows it.
+    let x0: f64 = cx0;
+    let y0: f64 = cy0;
+    let x1: f64 = cx1;
+    let y1: f64 = cy1;
+    if (hdr.fb_clipped(fb)) {
+        x0 = m.max_d(x0, hdr.fb_clip_x0(fb) as f64);
+        y0 = m.max_d(y0, hdr.fb_clip_y0(fb) as f64);
+        x1 = m.min_d(x1, hdr.fb_clip_x1(fb) as f64);
+        y1 = m.min_d(y1, hdr.fb_clip_y1(fb) as f64);
+    }
+    put(fb, i, 9, x0); put(fb, i, 10, y0); put(fb, i, 11, x1); put(fb, i, 12, y1);
 }
 
 // The Glass and the shadow numbers arrive in POINTS; the record holds device

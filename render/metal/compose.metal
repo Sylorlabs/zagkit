@@ -173,6 +173,10 @@ struct Comp {
     float ph;
     float fw;
     float fh;
+    float cx0;   // clip (device px); cx1 <= cx0 = none
+    float cy0;
+    float cx1;
+    float cy1;
 };
 
 kernel void compose(device const float *src [[buffer(0)]],
@@ -188,6 +192,7 @@ kernel void compose(device const float *src [[buffer(0)]],
     int px = int(c.ox) + x;
     int py = int(c.oy) + y;
     if (px < 0 || py < 0 || px >= int(c.fw) || py >= int(c.fh)) return;
+    if (c.cx1 > c.cx0 && (float(px) < c.cx0 || float(py) < c.cy0 || float(px) >= c.cx1 || float(py) >= c.cy1)) return;
     int di = (py * int(c.fw) + px) * 3;
     put_over(dst, di, float3(src[si], src[si + 1], src[si + 2]), cov);
 }
@@ -200,6 +205,10 @@ struct SA {
     float bh;
     float fw;
     float fh;
+    float cx0;   // clip (device px); cx1 <= cx0 = none
+    float cy0;
+    float cx1;
+    float cy1;
 };
 
 kernel void alpha_blend(device const float *a [[buffer(0)]],
@@ -214,6 +223,7 @@ kernel void alpha_blend(device const float *a [[buffer(0)]],
     int px = int(s.ox) + x;
     int py = int(s.oy) + y;
     if (px < 0 || py < 0 || px >= int(s.fw) || py >= int(s.fh)) return;
+    if (s.cx1 > s.cx0 && (float(px) < s.cx0 || float(py) < s.cy0 || float(px) >= s.cx1 || float(py) >= s.cy1)) return;
     int di = (py * int(s.fw) + px) * 3;
     put_over(dst, di, float3(0.0f), v);
 }
@@ -228,7 +238,7 @@ kernel void alpha_blend(device const float *a [[buffer(0)]],
 // render/gpu_glass.zag. Kinds must match the constants there.
 struct F {
     float kind;   // 0 box, 1 circle, 2 vgrad, 3 hgrad, 4 capsule,
-                  // 5 glow, 6 glow_box, 7 rings, 8 bands, 9 grain
+                  // 5 glow, 6 glow_box, 7 rings, 8 bands, 9 grain, 10 stroke
     float ox;
     float oy;
     float fw;
@@ -264,6 +274,11 @@ kernel void fill(device float *fb [[buffer(0)]],
     if (kind == 0) {
         float d = round_box(u.x + u.w * 0.5f, u.y + u.h * 0.5f,
                             u.w * 0.5f, u.h * 0.5f, u.r, fx, fy);
+        put_over(fb, i, col, u.a * sat(0.5f - d));
+    } else if (kind == 10) {
+        // Rounded-box outline: the band |sdf| <= p0 / 2 (render/draw.zag stroke_box).
+        float d = fabs(round_box(u.x + u.w * 0.5f, u.y + u.h * 0.5f,
+                                 u.w * 0.5f, u.h * 0.5f, u.r, fx, fy)) - u.p0 * 0.5f;
         put_over(fb, i, col, u.a * sat(0.5f - d));
     } else if (kind == 1) {
         float d = length(float2(fx - u.x, fy - u.y)) - u.r;
