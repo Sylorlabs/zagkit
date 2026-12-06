@@ -1,0 +1,66 @@
+// demo/zk_centre_replay.zag — the OFFLINE host replaying the Control Centre tour.
+//
+// The reference for `zk_centre_live --script --exact --snap-frames`: the same
+// view, the same pointer per declaration (zk/script.zag TOUR_CENTRE), the same
+// fixed 1/30 s step and the same appearance morph, rendered by zk/host.zag
+// instead of presented to a window. Compare DIR/f<N>.png from both.
+//
+//   zk_centre_replay /tmp/scratch.png auto 2 --snap-frames 3,40,155 /tmp/rf
+
+@import("std:rt")
+@import("../zk.zag") as zk
+@import("../zk/host.zag") as hst  // lint:allow Z008
+@import("../zk/morph.zag") as morph  // lint:allow Z008
+@import("../zk/script.zag") as script  // lint:allow Z008
+@import("zk_centre.zag") as app
+
+fn arg_index(name: @borrows []u8) i32 {
+    let i: i32 = 1;
+    while (i < _zag_argc()) {
+        if (_zag_strcmp(_zag_arg(i), name)) { return i; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main() i32 {
+    let sf: i32 = arg_index("--snap-frames");
+    if (sf == 0 || sf + 2 >= _zag_argc()) {
+        _zag_println("usage: zk_centre_replay scratch.png auto 2 --snap-frames a,b,c DIR");
+        return 1;
+    }
+    let tour: i32 = script.TOUR_CENTRE();
+    let ui: zk.Ui = zk.ui_new(zk.Device.desktop);
+    ui.frames_want = 2147483647;
+    let mo: morph.Morph = morph.morph_new();
+    let s: app.Centre = app.initial();
+    let pathbuf: *u8 = _zag_malloc(1024) as *u8;
+    let lst: []u8 = _zag_arg(sf + 1);
+    let want_max: i32 = script.list_max(lst);
+    let k: i32 = 0;
+    zk.test_pointer(&ui, script.tour_x(tour, 0), script.tour_y(tour, 0), script.tour_down(tour, 0) != 0);
+    let go: bool = true;
+    while (go) {
+        go = zk.frame(&ui);
+        if (go) {
+            // zk.frame settled declaration k-1 into the host's buffer.
+            ui.io.dt = script.dt();
+            if (k >= 1 && script.in_list(lst, k - 1)) {
+                let plen: i32 = script.frame_path(_zag_arg(sf + 2), k - 1, pathbuf);
+                let wr: i32 = hst.host_write(&ui.hs, pathbuf[0..plen]);
+                _zag_print("replay-frame "); print_i32(k - 1); _zag_print(" rc="); print_i32(wr); _zag_println("");
+            }
+            if (k > want_max) {
+                go = false;
+            } else {
+                s = app.centre(&ui, s);
+                ui.theme = morph.step(&mo, ui.theme, script.dt());
+                zk.test_pointer(&ui, script.tour_x(tour, k + 1), script.tour_y(tour, k + 1), script.tour_down(tour, k + 1) != 0);
+                k = k + 1;
+            }
+        }
+    }
+    zk.ui_free(&ui);
+    _zag_free(pathbuf as *i8);
+    return 0;
+}

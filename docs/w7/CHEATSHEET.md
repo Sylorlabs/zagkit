@@ -4,11 +4,11 @@ One import. No numbers. Every opener gets a `zk.close(ui)`. Run it and fix every
 
 ## Rules
 1. `@import("zagkit/zk.zag") as zk` (inside this repo: `@import("../zk.zag") as zk`). Never import `render/`, `ui/`, `kit/`, `gfx/`, `core/`, `zk/`, `host/` (lint Z008).
-2. Openers, each closed by `zk.close(ui)`: `screen vstack hstack zstack grid scroll glass card toolbar section group sheet` (lint Z005).
+2. Openers, each closed by `zk.close(ui)`: `screen vstack hstack zstack grid scroll glass window card toolbar section section_detail group sheet` (lint Z005).
 3. Never type a number for layout or colour: `zk.Space.*`, `zk.Dim.*`, `zk.Radius.*`, `zk.Type.*`, `zk.Role.*`, `zk.Tone.*`.
 4. Controls are value in, value out: `n.x = zk.toggle(ui, "X", n.x);`. Buttons and rows return `true` once per tap.
 5. In a loop, call `zk.key(ui, i)` first (lint Z006).
-6. Modifiers act on the node just opened, added or closed: `fill_w fill_h fill fixed max_w full_width align justify pad_xy color radius elevation truncate lines text_align secure stick_to_bottom tab_icons nav_subtitle dock_running`.
+6. Modifiers act on the node just opened, added or closed: `fill_w fill_h fill fixed max_w full_width align justify pad_xy color radius elevation truncate lines text_align secure stick_to_bottom tab_icons nav_subtitle dock_running dock_tints tint`.
 8. Never size a screen for the desktop yourself: zk caps widths for you (see "Safe widths"). Write the phone layout; it looks intentional on a desktop window too.
 7. Check: `./tools/build_lint.sh && out/zagkit_lint app.zag` must print `0 finding(s)`; the run must print `audit=0 (clean)`. `// lint:allow Z00x` at the end of a line silences that one finding.
 
@@ -84,7 +84,8 @@ Sizing: nodes hug their content; `fill` shares free space; stacks stretch across
 | `Tone` | `neutral, accent, success, warning, danger` (pills) |
 | `Btn` | `primary, secondary, tinted, plain, destructive, glass` |
 | `Lines` | `l1 … l6`; `TextAlign`: `start, center, end`; `Axis`: `vertical, horizontal`; `Side`: `me, them`; `Cols`: `c1 … c6` |
-| `Art` | `sunset, ocean, forest, grape, ember, mono` (procedural artwork) |
+| `Art` | `sunset, ocean, forest, grape, ember, mono, dusk` (procedural artwork; `dusk` is the Control Centre's album art) |
+| `Hue` | `auto, blue, green, orange, yellow, red, pink, purple, indigo, teal, gray` (tile colours; `auto` = the icon's own: display blue, headphones pink, keyboard gray, trackpad indigo, app marks their app's) |
 | `Fit` | `fill, contain, cover` (images; paths: absolute, next to the app, or under `$ZAGKIT_ROOT`; a missing file draws a faint placeholder and logs once) |
 | `Elev` / `Motion` / `Glass` | `flat raised floating overlay` / `snappy smooth bouncy gentle` / `regular clear thick` (menus and sheets use a light popover frost by themselves) |
 | `Device` | `desktop` (36 pt controls, 28 pt min target, rows 44), `tablet`, `phone` (44 / 44, rows 52) |
@@ -123,8 +124,14 @@ Sizing: nodes hug their content; `fill` shares free space; stacks stretch across
 | `zk.avatar_img(ui, "assets/ada.png", zk.Dim.d40)` · `zk.icon_img(ui, "assets/logo.svg", zk.Dim.d24, zk.Role.text)` (tinted) | — |
 | `zk.bubble(ui, "text", zk.Side.me)` · `zk.typing_dots(ui)` | — |
 | `zk.divider(ui)` · `zk.theme(ui, zk.appearance_at(n.i))` | — |
+| `zk.window(ui)` … `close` (desktop window: glass, pad sp6, gap sp6, traffic lights first; add `zk.full_width(ui)` beside a panel) | — |
+| `zk.heading(ui, "Control Centre", "Display, devices and media")` (title over a secondary subtitle; "" for none) | — |
+| `zk.section_detail(ui, "Devices", "4 connected")` … `close` (a section whose label row has a trailing detail) | — |
+| `n.media = zk.now_playing(ui, zk.Art.dusk, "Title", "Artist", n.media)` (art, eyebrow, title, artist, transport, scrubber; state `zk.Media{ .elapsed = 102, .total = 248, .playing = true }`) | edited Media |
+| `n.playing = zk.transport(ui, n.playing)` · `n.at = zk.scrubber(ui, n.at, n.total)` (the media card's parts) | new value |
+| `zk.tint(ui, zk.Hue.pink)` after a `list_row` / `nav_row` / `picker_row` (its tile colour) · `zk.dock_tints(ui, a, b, c, d, e)` after `zk.dock` | — |
 
-Icons: `sun_lo sun_hi speaker speaker_hi moon tone check play pause back forward display headphones keyboard trackpad chevron chevron_left chevron_down updown plus minus xmark search person gear bell chat home mail lock photo heart arrow_up ellipsis wifi bluetooth clock trash star bolt` (`none` = no icon).
+Icons: `sun_lo sun_hi speaker speaker_hi moon tone check play pause back forward display headphones keyboard trackpad chevron chevron_left chevron_down updown plus minus xmark search person gear bell chat home mail lock photo heart arrow_up ellipsis wifi bluetooth clock trash star bolt`, and the dock's app marks `app_files app_music app_notes app_settings app_messages` (`none` = no icon).
 
 ## Ten screens (compiled and audited in demo/zk_examples.zag)
 Each is a view function; `main` is the skeleton's. `zk_examples out.png dark 2 phone p0..p9` renders them.

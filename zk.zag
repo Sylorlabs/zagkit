@@ -98,7 +98,10 @@ pub enum Tone { neutral, accent, success, warning, danger }
 pub enum Side { me, them }
 pub enum Cols { c1, c2, c3, c4, c5, c6 }
 // Procedural artwork (album art, photo placeholders).
-pub enum Art { sunset, ocean, forest, grape, ember, mono }
+pub enum Art { sunset, ocean, forest, grape, ember, mono, dusk }
+// Named tile colours for zk.tint / zk.dock_tints (`auto` = the icon's own:
+// a display is blue, headphones pink, a keyboard gray; app marks their app's).
+pub enum Hue { auto, blue, green, orange, yellow, red, pink, purple, indigo, teal, gray }
 // How an image fills its box: stretch, letterbox (keep aspect), or crop (keep aspect).
 pub enum Fit { fill, contain, cover }
 // Editing keys a host delivers (zk.input_key).
@@ -108,10 +111,16 @@ pub enum Icon { none, sun_lo, sun_hi, speaker, speaker_hi, moon, tone, check, pl
                 display, headphones, keyboard, trackpad,
                 chevron, chevron_left, chevron_down, updown, plus, minus, xmark, search, person,
                 gear, bell, chat, home, mail, lock, photo, heart, arrow_up, ellipsis, wifi,
-                bluetooth, clock, trash, star, bolt }
+                bluetooth, clock, trash, star, bolt,
+                app_files, app_music, app_notes, app_settings, app_messages }
 
 // A text field's handle (zk.text_field / zk.search_field / zk.composer).
 pub struct Field { id: i32, }
+
+// What a media card shows and edits (zk.now_playing): the play head and the
+// track length in seconds, and whether it is playing. Keep it in your state:
+//   .media = zk.Media{ .elapsed = 102, .total = 248, .playing = true }
+pub struct Media { elapsed: i64, total: i64, playing: bool, }
 
 pub fn space_pt(s: Space) f64 {
     switch (s) {
@@ -249,8 +258,55 @@ fn icon_code(i: Icon) i32 {
         .trash => { return 100 + gl.G_TRASH(); }
         .star => { return 100 + gl.G_STAR(); }
         .bolt => { return 100 + gl.G_BOLT(); }
+        .app_files => { return icons.DOCK_BASE(); }
+        .app_music => { return icons.DOCK_BASE() + icons.DOCK_STEPS(); }
+        .app_notes => { return icons.DOCK_BASE() + icons.DOCK_STEPS() * 2; }
+        .app_settings => { return icons.DOCK_BASE() + icons.DOCK_STEPS() * 3; }
+        .app_messages => { return icons.DOCK_BASE() + icons.DOCK_STEPS() * 4; }
     }
     return 0 - 1;
+}
+
+// A Hue's tile code (zk/theme.zag hue_col; 0 = auto).
+fn hue_code(h: Hue) i64 {
+    switch (h) {
+        .auto => { return 0; }
+        .blue => { return 1; }
+        .green => { return 2; }
+        .orange => { return 3; }
+        .yellow => { return 4; }
+        .red => { return 5; }
+        .pink => { return 6; }
+        .purple => { return 7; }
+        .indigo => { return 8; }
+        .teal => { return 9; }
+        .gray => { return 10; }
+    }
+    return 0;
+}
+
+// An app mark's index (0 files .. 4 messages) from its draw code, or -1.
+fn app_mark(code: i32) i32 {
+    let b: i32 = icons.DOCK_BASE();
+    if (code < b || code >= b + icons.DOCK_STEPS() * 5) { return 0 - 1; }
+    return (code - b) / icons.DOCK_STEPS();
+}
+
+// The colour an icon's tile takes when the app does not tint it: the device
+// and app marks have their own (a display is blue, headphones pink); others 0
+// (picked by a hash of the title).
+fn code_hue(code: i32) i64 {
+    if (code == icons.I_DISPLAY()) { return 1; }
+    if (code == icons.I_HEADPHONES()) { return 6; }
+    if (code == icons.I_KEYBOARD()) { return 10; }
+    if (code == icons.I_TRACKPAD()) { return 8; }
+    let a: i32 = app_mark(code);
+    if (a == 0) { return 1; }
+    if (a == 1) { return 6; }
+    if (a == 2) { return 4; }
+    if (a == 3) { return 10; }
+    if (a == 4) { return 2; }
+    return 0;
 }
 
 fn fit_code(f: Fit) i32 {
@@ -1488,6 +1544,174 @@ pub fn divider(ui: @borrows_mut *Ui) void {
     stk.fill_w(&ui.*.st);
 }
 
+// ── desktop: windows, headings, media ──────────────────────────────────────
+
+// A desktop window: a liquid-glass surface (pad sp6, gap sp6, radius xxl,
+// floating) whose first row is its traffic lights. Its content follows; close
+// it with zk.close(ui). Modifiers (zk.full_width, zk.fill_w ...) act on it.
+pub fn window(ui: @borrows_mut *Ui) void {
+    let id: i32 = open(ui, 0, 24.0, 24.0, rec.K_GLASS());
+    rec.set_lane(&ui.*.rc, id, 0, 0.0);
+    rec.set_lane(&ui.*.rc, id, 1, 28.0);
+    rec.set_lane(&ui.*.rc, id, 2, 2.0);
+    let _l: i32 = leaf(ui, rec.K_LIGHTS(), lk.LIGHT_D() * 3.0 + lk.LIGHT_GAP() * 2.0, lk.LIGHT_D());
+    stk.set_last(&ui.*.st, id);
+}
+
+// A screen or window heading: the title (Type.title) over a subtitle
+// (Type.body, Role.text_secondary; "" for none), 4 pt apart.
+pub fn heading(ui: @borrows_mut *Ui, title: @borrows []u8, subtitle: @borrows []u8) void {
+    let id: i32 = open(ui, 0, 4.0, 0.0, rec.K_STACK());
+    text(ui, title, Type.title);
+    if (subtitle.len > 0) {
+        text(ui, subtitle, Type.body);
+        rec.set_role(&ui.*.rc, stk.last_id(&ui.*.st), th.R_SECONDARY());
+    }
+    stk.close(&ui.*.st);
+    stk.set_last(&ui.*.st, id);
+}
+
+// A titled section with a trailing detail on its label row ("Devices" ...
+// "4 connected"). Close it with zk.close(ui).
+pub fn section_detail(ui: @borrows_mut *Ui, label: @borrows []u8, detail: @borrows []u8) void {
+    let id: i32 = open(ui, 0, 12.0, 0.0, rec.K_SECTION());
+    let _r: i32 = open(ui, 1, 8.0, 0.0, rec.K_STACK());
+    text(ui, label, Type.label);
+    truncate(ui);
+    spacer(ui);
+    text(ui, detail, Type.footnote);
+    stk.close(&ui.*.st);
+    stk.set_last(&ui.*.st, id);
+}
+
+// A transport button: `kind` 6 the play disc, 7 a bare glyph whose ink sits
+// on its box's left edge, 8 on its right edge. `key` is its identity (stable
+// while `name`, its accessible name, changes: "Play" / "Pause").
+fn tbtn(ui: @borrows_mut *Ui, key: @borrows []u8, name: @borrows []u8, code: i32, kind: f64, size: f64) bool {
+    let h: i64 = ident(ui, rec.K_ICONBTN(), key);
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let hit: bool = state.clicked(&ui.*.io, sl);
+    let id: i32 = leaf(ui, rec.K_ICONBTN(), size, size);
+    bind(ui, id, sl, d0);
+    rec.set_lane(&ui.*.rc, id, 0, kind);
+    rec.set_lane(&ui.*.rc, id, 1, code as f64);
+    rec.set_str(&ui.*.rc, id, name);
+    return hit;
+}
+
+// Media transport: back, the play / pause disc, forward (12 pt apart; the
+// outer glyphs' ink on the row's edges). Returns the new playing state.
+pub fn transport(ui: @borrows_mut *Ui, playing: bool) bool {
+    let np: bool = playing;
+    let id: i32 = open(ui, 1, 12.0, 0.0, rec.K_STACK());
+    stk.align_i(&ui.*.st, 2);
+    let side: f64 = min_target(ui);
+    let _b: bool = tbtn(ui, "Previous", "Previous", icons.I_BACK(), 7.0, side);
+    let code: i32 = icons.I_PLAY();
+    let name: []u8 = "Play";
+    if (playing) { code = icons.I_PAUSE(); name = "Pause"; }
+    if (tbtn(ui, "Play/Pause", name, code, 6.0, ctl_h(ui) + 4.0)) { np = !playing; }
+    let _f: bool = tbtn(ui, "Next", "Next", icons.I_FWD(), 8.0, side);
+    stk.close(&ui.*.st);
+    stk.set_last(&ui.*.st, id);
+    return np;
+}
+
+// A scrubber: elapsed time, a draggable track, remaining time ("1:42 ---o---
+// -2:26"), across its column. Returns the new elapsed seconds.
+pub fn scrubber(ui: @borrows_mut *Ui, elapsed: i64, total: i64) i64 {
+    let h: i64 = ident(ui, rec.K_SCRUB(), "");
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let tot: i64 = total;
+    if (tot < 1) { tot = 1; }
+    let ne: i64 = elapsed;
+    if (state.held(&ui.*.io, sl) && ui.*.io.down != 0) {
+        let tx: f64 = state.rect_x(&ui.*.io, sl);
+        let tw: f64 = state.rect_w(&ui.*.io, sl);
+        let kd: f64 = lk.SCRUB_KNOB();
+        if (tw > kd) {
+            let u: f64 = m.saturate((ui.*.io.mx - tx - kd * 0.5) / (tw - kd));
+            ne = (u * (tot as f64) + 0.5) as i64;
+        }
+    }
+    if (ne < 0) { ne = 0; }
+    if (ne > tot) { ne = tot; }
+    let row: i32 = open(ui, 1, 12.0, 0.0, rec.K_STACK());
+    stk.align_i(&ui.*.st, 2);
+    stk.fill_w(&ui.*.st);
+    text_time(ui, ne, Type.caption);
+    let tr: i32 = leaf(ui, rec.K_SCRUB(), 0.0, min_target(ui));
+    stk.fill_w(&ui.*.st);
+    bind(ui, tr, sl, d0);
+    rec.set_ph(&ui.*.rc, tr, h);
+    rec.set_lane(&ui.*.rc, tr, 0, (ne as f64) / (tot as f64));
+    // "-2:26": the remaining time, signed.
+    let n: i32 = fmt_time(tot - ne, ui.*.scratch);
+    let k: i32 = n;
+    while (k > 0) {
+        ui.*.scratch[k] = ui.*.scratch[k - 1];
+        k = k - 1;
+    }
+    ui.*.scratch[0] = 45;
+    text_scratch(ui, n + 1, th.T_CAPTION());
+    stk.close(&ui.*.st);
+    stk.set_last(&ui.*.st, row);
+    return ne;
+}
+
+// A now-playing card: the artwork (88 pt), "Now playing", the title and the
+// artist, the transport on the title block's centre line, and a scrubber
+// below; tinted by its artwork. Returns the edited Media (play / pause, the
+// scrubbed position).
+pub fn now_playing(ui: @borrows_mut *Ui, a: Art, title: @borrows []u8, artist: @borrows []u8, md: Media) Media {
+    let n: Media = md;
+    let card: i32 = open(ui, 1, 20.0, 20.0, rec.K_MEDIA());
+    stk.align_i(&ui.*.st, 2);
+    artwork(ui, a, Dim.d88, Radius.md);
+    rec.set_lane(&ui.*.rc, card, 0, rec.lane(&ui.*.rc, stk.last_id(&ui.*.st), 0));
+    rec.set_lane(&ui.*.rc, card, 1, radius_pt(Radius.lg));
+    let _c: i32 = open(ui, 0, 0.0, 0.0, rec.K_STACK());
+    stk.fill_w(&ui.*.st);
+    stk.justify_i(&ui.*.st, 3);
+    let _t: i32 = open(ui, 1, 12.0, 0.0, rec.K_STACK());
+    stk.align_i(&ui.*.st, 2);
+    let _b: i32 = open(ui, 0, 0.0, 0.0, rec.K_STACK());
+    stk.fill_w(&ui.*.st);
+    text(ui, "Now playing", Type.label);
+    truncate(ui);
+    text(ui, title, Type.headline);
+    truncate(ui);
+    text(ui, artist, Type.body);
+    rec.set_role(&ui.*.rc, stk.last_id(&ui.*.st), th.R_SECONDARY());
+    truncate(ui);
+    stk.close(&ui.*.st);
+    n.playing = transport(ui, n.playing);
+    stk.close(&ui.*.st);
+    n.elapsed = scrubber(ui, n.elapsed, n.total);
+    stk.close(&ui.*.st);
+    stk.close(&ui.*.st);
+    stk.set_last(&ui.*.st, card);
+    return n;
+}
+
+// The colour of the tile in the row (or icon) just declared: zk.tint(ui,
+// zk.Hue.pink) after a list_row / nav_row / picker_row.
+pub fn tint(ui: @borrows_mut *Ui, h: Hue) void {
+    let t: i32 = stk.last_id(&ui.*.st);
+    if (t < 0) { return; }
+    let e: i32 = stk.subtree_end(&ui.*.st, t);
+    let j: i32 = t;
+    while (j <= e) {
+        if (rec.kind(&ui.*.rc, j) == rec.K_ICON() && rec.lane(&ui.*.rc, j, 1) > 0.5) {
+            rec.set_lane(&ui.*.rc, j, 3, hue_code(h) as f64);
+            return;
+        }
+        j = j + 1;
+    }
+}
+
 // ── list rows ──────────────────────────────────────────────────────────────
 //
 // One anatomy: inset 16 | lead (30 pt tile or 40 pt avatar) | 12 | title over
@@ -1520,6 +1744,7 @@ fn lrow(ui: @borrows_mut *Ui, i: Icon, title: @borrows []u8, sub: @borrows []u8,
         rec.set_lane(&ui.*.rc, t, 0, ic as f64);
         rec.set_lane(&ui.*.rc, t, 1, 1.0);
         rec.set_lane(&ui.*.rc, t, 2, state.hash_str(5, title) as f64);
+        rec.set_lane(&ui.*.rc, t, 3, code_hue(ic) as f64);
         lead = inset + lk.TILE() + ROW_GAP();
     }
     rec.set_lane(&ui.*.rc, row, 1, lead);
@@ -1539,8 +1764,11 @@ fn lrow(ui: @borrows_mut *Ui, i: Icon, title: @borrows []u8, sub: @borrows []u8,
         truncate(ui);
     }
     if (chevron) {
-        let cv: i32 = leaf(ui, rec.K_ICON(), 12.0, 16.0);
+        // An ink-wide slot, the glyph's ink on its right edge: the chevron
+        // sits on the trailing inset (16), as the tile sits on the leading one.
+        let cv: i32 = leaf(ui, rec.K_ICON(), 6.0, 16.0);
         rec.set_lane(&ui.*.rc, cv, 0, (100 + gl.G_CHEVRON()) as f64);
+        rec.set_lane(&ui.*.rc, cv, 4, 1.0);
         rec.set_role(&ui.*.rc, cv, th.R_SECONDARY());
     }
     stk.close(&ui.*.st);
@@ -1659,6 +1887,7 @@ pub fn artwork(ui: @borrows_mut *Ui, a: Art, size: Dim, r: Radius) void {
     if (a == Art.grape) { c = 3.0; }
     if (a == Art.ember) { c = 4.0; }
     if (a == Art.mono) { c = 5.0; }
+    if (a == Art.dusk) { c = 6.0; }
     rec.set_lane(&ui.*.rc, id, 0, c);
     let rr: f64 = radius_pt(r);
     if (rr <= 0.0) { rr = 14.0; }
@@ -2303,6 +2532,7 @@ pub fn picker_row(ui: @borrows_mut *Ui, i: Icon, title: @borrows []u8, labels: @
         rec.set_lane(&ui.*.rc, t, 0, ic as f64);
         rec.set_lane(&ui.*.rc, t, 1, 1.0);
         rec.set_lane(&ui.*.rc, t, 2, state.hash_str(5, title) as f64);
+        rec.set_lane(&ui.*.rc, t, 3, code_hue(ic) as f64);
         lead = inset + lk.TILE() + ROW_GAP();
     }
     rec.set_lane(&ui.*.rc, row, 1, lead);
@@ -2360,7 +2590,7 @@ fn apply_caps(ui: @borrows_mut *Ui) void {
                 } else if (k == rec.K_STACK() || k == rec.K_GRID()) {
                     cap = dim_pt(Dim.wide);
                 }
-            } else if (surface && !bounded(ui, i)) {
+            } else if (surface && !bounded(ui, i) && !in_glass(ui, i)) {
                 cap = dim_pt(Dim.readable);
                 if (is_form(ui, i)) { cap = dim_pt(Dim.form); }
             }
@@ -2368,6 +2598,17 @@ fn apply_caps(ui: @borrows_mut *Ui) void {
         }
         i = i + 1;
     }
+}
+
+// Inside a glass surface (a window, panel or card): a surface nested there
+// follows its container's width, it is not capped again.
+fn in_glass(ui: @borrows *Ui, i: i32) bool {
+    let p: i32 = parent_of(ui, i);
+    while (p >= 0) {
+        if (rec.kind(&ui.*.rc, p) == rec.K_GLASS()) { return true; }
+        p = parent_of(ui, p);
+    }
+    return false;
 }
 
 fn parent_of(ui: @borrows *Ui, i: i32) i32 {
@@ -2526,12 +2767,23 @@ pub fn dock(ui: @borrows_mut *Ui, labels: @borrows []u8, a: Icon, b: Icon, c: Ic
     rec.set_lane(&ui.*.rc, id, 4, icon_code(d) as f64);
     rec.set_lane(&ui.*.rc, id, 5, icon_code(e) as f64);
     rec.set_lane(&ui.*.rc, id, 6, 0.0);
+    rec.set_lane(&ui.*.rc, id, 7, 0.0);
     rec.set_str(&ui.*.rc, id, labels);
     close_overlay(ui, root);
     stk.set_last(&ui.*.st, id);
     ui.*.dock = id;
     ui.*.tab_h = m.max_d(ui.*.tab_h, bh + pad + 8.0);
     return tapped;
+}
+
+// Tile colours for the dock just declared, one per app (Hue.auto keeps the
+// icon's own: Files blue, Music pink, Notes yellow, Settings gray, Messages
+// green; other icons a palette by position).
+pub fn dock_tints(ui: @borrows_mut *Ui, a: Hue, b: Hue, c: Hue, d: Hue, e: Hue) void {
+    let t: i32 = ui.*.dock;
+    if (t < 0) { return; }
+    let v: i64 = hue_code(a) + hue_code(b) * 16 + hue_code(c) * 256 + hue_code(d) * 4096 + hue_code(e) * 65536;
+    rec.set_lane(&ui.*.rc, t, 7, v as f64);
 }
 
 // Show app `i` (0-based) of the dock just declared as running (a dot).
@@ -2610,6 +2862,8 @@ fn paint_dock(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
     let best_cx: f64 = 0.0;
     let best_top: f64 = 0.0;
     let bit: i64 = 1;
+    let tints: i64 = rec.lane(&ui.*.rc, i, 7) as i64;
+    let hb: i64 = 1;
     k = 0;
     while (k < n) {
         let isl: i32 = state.slot_for(&ui.*.io, state.mix(h, 300 + (k as i64)));
@@ -2618,10 +2872,17 @@ fn paint_dock(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
         let over: bool = held && mx >= ix && mx < ix + si;
         let ip: f64 = state.spring(&ui.*.io, isl, 1, b2f(over), 600.0, 34.0);
         let code: i32 = rec.lane(&ui.*.rc, i, 1 + k) as i32;
-        lk.dock_tile(&ui.*.hs.fb, &ui.*.ty, p, ix, base - si, si, kk, ip, th.tile_col(k as i64), code);
+        let hue: i64 = (tints / hb) % 16;
+        if (hue == 0) { hue = code_hue(code); }
+        let col: m.V3 = th.tile_col(k as i64);
+        if (hue > 0) { col = th.hue_col(hue); }
+        // App marks are baked at eleven sizes: draw the one for this magnification.
+        let am: i32 = app_mark(code);
+        if (am >= 0) { code = icons.dock_id(am, kk); }
+        lk.dock_tile(&ui.*.hs.fb, &ui.*.ty, p, ix, base - si, si, kk, ip, col, code);
         let running: bool = (mask / bit) % 2 == 1 || state.spring_val(&ui.*.io, isl, 2) > 0.5;
         if (running) {
-            lk.dock_dot(&ui.*.hs.fb, p, ix + si * 0.5, f.y + f.h - 5.0);
+            lk.dock_dot(&ui.*.hs.fb, p, ix + si * 0.5, f.y + f.h - pd * 0.5);   // centred in the bottom pad
         }
         if (kk > bestk) {
             best = k;
@@ -2631,6 +2892,7 @@ fn paint_dock(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
         }
         ix = ix + si + g;
         bit = bit * 2;
+        hb = hb * 16;
         k = k + 1;
     }
     if (best >= 0 && dh > 0.5) {
@@ -3082,7 +3344,7 @@ fn paint_icon(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
     if (r == th.R_TERTIARY()) { ia = 0.55; }
     let gsz: f64 = m.min_d(f.w, f.h);
     if (rec.lane(&ui.*.rc, i, 1) > 0.5) {
-        lk.tile(&ui.*.hs.fb, f.x, f.y, f.w, f.h, th.tile_col(rec.lane(&ui.*.rc, i, 2) as i64));
+        lk.tile(&ui.*.hs.fb, f.x, f.y, f.w, f.h, th.tile_pick(rec.lane(&ui.*.rc, i, 3) as i64, rec.lane(&ui.*.rc, i, 2) as i64));
         col = p.white;
         ia = 1.0;
         gsz = gsz * 0.62;
@@ -3093,7 +3355,15 @@ fn paint_icon(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
         if (p.lt > 0.5) { bg = p.white; }
         let gc: m.V3 = col;
         if (ia < 0.99) { gc = anim.mix_oklab(col, bg, (1.0 - ia) * 0.6); }
-        gl.draw_glyph(&ui.*.hs.fb, code - 100, f.x + f.w * 0.5, f.y + f.h * 0.5, gsz * 0.92, gc, 1.0);
+        let gx: f64 = f.x + f.w * 0.5;
+        let gs: f64 = gsz * 0.92;
+        if (rec.lane(&ui.*.rc, i, 4) > 0.5) {
+            // Ink on the slot's right edge (a row's chevron): the chevron's
+            // ink ends 5/24 of the glyph right of its centre.
+            gs = f.h * 0.69;
+            gx = f.x + f.w - gs * 0.21;
+        }
+        gl.draw_glyph(&ui.*.hs.fb, code - 100, gx, f.y + f.h * 0.5, gs, gc, 1.0);
         return;
     }
     pt.icon(&ui.*.hs.fb, &ui.*.ty, code, f.x, f.y, f.w, f.h, col, ia);
@@ -3190,6 +3460,27 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         if (p.lt < 0.5 && kc != 0 && kc != 4) { shade_band(ui, i, f.y, f.h, blv); }
         if (kc == 5) { lk.glass_capsule(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, gp_.lt, hot, prs, mx, my); }
         pt.button_l(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, title, kc, hot, prs, blv);
+    } else if (k == rec.K_ICONBTN() && rec.lane(&ui.*.rc, i, 0) > 5.5) {
+        // Media transport (zk.transport): the play disc, or a bare edge glyph.
+        let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
+        let prs: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 600.0, 27.0);
+        let kc: i64 = rec.lane(&ui.*.rc, i, 0) as i64;
+        let code: i32 = rec.lane(&ui.*.rc, i, 1) as i32;
+        if (kc == 6) {
+            lk.disc(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, code, hot, prs);
+        } else {
+            let side: f64 = 1.0;
+            if (kc == 7) { side = 0.0 - 1.0; }
+            lk.transport_glyph(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, code, side, hot, prs);
+        }
+    } else if (k == rec.K_MEDIA()) {
+        lk.media_card(&ui.*.hs.fb, p, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 1), rec.lane(&ui.*.rc, i, 0) as i64);
+    } else if (k == rec.K_LIGHTS()) {
+        lk.lights(&ui.*.hs.fb, f.x, f.y);
+    } else if (k == rec.K_SCRUB()) {
+        let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
+        let prs: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 520.0, 30.0);
+        lk.scrub(&ui.*.hs.fb, p, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 0), hot, prs);
     } else if (k == rec.K_ICONBTN()) {
         let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
         let prs: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 600.0, 27.0);
@@ -3216,7 +3507,7 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         lk.avatar(&ui.*.hs.fb, &ui.*.ty, f.x, f.y, f.w, f.h, s, rec.lane(&ui.*.rc, i, 0) as i64,
                   rec.tstyle(&ui.*.rc, i));
     } else if (k == rec.K_ART()) {
-        lk.artwork(&ui.*.hs.fb, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 1), rec.lane(&ui.*.rc, i, 0) as i64);
+        lk.artwork(&ui.*.hs.fb, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 1), rec.lane(&ui.*.rc, i, 0) as i64, p.lt);
     } else if (k == rec.K_PROGRESS()) {
         lk.progress(&ui.*.hs.fb, p, cp, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 0));
     } else if (k == rec.K_RING()) {

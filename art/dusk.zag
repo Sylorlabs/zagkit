@@ -1,0 +1,80 @@
+// art/dusk.zag — the Now Playing artwork: a dusk over water (moved here from
+// demo/centre.zag so zk's Art.dusk and the hand-built Control Centre draw the
+// same picture). Artwork, not UI: its numbers are the picture (the lint
+// exempts art/ from the token rules).
+//
+// A violet zenith falling to a coral horizon, a few stars, a low sun with a
+// soft halo, two ranges of rounded hills (far and pale, near and deep), a lake
+// with the sun's broken reflection, and a fine grain so the gradients read as
+// print rather than vector fills. Every shape stays inside the rounded tile (an
+// additive glow or an overhanging circle would spill past its corners).
+//
+//   paint(fb, x, y, s, r)    the picture in an s x s tile with corner radius r
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+
+fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+fn srgb(r: f64, g: f64, b: f64) m.V3 { return m.v3(lin(r), lin(g), lin(b)); }
+
+// The picture's dominant colours (the media card is tinted by them): its
+// violet sky and the deep lake.
+pub fn sky() m.V3 { return srgb(0.215, 0.140, 0.330); }
+pub fn sky_light() m.V3 { return srgb(0.950, 0.890, 0.990); }
+
+pub fn paint(fb: @borrows_mut *hdr.Fb, ax: f64, ay: f64, s: f64, r: f64) void {
+    let hz: f64 = 0.72;     // horizon (the lake's edge), as a fraction of the tile
+    // The sky: one gradient from a zenith violet to a peach horizon, eased
+    // (gamma 1.5) so the violet holds high and the warmth gathers low.
+    draw.vgrad_box(fb, ax, ay, s, s * 0.80, r, srgb(0.26, 0.12, 0.50), srgb(1.00, 0.62, 0.52), 1.0, 1.5);
+    // Stars in the upper sky.
+    draw.fill_circle(fb, ax + s * 0.16, ay + s * 0.12, 0.7, srgb(1.0, 1.0, 1.0), 0.80);
+    draw.fill_circle(fb, ax + s * 0.36, ay + s * 0.07, 0.5, srgb(1.0, 1.0, 1.0), 0.60);
+    draw.fill_circle(fb, ax + s * 0.71, ay + s * 0.15, 0.6, srgb(1.0, 1.0, 1.0), 0.70);
+    draw.fill_circle(fb, ax + s * 0.86, ay + s * 0.08, 0.45, srgb(1.0, 1.0, 1.0), 0.50);
+    draw.fill_circle(fb, ax + s * 0.56, ay + s * 0.24, 0.4, srgb(1.0, 1.0, 1.0), 0.40);
+    draw.fill_circle(fb, ax + s * 0.26, ay + s * 0.28, 0.4, srgb(1.0, 1.0, 1.0), 0.35);
+    // The sun and its halo, low over the hills: a radial light that fades to
+    // nothing well inside the tile (stacked discs read as a target).
+    let scx: f64 = ax + s * 0.58;
+    let scy: f64 = ay + s * 0.58;
+    draw.glow(fb, scx, scy, s * 0.36, srgb(1.00, 0.72, 0.52), 0.50, 2.0);
+    draw.fill_circle(fb, scx, scy, s * 0.13, srgb(1.00, 0.95, 0.82), 1.0);
+    // Two ridges of rolling hills: a flat base along the horizon with domes
+    // rising from it (circles kept wholly inside the tile). Far ridge pale
+    // rose-violet, near ridge deep violet.
+    let fc: m.V3 = srgb(0.62, 0.36, 0.62);
+    draw.fill_box(fb, ax, ay + s * 0.66, s, s * hz - s * 0.66 + 1.0, 0.0, fc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.24, ay + s * 0.74, s * 0.20, fc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.52, ay + s * 0.80, s * 0.17, fc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.80, ay + s * 0.76, s * 0.17, fc, 1.0);
+    let nc: m.V3 = srgb(0.35, 0.19, 0.48);
+    draw.fill_box(fb, ax, ay + s * 0.695, s, s * hz - s * 0.695 + 1.0, 0.0, nc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.72, ay + s * 0.78, s * 0.20, nc, 1.0);
+    draw.fill_circle(fb, ax + s * 0.30, ay + s * 0.82, s * 0.16, nc, 1.0);
+    // The lake: rounded at the bottom only (a square strip covers its top
+    // corners), darkening toward the viewer.
+    draw.vgrad_box(fb, ax, ay + s * hz, s, s * (1.0 - hz), r, srgb(0.42, 0.25, 0.60), srgb(0.14, 0.08, 0.32), 1.0, 1.0);
+    draw.fill_box(fb, ax, ay + s * hz, s, r, 0.0, srgb(0.42, 0.25, 0.60), 1.0);
+    // The sun's reflection: a broken column of short, soft strokes that
+    // narrow and fade away from the horizon, jittered so they read as ripples.
+    let gold: m.V3 = srgb(1.00, 0.82, 0.62);
+    draw.fill_box(fb, scx - s * 0.11, ay + s * (hz + 0.03), s * 0.21, 1.2, 0.6, gold, 0.55);
+    draw.fill_box(fb, scx - s * 0.05, ay + s * (hz + 0.08), s * 0.13, 1.0, 0.5, gold, 0.34);
+    draw.fill_box(fb, scx - s * 0.08, ay + s * (hz + 0.13), s * 0.08, 1.0, 0.5, gold, 0.22);
+    draw.fill_box(fb, scx - s * 0.01, ay + s * (hz + 0.18), s * 0.05, 0.9, 0.45, gold, 0.13);
+    // Grain: a sparse hash field of faint light and dark specks, inset from
+    // the corners.
+    let i: i32 = 0;
+    while (i < 72) {
+        let u: f64 = 0.06 + m.hash2(i, 17) * 0.88;
+        let v: f64 = 0.06 + m.hash2(i, 91) * 0.88;
+        let lum: f64 = m.hash2(i, 5);
+        let gc: m.V3 = srgb(1.0, 1.0, 1.0);
+        if (lum < 0.5) { gc = srgb(0.0, 0.0, 0.0); }
+        draw.fill_circle(fb, ax + s * u, ay + s * v, 0.45, gc, 0.10);
+        i = i + 1;
+    }
+}

@@ -214,6 +214,131 @@ fn is_hae(t: @borrows []u8) bool { return t.len == 3 && t[0] == 104 && t[1] == 9
 fn cx(r: zk.Rect) f64 { return r.x + r.w * 0.5; }
 fn cy(r: zk.Rect) f64 { return r.y + r.h * 0.5; }
 
+
+// ── the desktop Control Centre parts: window, heading, now_playing,
+// section_detail, tinted rows, the two-surface layout (demo/zk_centre.zag) ──
+
+struct D {
+    media: zk.Media,
+    dev: i32,
+}
+
+struct DIds {
+    win: i32,
+    lights: i32,
+    head: i32,
+    card: i32,
+    art: i32,
+    disc: i32,
+    fwd: i32,
+    scrub: i32,
+    sect: i32,
+    grp: i32,
+    row: i32,
+    tile: i32,
+    panel: i32,
+}
+
+fn desk(ui: @borrows_mut *zk.Ui, s: D, ids: @borrows_mut *DIds) D {
+    let n: D = s;
+    zk.screen(ui);
+        zk.hstack(ui, zk.Space.sp5, zk.Space.sp10);
+        zk.full_width(ui);
+            zk.window(ui);
+            zk.fill_w(ui);
+            zk.full_width(ui);
+            ids.*.win = zk.last(ui);
+            ids.*.lights = ids.*.win + 1;
+                zk.hstack(ui, zk.Space.sp4, zk.Space.none);
+                zk.align(ui, zk.Align.center);
+                    zk.heading(ui, "Control Centre", "Display, devices and media");
+                    ids.*.head = zk.last(ui);
+                    zk.spacer(ui);
+                    zk.pill(ui, "Synced", zk.Tone.success);
+                zk.close(ui);
+                n.media = zk.now_playing(ui, zk.Art.dusk, "Liquid Motion", "Zagkit Sessions", n.media);
+                ids.*.card = zk.last(ui);
+                zk.section_detail(ui, "Devices", "4 connected");
+                ids.*.sect = zk.last(ui);
+                    zk.group(ui);
+                    ids.*.grp = zk.last(ui);
+                        if (zk.list_row(ui, zk.Icon.display, "Studio Display", "Thunderbolt", "Main")) { n.dev = 1; }
+                        zk.tint(ui, zk.Hue.teal);
+                        ids.*.row = zk.last(ui);
+                        if (zk.list_row(ui, zk.Icon.headphones, "AirPods Max", "Bluetooth", "82%")) { n.dev = 2; }
+                        if (zk.list_row(ui, zk.Icon.keyboard, "Magic Keyboard", "Bluetooth", "100%")) { n.dev = 3; }
+                        if (zk.list_row(ui, zk.Icon.trackpad, "Magic Trackpad", "Bluetooth", "74%")) { n.dev = 4; }
+                    zk.close(ui);
+                zk.close(ui);
+            zk.close(ui);
+            zk.glass(ui, zk.Glass.regular);
+            zk.fixed(ui, zk.Dim.panel, zk.Dim.auto);
+            ids.*.panel = zk.last(ui);
+                zk.text(ui, "Display", zk.Type.title);
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}
+
+fn step_desk(ui: @borrows_mut *zk.Ui, s: @borrows_mut *D, ids: @borrows_mut *DIds) void {
+    let _b: bool = zk.frame(ui);
+    let n: D = desk(ui, s.*, ids);
+    zk.settle(ui);
+    s.* = n;
+}
+
+// Node ids inside the card, found by walking: art = card + 1; the transport
+// buttons are the three icon-button leaves after the title block.
+fn desk_checks(fails: @borrows_mut *i32) void {
+    let ui: zk.Ui = zk.ui_new_headless(zk.Device.desktop);
+    let s: D = D{ .media = zk.Media{ .elapsed = 102, .total = 248, .playing = true }, .dev = 0 };
+    let ids: DIds = DIds{ .win = 0, .lights = 0, .head = 0, .card = 0, .art = 0, .disc = 0, .fwd = 0, .scrub = 0,
+                          .sect = 0, .grp = 0, .row = 0, .tile = 0, .panel = 0 };
+    step_desk(&ui, &s, &ids);
+    step_desk(&ui, &s, &ids);
+    expect(zk.audit_count(&ui) == 0, "desk: audit clean", fails);
+    ids.art = ids.card + 1;
+    ids.tile = ids.row + 1;
+    // card: art(+1) col(+2) top(+3) block(+4) 3 texts(+5..+7) transport(+8) back(+9) disc(+10) fwd(+11)
+    //       scrub row(+12) elapsed(+13) track(+14)
+    ids.disc = ids.card + 10;
+    ids.fwd = ids.card + 11;
+    ids.scrub = ids.card + 14;
+    // 40 pad | window fill | 20 | panel 352 | 40: the window is 1100 - 80 - 20 - 352 = 648 wide;
+    // its height hugs its content: 24 + lights 12 + 24 + heading 56 + 24 + card 128 + 24
+    // + section (16 + 12 + 4 x 56) + 24 = 568, and the panel stretches to it.
+    check(&ui, ids.win, 40.0, 40.0, 648.0, 568.0, "window: fill_w, full_width, hugs 568", fails);
+    check(&ui, ids.lights, 64.0, 64.0, 52.0, 12.0, "window lights: 3 x 12 + 2 x 8, on the pad", fails);
+    check(&ui, ids.head, 64.0, 100.0, 0.0 - 1.0, 56.0, "heading: title 32 + 4 + subtitle 20", fails);
+    check(&ui, ids.card, 64.0, 180.0, 600.0, 128.0, "now_playing: 20 + art 88 + 20", fails);
+    check(&ui, ids.art, 84.0, 200.0, 88.0, 88.0, "now_playing art: d88 on the pad", fails);
+    check(&ui, ids.disc, 564.0, 210.0, 40.0, 40.0, "play disc: 40, centred on the 60 pt title block", fails);
+    check(&ui, ids.fwd, 616.0, 216.0, 28.0, 28.0, "forward: min target, flush with the card's content edge 644", fails);
+    check(&ui, ids.scrub, 0.0 - 1.0, 260.0, 0.0 - 1.0, 28.0, "scrubber track: min target tall, on the art's bottom", fails);
+    check(&ui, ids.sect, 64.0, 332.0, 600.0, 252.0, "section_detail: label 16 + 12 + group", fails);
+    check(&ui, ids.grp, 64.0, 360.0, 600.0, 224.0, "group in a window: not capped (nested in glass)", fails);
+    check(&ui, ids.row, 64.0, 360.0, 600.0, 56.0, "device row: 44 + 12 with a subtitle", fails);
+    check(&ui, ids.tile, 80.0, 373.0, 30.0, 30.0, "device tile: inset 16, centred", fails);
+    check(&ui, ids.panel, 708.0, 40.0, 352.0, 568.0, "panel: Dim.panel, 20 right of the window, stretched", fails);
+    // value out: the disc pauses, the scrubber drags
+    let dr: zk.Rect = zk.frame_of(&ui, ids.disc);
+    zk.test_pointer(&ui, cx(dr), cy(dr), true);
+    step_desk(&ui, &s, &ids);
+    zk.test_pointer(&ui, cx(dr), cy(dr), false);
+    step_desk(&ui, &s, &ids);
+    expect(!s.media.playing, "play disc: a click pauses", fails);
+    let tr: zk.Rect = zk.frame_of(&ui, ids.scrub);
+    zk.test_pointer(&ui, tr.x + tr.w - 1.0, cy(tr), true);
+    step_desk(&ui, &s, &ids);
+    zk.test_pointer(&ui, tr.x + tr.w - 1.0, cy(tr), true);
+    step_desk(&ui, &s, &ids);
+    zk.test_pointer(&ui, tr.x + tr.w - 1.0, cy(tr), false);
+    step_desk(&ui, &s, &ids);
+    expect(s.media.elapsed == 248, "scrubber: dragged to the end = total", fails);
+    zk.ui_free(&ui);
+}
+
 fn init() S { return S{ .on = false, .check = false, .n = 1, .size = 0, .tab = 0, .sheet = false, .taps = 0 }; }
 
 fn main() i32 {
@@ -367,8 +492,10 @@ fn main() i32 {
     check(&ph, ids2.tab, 16.0, 768.0, 358.0, 60.0, "phone tab bar: full width less 16 each side, 60", &fails);
     zk.ui_free(&ph);
 
+    desk_checks(&fails);
+
     if (fails == 0) {
-        _zag_println("w7_zk_components: PASS (51 checks)");
+        _zag_println("w7_zk_components: PASS (68 checks)");
         return 0;
     }
     _zag_println("w7_zk_components: FAIL");

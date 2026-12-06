@@ -72,7 +72,7 @@ if command -v python3 > /dev/null 2>&1 && [ "${NO_PY:-0}" != 1 ]; then
 fi
 
 # the shipped example apps must stay clean
-for f in demo/zk_display.zag; do
+for f in demo/zk_display.zag demo/zk_centre.zag demo/zk_centre_live.zag demo/zk_centre_replay.zag; do
     if "$LINT" "$f" > "$TMP/out.txt" 2>&1; then echo "$f: lint clean"; else echo "$f: LINT FINDINGS"; head -5 "$TMP/out.txt"; FAIL=1; fi
 done
 

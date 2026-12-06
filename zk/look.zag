@@ -17,6 +17,7 @@
 @import("theme.zag") as th
 @import("glyph.zag") as gl
 @import("../ui/icons.zag") as icons
+@import("../art/dusk.zag") as dusk
 
 // ── anatomy ────────────────────────────────────────────────────────────────
 
@@ -255,7 +256,14 @@ pub fn typing(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f
 
 // Procedural artwork: a three-stop gradient tile with a soft light (album art,
 // photo placeholders). art: 0 sunset 1 ocean 2 forest 3 grape 4 ember 5 mono.
-pub fn artwork(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64, art: i64) void {
+pub fn artwork(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64, art: i64, lt: f64) void {
+    if (art == 6) {
+        // The dusk over water (art/dusk.zag), with the media card's soft lift.
+        let s: f64 = m.min_d(w, h);
+        kit.soft_shadow(fb, x, y, s, s, r, m.mix_d(10.0, 8.0, lt), m.mix_d(6.0, 4.0, lt), m.mix_d(0.30, 0.11, lt));
+        dusk.paint(fb, x, y, s, r);
+        return;
+    }
     let a: m.V3 = th.srgb(1.00, 0.55, 0.36);
     let b: m.V3 = th.srgb(0.85, 0.22, 0.48);
     let c: m.V3 = th.srgb(0.30, 0.12, 0.45);
@@ -306,11 +314,12 @@ pub fn DOCK_ICON() f64 { return 52.0; }
 pub fn DOCK_GAP() f64 { return 12.0; }
 pub fn DOCK_PAD() f64 { return 12.0; }
 pub fn DOCK_MAX_K() f64 { return 1.25; }
+pub fn DOCK_R() f64 { return 26.0; }       // shelf corner radius
 
 pub fn dock_shelf(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
                   lt: f64, mx: f64, my: f64, hover: f64, press: f64) void {
     let dg: glass.Glass = glass.glass_default(x, y, w, h);
-    dg.radius = 26.0;
+    dg.radius = DOCK_R();
     dg.expn = 4.5;
     dg.bevel = 28.0;
     dg.thickness = 50.0;
@@ -336,7 +345,8 @@ pub fn dock_shelf(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64, y
 // in by `press`.
 pub fn dock_tile(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, s: f64,
                  k: f64, press: f64, col: m.V3, code: i32) void {
-    let r: f64 = s * 0.2237;
+    // Concentric with the shelf: its radius minus its pad, scaled with the icon.
+    let r: f64 = (DOCK_R() - DOCK_PAD()) * k;
     kit.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 3.0 * k, m.mix_d(0.24, 0.15, p.lt));
     draw.vgrad_box(fb, x, y, s, s, r, th.tile_top(col), col, 1.0, 1.0);
     if (code >= 100) {
@@ -370,4 +380,87 @@ pub fn dock_label(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, c
     kit.soft_shadow(fb, x, y, w, h, h * 0.5, 6.0, 2.0, 0.16 * vis);
     draw.fill_box(fb, x, y, w, h, h * 0.5, bg, ba * vis);
     th.draw(fb, ty, t, x + 10.0, th.baseline(t, y, h), s, ink, vis);
+}
+
+// ── windows ────────────────────────────────────────────────────────────────
+
+pub fn LIGHT_D() f64 { return 12.0; }      // traffic light diameter
+pub fn LIGHT_GAP() f64 { return 8.0; }     // between lights (centres 20 apart)
+
+// A window's three traffic lights, left to right in their 52 x 12 frame.
+pub fn lights(fb: @borrows_mut *hdr.Fb, x: f64, y: f64) void {
+    let r: f64 = LIGHT_D() * 0.5;
+    let st: f64 = LIGHT_D() + LIGHT_GAP();
+    draw.fill_circle(fb, x + r, y + r, r, th.srgb(1.00, 0.37, 0.34), 1.0);
+    draw.fill_circle(fb, x + r + st, y + r, r, th.srgb(1.00, 0.74, 0.18), 1.0);
+    draw.fill_circle(fb, x + r + st * 2.0, y + r, r, th.srgb(0.16, 0.78, 0.25), 1.0);
+}
+
+// ── media ──────────────────────────────────────────────────────────────────
+
+// The colour a media card takes from its artwork (art codes as zk.Art), dark
+// (lt 0) to light (lt 1).
+fn art_tint(art: i64, lt: f64) m.V3 {
+    if (art == 6) { return anim.mix_oklab(dusk.sky(), dusk.sky_light(), lt); }
+    let b: m.V3 = th.srgb(0.85, 0.22, 0.48);
+    if (art == 1) { b = th.srgb(0.12, 0.45, 0.90); }
+    if (art == 2) { b = th.srgb(0.18, 0.62, 0.42); }
+    if (art == 3) { b = th.srgb(0.58, 0.36, 0.92); }
+    if (art == 4) { b = th.srgb(0.98, 0.42, 0.14); }
+    if (art == 5) { b = th.srgb(0.46, 0.48, 0.54); }
+    return anim.mix_oklab(th.tone_l(b, 0.30, 0.55), th.tone_l(b, 0.95, 0.25), lt);
+}
+
+// A now-playing card: the artwork's colour bleeds in from the left and fades
+// to the surface, so the card reads as media, not as a grey box. A hairline
+// ring lifts it off the glass. No sheen.
+pub fn media_card(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, r: f64, art: i64) void {
+    let k: f64 = p.lt;
+    draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, anim.mix_oklab(p.white, p.black, k),
+                  m.mix_d(0.06, 0.05, k));
+    let surf: m.V3 = anim.mix_oklab(th.srgb(0.125, 0.118, 0.165), th.srgb(0.995, 0.995, 1.0), k);
+    draw.hgrad_box(fb, x, y, w, h, r, art_tint(art, k), surf, m.mix_d(0.62, 0.80, k));
+}
+
+pub fn SCRUB_THK() f64 { return 3.0; }      // scrubber track thickness
+pub fn SCRUB_KNOB() f64 { return 9.0; }     // play-head knob diameter
+
+// A scrubber: one thin track across the frame, filled to the play head, with
+// a small knob there so the bar reads as a position, not a meter.
+pub fn scrub(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, v: f64, hot: f64, prs: f64) void {
+    let cy: f64 = y + h * 0.5;
+    let t: f64 = SCRUB_THK() + 1.0 * prs;
+    let kr: f64 = SCRUB_KNOB() * 0.5 + 1.5 * m.max_d(hot, prs);
+    let hx: f64 = x + kr + (w - kr * 2.0) * m.saturate(v);
+    draw.fill_box(fb, x, cy - t * 0.5, w, t, t * 0.5, p.ink, kit.ia(&p, 0.20));
+    draw.fill_box(fb, x, cy - t * 0.5, hx - x, t, t * 0.5, p.text, 0.88);
+    kit.soft_shadow(fb, hx - kr, cy - kr, kr * 2.0, kr * 2.0, kr, 2.0, 1.0, 0.25);
+    draw.fill_circle(fb, hx, cy, kr, p.text, 1.0);
+}
+
+// The play / pause disc: a solid disc in the text colour, a glyph in the
+// surface's ink, a soft lift; pressed, it sinks a little.
+pub fn disc(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+            code: i32, hot: f64, prs: f64) void {
+    let d: f64 = m.min_d(w, h) * (1.0 - 0.05 * prs);
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    kit.soft_shadow(fb, cx - d * 0.5, cy - d * 0.5, d, d, d * 0.5, 6.0, 3.0, m.mix_d(0.22, 0.12, p.lt));
+    draw.fill_circle(fb, cx, cy, d * 0.5, p.text, 1.0);
+    if (hot > 0.002) { draw.fill_circle(fb, cx, cy, d * 0.5, p.white, 0.10 * hot); }
+    let ink: m.V3 = anim.mix_oklab(th.srgb(0.13, 0.11, 0.20), p.white, p.lt);
+    icons.draw_ink_centred(fb, &ty.*.icons, code, cx, cy, ink, 1.0);
+}
+
+// A bare transport glyph (back, forward) in its hit box, its ink pushed to
+// one edge (side < 0 left, > 0 right, 0 centred) so the outer glyph lines up
+// with the content edge. Hover and press dim it.
+pub fn transport_glyph(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+                       code: i32, side: f64, hot: f64, prs: f64) void {
+    let a: f64 = (0.86 + 0.14 * hot) * (1.0 - 0.35 * prs);
+    let cy: f64 = y + h * 0.5 - icons.ink_cy(&ty.*.icons, code);
+    let cx: f64 = x + w * 0.5 - icons.ink_cx(&ty.*.icons, code);
+    if (side < 0.0) { cx = icons.centre_for_left(&ty.*.icons, code, x); }
+    if (side > 0.0) { cx = icons.centre_for_right(&ty.*.icons, code, x + w); }
+    icons.draw(fb, &ty.*.icons, code, cx, cy, p.text, a);
 }
