@@ -8,7 +8,8 @@ One import. No numbers. Every opener gets a `zk.close(ui)`. Run it and fix every
 3. Never type a number for layout or colour: `zk.Space.*`, `zk.Dim.*`, `zk.Radius.*`, `zk.Type.*`, `zk.Role.*`, `zk.Tone.*`.
 4. Controls are value in, value out: `n.x = zk.toggle(ui, "X", n.x);`. Buttons and rows return `true` once per tap.
 5. In a loop, call `zk.key(ui, i)` first (lint Z006).
-6. Modifiers act on the node just opened, added or closed: `fill_w fill_h fill fixed align justify pad_xy color radius elevation truncate lines text_align secure stick_to_bottom tab_icons nav_subtitle`.
+6. Modifiers act on the node just opened, added or closed: `fill_w fill_h fill fixed max_w full_width align justify pad_xy color radius elevation truncate lines text_align secure stick_to_bottom tab_icons nav_subtitle dock_running`.
+8. Never size a screen for the desktop yourself: zk caps widths for you (see "Safe widths"). Write the phone layout; it looks intentional on a desktop window too.
 7. Check: `./tools/build_lint.sh && out/zagkit_lint app.zag` must print `0 finding(s)`; the run must print `audit=0 (clean)`. `// lint:allow Z00x` at the end of a line silences that one finding.
 
 ## Skeleton (copy this)
@@ -53,6 +54,8 @@ Run: `./app out.png [dark|light] [1-4] [verbose] [phone|tablet|desktop] [p0-p9]`
 | `zk.spacer(ui)` | `flex-1` (empty) | `Spacer()` |
 | `zk.fill_w(ui)` / `fill_h` / `fill` | `flex-1` / `w-full` | `.frame(maxWidth: .infinity)` |
 | `zk.fixed(ui, zk.Dim.panel, zk.Dim.auto)` | `w-[352px]` | `.frame(width:)` |
+| `zk.max_w(ui, zk.Dim.readable)` | `max-w-* mx-auto` (caps, centres) | `.frame(maxWidth:)` |
+| `zk.full_width(ui)` | opt out of the automatic cap | — |
 | `zk.align(ui, zk.Align.center)` (stretch, start, center, end) | `items-*` | `alignment:` |
 | `zk.justify(ui, zk.Justify.between)` (start, center, end, between) | `justify-*` | spacers |
 | `zk.pad_xy(ui, zk.Space.sp4, zk.Space.sp2)` | `px-4 py-2` | `.padding(.horizontal)` |
@@ -60,19 +63,30 @@ Run: `./app out.png [dark|light] [1-4] [verbose] [phone|tablet|desktop] [p0-p9]`
 
 Sizing: nodes hug their content; `fill` shares free space; stacks stretch across by default, components keep their size. Text wraps to its column (it shrinks to its longest word before a row overflows). Frames snap to device pixels.
 
+### Safe widths (automatic, desktop and tablet; phone is always full width)
+| What | Cap (centred) |
+|---|---|
+| a column / card / glass / section / group straight in `zk.screen` (or in its vertical `zk.scroll`) | `Dim.readable` 560 (~75 characters of body a line) |
+| the same, when it is a form (a labelled `text_field`, and no group / list row / section) | `Dim.form` 448 (`max-w-md`) |
+| an `hstack`, `zstack` or `grid` straight in the screen | `Dim.wide` 1152 |
+| a card / glass / section / group anywhere not already inside a capped column | `Dim.readable` |
+
+`fill`, `fill_w` and stretch never remove a cap (a capped node fills up to its cap). `zk.max_w(ui, d)` picks another cap; `zk.full_width(ui)` removes it (dashboards that really span the window). Sheets are `Dim.sheet` on desktop.
+
 ## Tokens
 | Family | Values |
 |---|---|
 | `Space` | `none 0, sp1 4, sp2 8, sp3 12, sp4 16, sp5 20, sp6 24, sp8 32, sp10 40, sp12 48, sp16 64` |
-| `Dim` | `auto, d16 d20 d24 d28 d32 d36 d40 d44 d48 d56 d64 d88 d120 d240 d320, panel 352, sidebar 280, sheet 540, readable 680` |
+| `Dim` | `auto, d16 d20 d24 d28 d32 d36 d40 d44 d48 d56 d64 d88 d120 d240 d320, panel 352, sidebar 280, sheet 540, form 448, readable 560, wide 1152` |
 | `Radius` | `auto` (component's own), `none, sm 6, md 10, lg 14, xl 20, xxl 28, full` |
-| `Type` | `title 26/32, headline 17/24, body 15/20, body_strong 15/20, label 13/16, footnote 13/16, caption 12/16` |
+| `Type` | `large_title 34/40 (hero: a screen's big title, onboarding, empty states), title 26/32, headline 17/24, body 15/20, body_strong 15/20, label 13/16, footnote 13/16, caption 12/16` |
 | `Role` | `text, text_secondary, text_tertiary, text_on_accent, accent, success, warning, danger, separator, fill, surface_sunken` |
 | `Tone` | `neutral, accent, success, warning, danger` (pills) |
 | `Btn` | `primary, secondary, tinted, plain, destructive, glass` |
 | `Lines` | `l1 … l6`; `TextAlign`: `start, center, end`; `Axis`: `vertical, horizontal`; `Side`: `me, them`; `Cols`: `c1 … c6` |
 | `Art` | `sunset, ocean, forest, grape, ember, mono` (procedural artwork) |
-| `Elev` / `Motion` / `Glass` | `flat raised floating overlay` / `snappy smooth bouncy gentle` / `regular clear thick` |
+| `Fit` | `fill, contain, cover` (images; paths: absolute, next to the app, or under `$ZAGKIT_ROOT`; a missing file draws a faint placeholder and logs once) |
+| `Elev` / `Motion` / `Glass` | `flat raised floating overlay` / `snappy smooth bouncy gentle` / `regular clear thick` (menus and sheets use a light popover frost by themselves) |
 | `Device` | `desktop` (36 pt controls, 28 pt min target, rows 44), `tablet`, `phone` (44 / 44, rows 52) |
 
 ## Components
@@ -101,9 +115,12 @@ Sizing: nodes hug their content; `fill` shares free space; stacks stretch across
 | `n.open = zk.sheet(ui, n.open)` … `close` (modal glass sheet; tap outside dismisses) | still open |
 | `zk.nav_bar(ui, "Settings")` · `if (zk.nav_back(ui, "Ada", "Chats")) {…}` · `zk.nav_subtitle(ui, "Active now")` | back tapped |
 | `n.tab = zk.tab_bar(ui, "Home\|Search\|Profile", n.tab)` + `zk.tab_icons(ui, a, b, c, d)` (floating glass, pinned to the bottom; scrolls leave room) | new index |
+| `let t: i32 = zk.dock(ui, "Mail\|Music\|Photos\|Chat\|Settings", zk.Icon.mail, zk.Icon.heart, zk.Icon.photo, zk.Icon.chat, zk.Icon.gear)` + `zk.dock_running(ui, 0)` (macOS dock pinned bottom-centre: glass shelf, springy hover magnification, running dots; up to 5 apps, `Icon.none` for unused) | tapped index or -1 |
 | `zk.badge(ui, 3)` · `zk.pill(ui, "Live", zk.Tone.success)` · `zk.avatar(ui, "Ada Lovelace", zk.Dim.d40)` | — |
 | `zk.progress(ui, s.upload)` · `zk.progress_ring(ui, s.battery, zk.Dim.d40)` · `zk.spinner(ui)` | — |
 | `zk.artwork(ui, zk.Art.grape, zk.Dim.d240, zk.Radius.xl)` | — |
+| `zk.image(ui, "assets/photo.png", zk.Dim.d240, zk.Dim.auto, zk.Fit.cover, zk.Radius.lg)` (PNG or SVG; `Fit`: `fill contain cover`; give one size and the other follows the aspect) | — |
+| `zk.avatar_img(ui, "assets/ada.png", zk.Dim.d40)` · `zk.icon_img(ui, "assets/logo.svg", zk.Dim.d24, zk.Role.text)` (tinted) | — |
 | `zk.bubble(ui, "text", zk.Side.me)` · `zk.typing_dots(ui)` | — |
 | `zk.divider(ui)` · `zk.theme(ui, zk.appearance_at(n.i))` | — |
 
@@ -201,7 +218,7 @@ fn login(ui: @borrows_mut *zk.Ui, s: App) App {
         zk.fill(ui);
         zk.justify(ui, zk.Justify.center);
             zk.vstack(ui, zk.Space.sp2, zk.Space.none);
-                zk.text(ui, "Welcome back", zk.Type.title);
+                zk.text(ui, "Welcome back", zk.Type.large_title);
                 zk.text(ui, "Sign in to continue to your library.", zk.Type.body);
                 zk.color(ui, zk.Role.text_secondary);
             zk.close(ui);
@@ -323,7 +340,7 @@ fn onboarding(ui: @borrows_mut *zk.Ui, s: App) App {
         zk.align(ui, zk.Align.center);
             zk.spacer(ui);
             zk.artwork(ui, zk.Art.ocean, zk.Dim.d120, zk.Radius.xxl);
-            zk.text(ui, "Your music, everywhere", zk.Type.title);
+            zk.text(ui, "Your music, everywhere", zk.Type.large_title);
             zk.text_align(ui, zk.TextAlign.center);
             zk.text(ui, "Pick up where you left off on every device. Downloads stay in sync and play offline.", zk.Type.body);
             zk.text_align(ui, zk.TextAlign.center);
@@ -380,7 +397,7 @@ fn search(ui: @borrows_mut *zk.Ui, s: App) App {
     let n: App = s;
     zk.screen(ui);
         zk.vstack(ui, zk.Space.sp3, zk.Space.sp4);
-            zk.text(ui, "Search", zk.Type.title);
+            zk.text(ui, "Search", zk.Type.large_title);
             let q: zk.Field = zk.search_field(ui, "Artists, songs, podcasts");
             if (zk.submitted(ui, q)) { n.page = 1; }
             n.filter = zk.segmented(ui, "All|Songs|Artists", n.filter);
@@ -438,9 +455,10 @@ AUDIT overflow  ...>text "Supercalifragilistic": text overflows by 12.0pt (a wor
 AUDIT target    screen>button "Go": 48.0x20.0pt < 28.0pt target for this Device -> remove zk.fixed on it, or give it a larger Dim
 AUDIT key       screen>toggle_row[1] "Item": shares its id with an earlier widget -> call zk.key(ui, i) first in the loop body
 AUDIT a11y      ...>icon_button: icon_button with an empty label -> pass a name: zk.icon_button(ui, zk.Icon.xmark, "Close", ...)
-AUDIT contrast  ...>text "...": 3.9:1 on its backdrop < 4.5:1 -> use Role.text ..., or put it on a zk.glass surface
+AUDIT contrast  ...>text "...": 3.9:1 on its backdrop < 4.5:1 even at full ink -> put it on a zk.card / zk.glass surface, or move it off the bright part of the backdrop
+AUDIT measure   ...>text "Body text ...": lines run ~92 characters (> 75) -> keep it in a readable column: add zk.max_w(ui, zk.Dim.readable) on its container (or drop zk.full_width)
 ```
-Text on glass needs nothing: zk measures every run on the composited frame and, only where the backdrop drops it under 4.5:1, lays a tight scrim under that run. Text under a tab bar, a menu or a modal sheet is not audited.
+Legibility needs nothing from you: zk measures every run on the composited frame and, only where the backdrop drops it under its bar, steps that run's ink up (secondary to primary tier, then full strength; links and tones keep their hue). Only if that is still short (dark theme) does it lay a very wide, very low-alpha shade across the whole row, never a halo around the words. Text under a tab bar, a menu or a modal sheet is not audited.
 
 ## Compiler gotchas (znc, today)
 1. Struct literals: set every field (`State{ .a = 0, .b = false }`).

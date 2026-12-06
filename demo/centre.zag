@@ -36,6 +36,7 @@
 @import("../ui/icons.zag") as icons
 @import("../render/gpu.zag") as gp
 @import("../render/glass.zag") as glass
+@import("../art/wallpaper.zag") as wp
 
 pub fn lin(c: f64) f64 {
     return m.pow_d(m.saturate(c), 2.2);
@@ -323,68 +324,11 @@ fn PANEL_WASH_A() f64 { return 0.085; }
 
 // ── the wallpaper ──────────────────────────────────────────────────────────
 
-// Dark: an aurora — a deep indigo field with soft colour lights placed so each
-// glass surface has colour to bend (orchid and amber behind the Display panel,
-// teal and violet under the dock); the translucent window picks up a tint.
-//
-// Light: the same aurora at dawn — a pale lavender field whose lights are
-// pastels (periwinkle, sky, rose, peach, mint), each a gentle additive lift
-// that tops out just under white, so nothing clips and the glass still has
-// colour to refract. The lights are additive, so drawing the dark set at
-// (1 - t) and the light set at t over a mixed base is an exact cross-fade.
+// The aurora (dark and light, an exact cross-fade on t) is art/wallpaper.zag.
 // The dark wallpaper (what the bake fixture compares).
 pub fn wallpaper(fb: @borrows_mut *hdr.Fb) void { wallpaper_t(fb, 0.0); }
 
-pub fn wallpaper_t(fb: @borrows_mut *hdr.Fb, t: f64) void {
-    let w: f64 = W() as f64;
-    let h: f64 = H() as f64;
-    let k: f64 = m.saturate(t);
-    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0,
-                   tmix(k, 0.070, 0.060, 0.160, 0.835, 0.835, 0.945),
-                   tmix(k, 0.035, 0.030, 0.080, 0.900, 0.860, 0.925), 1.0, 1.0);
-    let d: f64 = 1.0 - k;
-    if (d > 0.0) {
-        // Broad fields first, then the brighter cores, so the colours mix like light.
-        draw.glow(fb, 160.0, 40.0, 820.0, srgb(0.36, 0.26, 0.92), 0.55 * d, 1.8);
-        draw.glow(fb, 760.0, -60.0, 560.0, srgb(0.16, 0.44, 1.00), 0.45 * d, 1.9);
-        draw.glow(fb, 1000.0, 300.0, 600.0, srgb(0.74, 0.28, 0.86), 0.58 * d, 1.8);
-        draw.glow(fb, 1080.0, 740.0, 560.0, srgb(1.00, 0.50, 0.24), 0.62 * d, 1.8);
-        draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.10, 0.66, 0.72), 0.50 * d, 1.8);
-        draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.52, 0.30, 0.96), 0.38 * d, 2.0);
-        draw.glow(fb, 920.0, 140.0, 300.0, srgb(0.86, 0.66, 1.00), 0.16 * d, 2.2);
-    }
-    if (k > 0.0) {
-        draw.glow(fb, 160.0, 40.0, 820.0, srgb(0.62, 0.66, 1.00), 0.20 * k, 1.8);
-        draw.glow(fb, 760.0, -60.0, 560.0, srgb(0.55, 0.82, 1.00), 0.24 * k, 1.9);
-        draw.glow(fb, 1000.0, 300.0, 600.0, srgb(1.00, 0.62, 0.86), 0.30 * k, 1.8);
-        draw.glow(fb, 1080.0, 740.0, 560.0, srgb(1.00, 0.74, 0.52), 0.30 * k, 1.8);
-        draw.glow(fb, 40.0, 720.0, 600.0, srgb(0.50, 0.92, 0.84), 0.26 * k, 1.8);
-        draw.glow(fb, 560.0, 760.0, 420.0, srgb(0.78, 0.66, 1.00), 0.20 * k, 2.0);
-        draw.glow(fb, 920.0, 140.0, 300.0, srgb(1.00, 1.00, 1.00), 0.10 * k, 2.2);
-        // The left margin: a cool sky light low on the left and a warm rose one
-        // high up, so the strip beside the window is a gradient, not flat lavender.
-        draw.glow(fb, -60.0, 470.0, 460.0, srgb(0.56, 0.86, 1.00), 0.26 * k, 1.8);
-        draw.glow(fb, -40.0, 120.0, 340.0, srgb(1.00, 0.72, 0.86), 0.16 * k, 2.0);
-    }
-
-    // Film grain is the one texture kept: it stops the gradient banding.
-    if (hdr.fb_recording(fb)) {
-        cmds.grain(fb);
-        return;
-    }
-    let y: i32 = 0;
-    while (y < H()) {
-        let x: i32 = 0;
-        while (x < W()) {
-            let n: f64 = m.hash2(x, y) - 0.5;
-            let g: f64 = n * 0.0045;
-            let c: m.V3 = m.v3(g, g, g);
-            hdr.fb_add(fb, x, y, c, 1.0);
-            x = x + 1;
-        }
-        y = y + 1;
-    }
-}
+pub fn wallpaper_t(fb: @borrows_mut *hdr.Fb, t: f64) void { wp.field(fb, t); }
 
 // ── device icons: a vector glyph (ui/icons.zag) on a 32 pt gradient tile ──
 

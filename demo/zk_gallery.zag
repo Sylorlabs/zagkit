@@ -1,12 +1,15 @@
 // demo/zk_gallery.zag — every zk component, in both themes and both densities.
 //
-//   zk_gallery out.png [dark|light] [2] [desktop|phone] [p0|p1|p2|p3]
+//   zk_gallery out.png [dark|light] [2] [desktop|phone] [p0|p1|p2|p3|p4]
 //
-//   p0  controls: buttons, icon buttons, toggles, inputs, pickers, status
+//   p0  controls: buttons, icon buttons, toggles, inputs, pickers, status,
+//       images (PNG cover-cropped, a photo avatar, a tinted SVG icon, a colour SVG)
 //   p1  lists and navigation: nav bar, rows, text wrapping, a scroll under a
-//       floating glass tab bar (the glass refracts the scrolled content)
+//       floating glass tab bar (the glass refracts the scrolled content); on
+//       desktop the column caps itself at Dim.readable (no app code for it)
 //   p2  chat: bubbles, typing, composer, toolbar, a modal sheet
 //   p3  a picker's glass menu, opened by a scripted click
+//   p4  the dock, magnified under a scripted pointer, with running dots
 //
 // App code: no coordinates, sizes or colours (lint clean).
 
@@ -23,6 +26,7 @@ struct G {
     tab: i32,
     sheet: bool,
     picker_id: i32,
+    dock_id: i32,
     upload: f64,
     battery: f64,
     sync: f64,
@@ -122,6 +126,14 @@ fn status(ui: @borrows_mut *zk.Ui, s: G) void {
             zk.artwork(ui, zk.Art.ocean, zk.Dim.d40, zk.Radius.sm);
             zk.artwork(ui, zk.Art.forest, zk.Dim.d40, zk.Radius.sm);
         zk.close(ui);
+        zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+        zk.align(ui, zk.Align.center);
+            zk.image(ui, "tests/fixtures/zkimg/demo.png", zk.Dim.d88, zk.Dim.d56, zk.Fit.cover, zk.Radius.md);
+            zk.avatar_img(ui, "tests/fixtures/zkimg/demo.png", zk.Dim.d40);
+            zk.spacer(ui);
+            zk.icon_img(ui, "tests/fixtures/zkimg/mark.svg", zk.Dim.d24, zk.Role.accent);
+            zk.image(ui, "tests/fixtures/zkimg/color.svg", zk.Dim.d40, zk.Dim.d40, zk.Fit.contain, zk.Radius.none);
+        zk.close(ui);
     zk.close(ui);
 }
 
@@ -166,46 +178,42 @@ fn lists(ui: @borrows_mut *zk.Ui, s: G) G {
     zk.screen(ui);
         zk.nav_bar(ui, "Library");
         zk.scroll(ui, zk.Axis.vertical);
-            zk.hstack(ui, zk.Space.none, zk.Space.sp4);
-            zk.justify(ui, zk.Justify.center);
-                zk.vstack(ui, zk.Space.sp6, zk.Space.none);
-                if (!zk.is_touch(ui)) { zk.fixed(ui, zk.Dim.readable, zk.Dim.auto); } else { zk.fill_w(ui); }
-                    zk.section(ui, "Recent");
-                        zk.group(ui);
-                            let _a: bool = zk.person_row(ui, "Ada Lovelace", "The engine runs on cards now", "9:41");
-                            let _b: bool = zk.person_row(ui, "Grace Hopper", "Found the bug. It was a moth.", "Yesterday");
-                        zk.close(ui);
+            zk.vstack(ui, zk.Space.sp6, zk.Space.sp4);
+                zk.section(ui, "Recent");
+                    zk.group(ui);
+                        let _a: bool = zk.person_row(ui, "Ada Lovelace", "The engine runs on cards now", "9:41");
+                        let _b: bool = zk.person_row(ui, "Grace Hopper", "Found the bug. It was a moth.", "Yesterday");
                     zk.close(ui);
-                    zk.section(ui, "Settings");
-                        zk.group(ui);
-                            let _c: bool = zk.nav_row(ui, zk.Icon.wifi, "Wi-Fi", "Home");
-                            let _d: bool = zk.nav_row(ui, zk.Icon.bluetooth, "Bluetooth", "On");
-                            let _e: bool = zk.list_row(ui, zk.Icon.bell, "Notifications", "Banners, sounds, badges", "");
-                            n.size = zk.picker_row(ui, zk.Icon.gear, "Text Size", "Small|Default|Large", n.size);
-                        zk.close(ui);
+                zk.close(ui);
+                zk.section(ui, "Settings");
+                    zk.group(ui);
+                        let _c: bool = zk.nav_row(ui, zk.Icon.wifi, "Wi-Fi", "Home");
+                        let _d: bool = zk.nav_row(ui, zk.Icon.bluetooth, "Bluetooth", "On");
+                        let _e: bool = zk.list_row(ui, zk.Icon.bell, "Notifications", "Banners, sounds, badges", "");
+                        n.size = zk.picker_row(ui, zk.Icon.gear, "Text Size", "Small|Default|Large", n.size);
                     zk.close(ui);
-                    zk.section(ui, "Text");
-                        zk.card(ui);
-                            zk.text(ui, "Wraps by default", zk.Type.headline);
-                            zk.text(ui, "Body text wraps at word boundaries to its column, like a paragraph on the web, and the layout grows to fit every line it needs.", zk.Type.body);
-                            zk.text(ui, "This one stops after two lines with an ellipsis, because it was given zk.lines with Lines.l2 and has much more to say than fits.", zk.Type.footnote);
-                            zk.lines(ui, zk.Lines.l2);
-                            zk.text(ui, "A truncated title keeps to one line no matter how long it gets", zk.Type.body_strong);
-                            zk.truncate(ui);
-                            zk.text(ui, "Centred lines, for empty states and onboarding.", zk.Type.footnote);
-                            zk.text_align(ui, zk.TextAlign.center);
-                        zk.close(ui);
+                zk.close(ui);
+                zk.section(ui, "Text");
+                    zk.card(ui);
+                        zk.text(ui, "Wraps by default", zk.Type.headline);
+                        zk.text(ui, "Body text wraps at word boundaries to its column, like a paragraph on the web, and the layout grows to fit every line it needs.", zk.Type.body);
+                        zk.text(ui, "This one stops after two lines with an ellipsis, because it was given zk.lines with Lines.l2 and has much more to say than fits.", zk.Type.footnote);
+                        zk.lines(ui, zk.Lines.l2);
+                        zk.text(ui, "A truncated title keeps to one line no matter how long it gets", zk.Type.body_strong);
+                        zk.truncate(ui);
+                        zk.text(ui, "Centred lines, for empty states and onboarding.", zk.Type.footnote);
+                        zk.text_align(ui, zk.TextAlign.center);
                     zk.close(ui);
-                    zk.section(ui, "Albums");
-                        zk.scroll(ui, zk.Axis.horizontal);
-                            zk.hstack(ui, zk.Space.sp3, zk.Space.none);
-                                zk.artwork(ui, zk.Art.grape, zk.Dim.d120, zk.Radius.lg);
-                                zk.artwork(ui, zk.Art.ember, zk.Dim.d120, zk.Radius.lg);
-                                zk.artwork(ui, zk.Art.ocean, zk.Dim.d120, zk.Radius.lg);
-                                zk.artwork(ui, zk.Art.forest, zk.Dim.d120, zk.Radius.lg);
-                                zk.artwork(ui, zk.Art.sunset, zk.Dim.d120, zk.Radius.lg);
-                                zk.artwork(ui, zk.Art.mono, zk.Dim.d120, zk.Radius.lg);
-                            zk.close(ui);
+                zk.close(ui);
+                zk.section(ui, "Albums");
+                    zk.scroll(ui, zk.Axis.horizontal);
+                        zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+                            zk.artwork(ui, zk.Art.grape, zk.Dim.d120, zk.Radius.lg);
+                            zk.artwork(ui, zk.Art.ember, zk.Dim.d120, zk.Radius.lg);
+                            zk.artwork(ui, zk.Art.ocean, zk.Dim.d120, zk.Radius.lg);
+                            zk.artwork(ui, zk.Art.forest, zk.Dim.d120, zk.Radius.lg);
+                            zk.artwork(ui, zk.Art.sunset, zk.Dim.d120, zk.Radius.lg);
+                            zk.artwork(ui, zk.Art.mono, zk.Dim.d120, zk.Radius.lg);
                         zk.close(ui);
                     zk.close(ui);
                 zk.close(ui);
@@ -262,21 +270,41 @@ fn chat(ui: @borrows_mut *zk.Ui, s: G) G {
     return n;
 }
 
+fn desk(ui: @borrows_mut *zk.Ui, s: G) G {
+    let n: G = s;
+    zk.screen(ui);
+        zk.vstack(ui, zk.Space.sp3, zk.Space.sp8);
+            zk.text(ui, "Good evening", zk.Type.large_title);
+            zk.text(ui, "Point at the dock: the icons swell on a spring, the ones beside them a little less, and a dot marks every app that is running.", zk.Type.body);
+            zk.color(ui, zk.Role.text_secondary);
+        zk.close(ui);
+        let t: i32 = zk.dock(ui, "Mail|Music|Photos|Messages|Settings", zk.Icon.mail, zk.Icon.heart, zk.Icon.photo, zk.Icon.chat, zk.Icon.gear);
+        zk.dock_running(ui, 0);
+        zk.dock_running(ui, 3);
+        n.dock_id = zk.last(ui);
+        if (t >= 0) { n.tab = t; }
+    zk.close(ui);
+    return n;
+}
+
 fn view(ui: @borrows_mut *zk.Ui, s: G) G {
     let pg: i32 = zk.page(ui);
     if (pg == 1) { return lists(ui, s); }
     if (pg == 2) { return chat(ui, s); }
+    if (pg == 4) { return desk(ui, s); }
     return controls(ui, s);
 }
 
 fn main() i32 {
     let ui: zk.Ui = zk.ui_new(zk.Device.desktop);
     let s: G = G{ .on = true, .check = true, .guests = 2, .seg = 1, .size = 1, .level = 0.6,
-                  .tab = 1, .sheet = false, .picker_id = 0,
+                  .tab = 1, .sheet = false, .picker_id = 0, .dock_id = 0,
                   .upload = 0.68, .battery = 0.72, .sync = 0.3 };
     if (zk.page(&ui) == 2) { s.sheet = true; }
     // p3: click the picker (press on frame 2, release on frame 3: the menu opens).
     if (zk.page(&ui) == 3) { zk.test_frames(&ui, 4); }
+    // p4: hover the dock's third icon and let the springs settle.
+    if (zk.page(&ui) == 4) { zk.test_frames(&ui, 24); }
     let f: i32 = 0;
     while (zk.frame(&ui)) {
         s = view(&ui, s);
@@ -285,6 +313,12 @@ fn main() i32 {
             let pid: i32 = s.picker_id;
             let r: zk.Rect = zk.frame_of(&ui, pid);
             zk.test_pointer(&ui, r.x + r.w * 0.5, r.y + r.h * 0.5, f == 0);
+        }
+        if (zk.page(&ui) == 4 && f == 0) {
+            zk.settle(&ui);
+            let did: i32 = s.dock_id;
+            let r: zk.Rect = zk.frame_of(&ui, did);
+            zk.test_pointer(&ui, r.x + r.w * 0.5 + r.h * 0.5, r.y + r.h * 0.5, false);
         }
         f = f + 1;
     }

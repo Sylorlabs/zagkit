@@ -16,6 +16,7 @@
 @import("../ui/type.zag") as tp
 @import("theme.zag") as th
 @import("glyph.zag") as gl
+@import("../ui/icons.zag") as icons
 
 // ── anatomy ────────────────────────────────────────────────────────────────
 
@@ -126,7 +127,11 @@ pub fn ring(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w
     }
     let sw: f64 = m.clamp_d(d * 0.11, 3.0, 6.0);
     let r: f64 = d * 0.5 - sw * 0.5;
-    draw.stroke_box(fb, cx - r, cy - r, r * 2.0, r * 2.0, r, sw, cp.ink, (0.16 + 0.06 * p.lt) * cp.ink_a);
+    // The track is the accent itself, quiet (Activity-ring style): it reads
+    // as the ring's unfilled part on any backdrop, where a faint ink wash
+    // vanished over bright wallpaper.
+    draw.stroke_box(fb, cx - r, cy - r, r * 2.0, r * 2.0, r, sw, cp.ink, (0.20 + 0.08 * p.lt) * cp.ink_a);
+    draw.stroke_box(fb, cx - r, cy - r, r * 2.0, r * 2.0, r, sw, p.accent, m.mix_d(0.30, 0.22, p.lt));
     let vv: f64 = m.saturate(v);
     if (vv > 0.002) {
         let a0: f64 = 0.0 - m.half_pi();
@@ -288,4 +293,81 @@ pub fn glass_capsule(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64
     g = glass.glass_press(g, prs * 0.9);
     if (hot > 0.002) { g = glass.glass_pointer(g, mx, my, hot * 0.5); }
     let _u: i32 = gp.panel_fx(gpu, fb, g, 0.0, 2.0, 8.0, m.mix_d(0.22, 0.06, lt), 2.0, m.mix_d(0.12, 0.03, lt));
+}
+
+// ── dock ───────────────────────────────────────────────────────────────────
+//
+// The Control Centre's dock (demo/centre.zag), as a component: a glass shelf
+// whose edge is a hairline (thin bevel, faint rim, no milk or tint), icons that
+// stand on one baseline and grow upward out of it, and a dot under each
+// running app.
+
+pub fn DOCK_ICON() f64 { return 52.0; }
+pub fn DOCK_GAP() f64 { return 12.0; }
+pub fn DOCK_PAD() f64 { return 12.0; }
+pub fn DOCK_MAX_K() f64 { return 1.25; }
+
+pub fn dock_shelf(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                  lt: f64, mx: f64, my: f64, hover: f64, press: f64) void {
+    let dg: glass.Glass = glass.glass_default(x, y, w, h);
+    dg.radius = 26.0;
+    dg.expn = 4.5;
+    dg.bevel = 28.0;
+    dg.thickness = 50.0;
+    dg.blur = 1.5;
+    dg.tint = m.v3(1.0, 1.0, 1.0);
+    dg.absorb = 0.0;
+    dg.sheen = 0.0;
+    dg.rim_w = 0.6;
+    dg.legibility = 0.0;
+    dg.refl = 0.05;
+    dg.glow = 0.02;
+    dg.milk = 0.0;
+    dg.adapt = 0.40 * lt;
+    dg.rim = m.mix_d(0.30, 0.50, lt);
+    dg = glass.glass_press(dg, m.max_d(press, 0.0) * 0.35);
+    if (hover > 0.002) { dg = glass.glass_pointer(dg, mx, my, hover * 0.5); }
+    let amb: f64 = m.mix_d(0.30, 0.15, lt);
+    let _u: i32 = gp.panel_fx(gpu, fb, dg, 0.0, 8.0, 28.0, amb, 6.0, amb * 0.55);
+}
+
+// One dock icon at size `s` (magnification `k`): a gradient tile in `col`
+// with a white glyph (`code`: atlas id, or 100 + a zk/glyph.zag id), pressed
+// in by `press`.
+pub fn dock_tile(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, s: f64,
+                 k: f64, press: f64, col: m.V3, code: i32) void {
+    let r: f64 = s * 0.2237;
+    kit.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 3.0 * k, m.mix_d(0.24, 0.15, p.lt));
+    draw.vgrad_box(fb, x, y, s, s, r, th.tile_top(col), col, 1.0, 1.0);
+    if (code >= 100) {
+        gl.draw_glyph(fb, code - 100, x + s * 0.5, y + s * 0.5, s * 0.50, p.white, 1.0);
+    } else if (code >= 0) {
+        icons.draw_ink_centred(fb, &ty.*.icons, code, x + s * 0.5, y + s * 0.5, p.white, 1.0);
+    }
+    if (press > 0.01) { draw.fill_box(fb, x, y, s, s, r, p.black, 0.20 * m.saturate(press)); }
+}
+
+// A running app's dot under its dock icon.
+pub fn dock_dot(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cx: f64, cy: f64) void {
+    draw.fill_circle(fb, cx, cy, 2.0, p.ink, 0.62 * p.ink_a);
+}
+
+// The app's name over a hovered dock icon: a small capsule, centred on `cx`,
+// its bottom at `bottom`.
+pub fn dock_label(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, cx: f64, bottom: f64,
+                  s: @borrows []u8, vis: f64) void {
+    if (vis <= 0.01) { return; }
+    let t: i64 = th.T_FOOTNOTE();
+    let tw: f64 = th.width(ty, t, s);
+    let w: f64 = tw + 20.0;
+    let h: f64 = 26.0;
+    let x: f64 = cx - w * 0.5;
+    let y: f64 = bottom - h;
+    let bg: m.V3 = p.black;
+    let ba: f64 = 0.58;
+    let ink: m.V3 = p.white;
+    if (p.lt > 0.5) { bg = p.white; ba = 0.86; ink = th.tone_l(p.text, 0.20, 1.0); }
+    kit.soft_shadow(fb, x, y, w, h, h * 0.5, 6.0, 2.0, 0.16 * vis);
+    draw.fill_box(fb, x, y, w, h, h * 0.5, bg, ba * vis);
+    th.draw(fb, ty, t, x + 10.0, th.baseline(t, y, h), s, ink, vis);
 }

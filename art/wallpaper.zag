@@ -1,0 +1,104 @@
+// art/wallpaper.zag — the aurora wallpaper every zk screen and the Control
+// Centre are drawn over (moved here from demo/centre.zag so the toolkit does
+// not import a demo). Artwork, not UI: its numbers are the picture (the lint
+// exempts art/ from the token rules).
+//
+// Dark: an aurora — a deep indigo field with soft colour lights placed so each
+// glass surface has colour to bend (orchid and amber to the right, teal and
+// violet low). Light: the same aurora at dawn — a pale lavender field whose
+// lights are pastels (periwinkle, sky, rose, peach, mint), each a gentle
+// additive lift that tops out just under white, so nothing clips and the glass
+// still has colour to refract. The lights are additive, so drawing the dark
+// set at (1 - t) and the light set at t over a mixed base is an exact
+// cross-fade (t = 0 dark .. 1 light).
+//
+//   field(fb, t)         the 1100 x 720 design (demo/centre.zag's window)
+//   aurora(fb, t)        the whole canvas: the design, stretched down a
+//                        taller canvas (a phone) so its gradient and lights
+//                        fill the height with no flat band; wider canvases
+//                        spread the lights across
+//   aurora_dark(fb) / aurora_light(fb)
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/cmds.zag") as cmds
+@import("../ui/anim.zag") as anim
+
+pub fn W() f64 { return 1100.0; }
+pub fn H() f64 { return 720.0; }
+
+pub fn lin(c: f64) f64 { return m.pow_d(m.saturate(c), 2.2); }
+fn srgb(r: f64, g: f64, b: f64) m.V3 { return m.v3(lin(r), lin(g), lin(b)); }
+
+// Theme-mixed colour from two sRGB triples.
+fn tmix(t: f64, dr: f64, dg: f64, db: f64, lr: f64, lg: f64, lb: f64) m.V3 {
+    return anim.mix_oklab(srgb(dr, dg, db), srgb(lr, lg, lb), t);
+}
+
+pub fn field(fb: @borrows_mut *hdr.Fb, t: f64) void { paint(fb, t, 1.0, 1.0, W(), H()); }
+
+pub fn aurora(fb: @borrows_mut *hdr.Fb, t: f64) void {
+    let w: f64 = hdr.fb_w_pt(fb);
+    let h: f64 = hdr.fb_h_pt(fb);
+    paint(fb, t, m.max_d(w / W(), 1.0), m.max_d(h / H(), 1.0), m.max_d(w, W()), m.max_d(h, H()));
+}
+
+pub fn aurora_dark(fb: @borrows_mut *hdr.Fb) void { aurora(fb, 0.0); }
+pub fn aurora_light(fb: @borrows_mut *hdr.Fb) void { aurora(fb, 1.0); }
+
+// A light at design position (x, y), placed on a canvas stretched by sx, sy.
+fn light(fb: @borrows_mut *hdr.Fb, sx: f64, sy: f64, x: f64, y: f64, r: f64, c: m.V3, a: f64, p: f64) void {
+    draw.glow(fb, x * sx, y * sy, r * m.max_d(sx, sy), c, a, p);
+}
+
+fn paint(fb: @borrows_mut *hdr.Fb, t: f64, sx: f64, sy: f64, w: f64, h: f64) void {
+    let k: f64 = m.saturate(t);
+    draw.vgrad_box(fb, 0.0, 0.0, w, h, 0.0,
+                   tmix(k, 0.070, 0.060, 0.160, 0.835, 0.835, 0.945),
+                   tmix(k, 0.035, 0.030, 0.080, 0.900, 0.860, 0.925), 1.0, 1.0);
+    let d: f64 = 1.0 - k;
+    if (d > 0.0) {
+        // Broad fields first, then the brighter cores, so the colours mix like light.
+        light(fb, sx, sy, 160.0, 40.0, 820.0, srgb(0.36, 0.26, 0.92), 0.55 * d, 1.8);
+        light(fb, sx, sy, 760.0, -60.0, 560.0, srgb(0.16, 0.44, 1.00), 0.45 * d, 1.9);
+        light(fb, sx, sy, 1000.0, 300.0, 600.0, srgb(0.74, 0.28, 0.86), 0.58 * d, 1.8);
+        light(fb, sx, sy, 1080.0, 740.0, 560.0, srgb(1.00, 0.50, 0.24), 0.62 * d, 1.8);
+        light(fb, sx, sy, 40.0, 720.0, 600.0, srgb(0.10, 0.66, 0.72), 0.50 * d, 1.8);
+        light(fb, sx, sy, 560.0, 760.0, 420.0, srgb(0.52, 0.30, 0.96), 0.38 * d, 2.0);
+        light(fb, sx, sy, 920.0, 140.0, 300.0, srgb(0.86, 0.66, 1.00), 0.16 * d, 2.2);
+    }
+    if (k > 0.0) {
+        light(fb, sx, sy, 160.0, 40.0, 820.0, srgb(0.62, 0.66, 1.00), 0.20 * k, 1.8);
+        light(fb, sx, sy, 760.0, -60.0, 560.0, srgb(0.55, 0.82, 1.00), 0.24 * k, 1.9);
+        light(fb, sx, sy, 1000.0, 300.0, 600.0, srgb(1.00, 0.62, 0.86), 0.30 * k, 1.8);
+        light(fb, sx, sy, 1080.0, 740.0, 560.0, srgb(1.00, 0.74, 0.52), 0.30 * k, 1.8);
+        light(fb, sx, sy, 40.0, 720.0, 600.0, srgb(0.50, 0.92, 0.84), 0.26 * k, 1.8);
+        light(fb, sx, sy, 560.0, 760.0, 420.0, srgb(0.78, 0.66, 1.00), 0.20 * k, 2.0);
+        light(fb, sx, sy, 920.0, 140.0, 300.0, srgb(1.00, 1.00, 1.00), 0.10 * k, 2.2);
+        // The left margin: a cool sky light low on the left and a warm rose one
+        // high up, so the strip beside the window is a gradient, not flat lavender.
+        light(fb, sx, sy, -60.0, 470.0, 460.0, srgb(0.56, 0.86, 1.00), 0.26 * k, 1.8);
+        light(fb, sx, sy, -40.0, 120.0, 340.0, srgb(1.00, 0.72, 0.86), 0.16 * k, 2.0);
+    }
+
+    // Film grain is the one texture kept: it stops the gradient banding.
+    if (hdr.fb_recording(fb)) {
+        cmds.grain(fb);
+        return;
+    }
+    let gw: i32 = w as i32;
+    let gh: i32 = h as i32;
+    let y: i32 = 0;
+    while (y < gh) {
+        let x: i32 = 0;
+        while (x < gw) {
+            let n: f64 = m.hash2(x, y) - 0.5;
+            let g: f64 = n * 0.0045;
+            hdr.fb_add(fb, x, y, m.v3(g, g, g), 1.0);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}

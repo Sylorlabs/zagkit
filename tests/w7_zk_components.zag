@@ -170,6 +170,29 @@ fn page(ui: @borrows_mut *zk.Ui, s: S, ids: @borrows_mut *Ids) S {
     return n;
 }
 
+// A form card straight in the screen, and a dock: the automatic caps.
+fn form(ui: @borrows_mut *zk.Ui, s: S, ids: @borrows_mut *Ids) S {
+    let n: S = s;
+    zk.screen(ui);
+        zk.card(ui);
+        ids.*.card = zk.last(ui);
+            let _e: zk.Field = zk.text_field(ui, "Email", "you@example.com");
+            if (zk.button(ui, "Sign In", zk.Btn.primary)) { n.taps = n.taps + 1; }
+        zk.close(ui);
+        let d: i32 = zk.dock(ui, "Mail|Music|Photos|Chat|Settings", zk.Icon.mail, zk.Icon.heart, zk.Icon.photo, zk.Icon.chat, zk.Icon.gear);
+        ids.*.tab = zk.last(ui);
+        if (d >= 0) { n.size = d; }
+    zk.close(ui);
+    return n;
+}
+
+fn step_form(ui: @borrows_mut *zk.Ui, s: @borrows_mut *S, ids: @borrows_mut *Ids) void {
+    let _b: bool = zk.frame(ui);
+    let n: S = form(ui, s.*, ids);
+    zk.settle(ui);
+    s.* = n;
+}
+
 fn step(ui: @borrows_mut *zk.Ui, s: @borrows_mut *S, ids: @borrows_mut *Ids) void {
     let _b: bool = zk.frame(ui);
     let n: S = page(ui, s.*, ids);
@@ -206,21 +229,24 @@ fn main() i32 {
     expect(au1 == 0, "desktop: audit clean", &fails);
     check(&ui, ids.nav, 0.0, 0.0, 1100.0, 52.0, "nav bar (full width, 52)", &fails);
     check(&ui, ids.scroll, 0.0, 52.0, 1100.0, 668.0, "scroll fills the rest", &fails);
-    check(&ui, ids.btn, 16.0, 68.0, 0.0 - 1.0, 36.0, "button (pad sp4, control 36)", &fails);
+    // The root column caps itself at Dim.readable (560) on desktop, centred:
+    // x = (1100 - 560) / 2 = 270, content from 270 + 16.
+    check(&ui, ids.first, 270.0, 52.0, 560.0, 0.0 - 1.0, "root column: Dim.readable, centred", &fails);
+    check(&ui, ids.btn, 286.0, 68.0, 0.0 - 1.0, 36.0, "button (pad sp4, control 36)", &fails);
     check(&ui, ids.ibtn, 0.0 - 1.0, 68.0, 36.0, 36.0, "icon button 36 square", &fails);
-    check(&ui, ids.row1, 16.0, 120.0, 1068.0, 44.0, "nav row 44 (16 below the buttons)", &fails);
-    check(&ui, ids.row2, 16.0, 164.0, 1068.0, 56.0, "list row with subtitle 56", &fails);
-    check(&ui, ids.row3, 16.0, 220.0, 1068.0, 60.0, "person row 60", &fails);
-    check(&ui, ids.check, 16.0, 296.0, 0.0 - 1.0, 28.0, "checkbox row 28 (desktop target)", &fails);
-    check(&ui, ids.stepper, 16.0, 340.0, 96.0, 36.0, "stepper 2x36+24", &fails);
-    check(&ui, ids.field, 16.0, 392.0, 1068.0, 60.0, "field: label 16 + 8 + 36", &fails);
-    check(&ui, ids.search, 16.0, 468.0, 1068.0, 36.0, "search field 36", &fails);
-    check(&ui, ids.prog, 16.0, 520.0, 1068.0, 6.0, "progress 6, full column", &fails);
-    check(&ui, ids.g1, 16.0, 542.0, 528.0, 88.0, "grid cell 1: (1068-12)/2, row height of the taller", &fails);
-    check(&ui, ids.g2, 556.0, 542.0, 528.0, 88.0, "grid cell 2: pad 16 + headline 24 + gap 12 + body 20 + pad 16", &fails);
-    check(&ui, ids.wrap, 16.0, 646.0, 0.0 - 1.0, 60.0, "wrapped text: three lines of 20", &fails);
-    check(&ui, ids.trunc, 16.0, 714.0, 120.0, 20.0, "truncated: one line, the column wide", &fails);
-    check(&ui, ids.two, 16.0, 742.0, 0.0 - 1.0, 40.0, "lines(l2): two lines", &fails);
+    check(&ui, ids.row1, 286.0, 120.0, 528.0, 44.0, "nav row 44 (16 below the buttons)", &fails);
+    check(&ui, ids.row2, 286.0, 164.0, 528.0, 56.0, "list row with subtitle 56", &fails);
+    check(&ui, ids.row3, 286.0, 220.0, 528.0, 60.0, "person row 60", &fails);
+    check(&ui, ids.check, 286.0, 296.0, 0.0 - 1.0, 28.0, "checkbox row 28 (desktop target)", &fails);
+    check(&ui, ids.stepper, 286.0, 340.0, 96.0, 36.0, "stepper 2x36+24", &fails);
+    check(&ui, ids.field, 286.0, 392.0, 528.0, 60.0, "field: label 16 + 8 + 36", &fails);
+    check(&ui, ids.search, 286.0, 468.0, 528.0, 36.0, "search field 36", &fails);
+    check(&ui, ids.prog, 286.0, 520.0, 528.0, 6.0, "progress 6, full column", &fails);
+    check(&ui, ids.g1, 286.0, 542.0, 258.0, 88.0, "grid cell 1: (528-12)/2, row height of the taller", &fails);
+    check(&ui, ids.g2, 556.0, 542.0, 258.0, 88.0, "grid cell 2: pad 16 + headline 24 + gap 12 + body 20 + pad 16", &fails);
+    check(&ui, ids.wrap, 286.0, 646.0, 0.0 - 1.0, 60.0, "wrapped text: three lines of 20", &fails);
+    check(&ui, ids.trunc, 286.0, 714.0, 120.0, 20.0, "truncated: one line, the column wide", &fails);
+    check(&ui, ids.two, 286.0, 742.0, 0.0 - 1.0, 40.0, "lines(l2): two lines", &fails);
     let tb: zk.Rect = zk.frame_of(&ui, ids.tab);
     check(&ui, ids.tab, 402.0, 648.0, 296.0, 56.0, "tab bar: 3x96+8 wide, 16 above the bottom, centred", &fails);
     expect(feq(tb.x + tb.w * 0.5, 550.0), "tab bar centred", &fails);
@@ -305,6 +331,24 @@ fn main() i32 {
     expect(!s.sheet, "tap outside dismisses the sheet", &fails);
     zk.ui_free(&ui);
 
+    // ── desktop: a form card caps at Dim.form (448), centred; the dock ──
+    let ids3: Ids = new_ids();
+    let fu: zk.Ui = zk.ui_new_headless(zk.Device.desktop);
+    let s3: S = init();
+    s3.size = 0 - 1;
+    step_form(&fu, &s3, &ids3);
+    step_form(&fu, &s3, &ids3);
+    expect(zk.audit_count(&fu) == 0, "form: audit clean", &fails);
+    check(&fu, ids3.card, 326.0, 0.0, 448.0, 0.0 - 1.0, "form card: Dim.form, centred", &fails);
+    check(&fu, ids3.tab, 384.0, 632.0, 332.0, 76.0, "dock: 5x52 + 4x12 + 2x12, 12 above the bottom, centred", &fails);
+    let dk: zk.Rect = zk.frame_of(&fu, ids3.tab);
+    zk.test_pointer(&fu, cx(dk), cy(dk), true);
+    step_form(&fu, &s3, &ids3);
+    zk.test_pointer(&fu, cx(dk), cy(dk), false);
+    step_form(&fu, &s3, &ids3);
+    expect(s3.size == 2, "dock: a tap on the middle icon returns 2", &fails);
+    zk.ui_free(&fu);
+
     // ── phone ──
     let ids2: Ids = new_ids();
     let ph: zk.Ui = zk.ui_new_headless(zk.Device.phone);
@@ -324,7 +368,7 @@ fn main() i32 {
     zk.ui_free(&ph);
 
     if (fails == 0) {
-        _zag_println("w7_zk_components: PASS (46 checks)");
+        _zag_println("w7_zk_components: PASS (51 checks)");
         return 0;
     }
     _zag_println("w7_zk_components: FAIL");

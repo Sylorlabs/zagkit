@@ -98,7 +98,7 @@ pub fn role_a(p: kit.Pal, r: i64) f64 {
 
 // Large text (>= 18 pt, or bold >= 14 pt) needs 3:1, everything else 4.5:1.
 pub fn needs_contrast(type_code: i64) f64 {
-    if (type_code == T_TITLE()) { return 3.0; }
+    if (type_code == T_TITLE() || type_code == T_LARGE()) { return 3.0; }
     return 4.5;
 }
 
@@ -112,8 +112,10 @@ pub fn T_BODY_STRONG() i64 { return 3; }  // 15/20 Medium
 pub fn T_LABEL() i64 { return 4; }        // 13/16 SemiBold (section labels)
 pub fn T_FOOTNOTE() i64 { return 5; }     // 13/16 Regular
 pub fn T_CAPTION() i64 { return 6; }      // 12/16 Regular
+pub fn T_LARGE() i64 { return 7; }        // 34/40 SemiBold (large title)
 
 pub fn type_size(t: i64) f64 {
+    if (t == T_LARGE()) { return 34.0; }
     if (t == T_TITLE()) { return 26.0; }
     if (t == T_HEADLINE()) { return 17.0; }
     if (t == T_LABEL() || t == T_FOOTNOTE()) { return 13.0; }
@@ -122,6 +124,7 @@ pub fn type_size(t: i64) f64 {
 }
 
 pub fn type_lh(t: i64) f64 {
+    if (t == T_LARGE()) { return 40.0; }
     if (t == T_TITLE()) { return 32.0; }
     if (t == T_HEADLINE()) { return 24.0; }
     if (t == T_BODY() || t == T_BODY_STRONG()) { return 20.0; }
@@ -143,6 +146,7 @@ pub fn default_role(t: i64) i64 {
 }
 
 pub fn width(ty: @borrows *tp.Type, t: i64, s: @borrows []u8) f64 {
+    if (t == T_LARGE()) { return tx.width(&ty.*.large, s); }
     if (t == T_TITLE()) { return tx.width(&ty.*.title, s); }
     if (t == T_HEADLINE()) { return tx.width(&ty.*.head, s); }
     if (t == T_BODY_STRONG()) { return tx.width(&ty.*.body_med, s); }
@@ -154,6 +158,7 @@ pub fn width(ty: @borrows *tp.Type, t: i64, s: @borrows []u8) f64 {
 
 pub fn draw(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: f64, y: f64,
             s: @borrows []u8, c: m.V3, a: f64) void {
+    if (t == T_LARGE()) { let _l: f64 = tx.draw(fb, &ty.*.large, x, y, s, c, a); return; }
     if (t == T_TITLE()) { let _a: f64 = tx.draw(fb, &ty.*.title, x, y, s, c, a); return; }
     if (t == T_HEADLINE()) { let _b: f64 = tx.draw(fb, &ty.*.head, x, y, s, c, a); return; }
     if (t == T_BODY_STRONG()) { let _c: f64 = tx.draw(fb, &ty.*.body_med, x, y, s, c, a); return; }
@@ -167,6 +172,54 @@ pub fn draw_clipped(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: 
                     s: @borrows []u8, c: m.V3, a: f64, x0: f64, y0: f64, x1: f64, y1: f64) void {
     if (t == T_BODY_STRONG()) { let _c: f64 = tx.draw_clipped(fb, &ty.*.body_med, x, y, s, c, a, x0, y0, x1, y1); return; }
     let _g: f64 = tx.draw_clipped(fb, &ty.*.body, x, y, s, c, a, x0, y0, x1, y1);
+}
+
+// ── legibility without scrims ──────────────────────────────────────────────
+//
+// Where the contrast audit measures a run below its bar on the composited
+// frame, it raises the run's legibility level (rec lane 1) by one per pass,
+// and the repaint answers with ink, not with a shape:
+//   0..1  the run steps up to the primary tier (tones: their lightness pushed
+//         toward the theme's extreme, hue kept);
+//   1..2  full-strength ink (alpha 1, a further step toward white / near-black);
+//   2..   dark theme only: a very wide, very low-alpha shade over the whole row
+//         (feather 40 pt, never hugging glyphs; see zk/paint.zag row_shade).
+// Fractional levels blend (the live host interpolates cached levels).
+
+pub fn legible_col(p: kit.Pal, c: m.V3, tone: bool, lv: f64) m.V3 {
+    if (lv <= 0.0) { return c; }
+    let s1: f64 = m.saturate(lv);
+    let s2: f64 = m.saturate(lv - 1.0);
+    let dark: bool = p.lt < 0.5;
+    let c1: m.V3 = c;
+    if (tone) {
+        let l1: f64 = 0.36;
+        let l2: f64 = 0.27;
+        if (dark) { l1 = 0.93; l2 = 0.98; }
+        c1 = anim.mix_oklab(c, tone_l(c, l1, 1.0), s1);
+        return anim.mix_oklab(c1, tone_l(c, l2, 0.6), s2);
+    }
+    c1 = anim.mix_oklab(c, p.text, s1);
+    let ext: m.V3 = tone_l(p.text, 0.16, 1.0);
+    if (dark) { ext = p.white; }
+    return anim.mix_oklab(c1, ext, s2 * 0.7);
+}
+
+pub fn legible_a(a: f64, lv: f64) f64 {
+    if (lv <= 0.0) { return a; }
+    let a1: f64 = m.mix_d(a, m.max_d(a, 0.96), m.saturate(lv));
+    return m.mix_d(a1, 1.0, m.saturate(lv - 1.0));
+}
+
+// The row shade's strength at level `lv` (0 below level 2; dark theme only).
+pub fn shade_a(lv: f64) f64 {
+    if (lv <= 2.0) { return 0.0; }
+    return m.min_d(0.10 * (lv - 2.0), 0.30);
+}
+
+// Is role `r` a coloured tone (accent / status) rather than a text tier?
+pub fn is_tone_role(r: i64) bool {
+    return r == R_ACCENT() || r == R_SUCCESS() || r == R_WARNING() || r == R_DANGER();
 }
 
 // ── phase 2: tones, tiles, avatars ─────────────────────────────────────────

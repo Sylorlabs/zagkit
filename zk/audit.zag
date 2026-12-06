@@ -82,6 +82,8 @@ fn kind_name(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, id: i32) void {
     if (k == rec.K_OVERLAY()) { _zag_print("overlay"); return; }
     if (k == rec.K_GRID()) { _zag_print("grid"); return; }
     if (k == rec.K_TOOLBAR()) { _zag_print("toolbar"); return; }
+    if (k == rec.K_DOCK()) { _zag_print("dock"); return; }
+    if (k == rec.K_IMAGE()) { _zag_print("image"); return; }
     if (k == rec.K_GLASS()) { _zag_print("glass"); return; }
     let n: stk.Node = stk.node_at(st, id);
     if (stk.is_hrow(n)) { _zag_print("hstack"); return; }
@@ -264,6 +266,28 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
                     _zag_print(": text overflows by ");
                     print_f1(want - f.w);
                     _zag_println("pt (a word longer than its column) -> add zk.truncate(ui) after it, or give it room (drop a zk.fixed beside it)");
+                }
+            }
+        }
+        // Measure: body text set wider than ~75 characters a line is hard to
+        // read (the eye loses the next line). Characters per line from the
+        // run's own average advance (its one-line width over its length).
+        if (k == rec.K_TEXT() && rec.lane(rc, i, 2) < 0.5) {
+            let ts: i64 = rec.tstyle(rc, i);
+            let len: i64 = rec.slen(rc, i) as i64;
+            let one: f64 = rec.lane(rc, i, 0);
+            let body: bool = ts == th.T_BODY() || ts == th.T_BODY_STRONG();
+            if (body && len > 75 && one > 0.0) {
+                let cpl: f64 = f.w / (one / (len as f64));
+                if (cpl > 76.0) {
+                    found = found + 1;
+                    if (once(printed, np, cap, state.mix(29, i as i64))) {
+                        head("measure   ");
+                        print_path(st, rc, i);
+                        _zag_print(": lines run ~");
+                        print_i(cpl as i64);
+                        _zag_println(" characters (> 75) -> keep it in a readable column: add zk.max_w(ui, zk.Dim.readable) on its container (or drop zk.full_width)");
+                    }
                 }
             }
         }
@@ -461,12 +485,21 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
             let ts: i64 = rec.tstyle(rc, i);
             let w: f64 = rec.lane(rc, i, 0);
             let x: f64 = f.x;
+            let band_y: f64 = f.y;
+            let band_h: f64 = f.h;
             if (k == rec.K_BUTTON()) {
                 ts = th.T_BODY_STRONG();
                 w = rec.lane(rc, i, 3);
                 x = f.x + (f.w - w) * 0.5;
+            } else {
+                // The first line, where it is drawn (aligned within its frame).
+                let lw: f64 = rec.lane(rc, i, 7);
+                if (lw <= 0.0) { lw = f.w; }
+                w = m.min_d(w, lw);
+                x = f.x + (f.w - m.min_d(w, f.w)) * 0.5 * rec.lane(rc, i, 4);
+                if (rec.lane(rc, i, 5) > 1.5) { band_h = th.type_lh(ts); }
             }
-            let base: f64 = th.baseline(ts, f.y, f.h);
+            let base: f64 = th.baseline(ts, band_y, band_h);
             let cap_h: f64 = th.cap_h(ts);
             // Ink polarity: white on solid buttons; otherwise the theme's.
             let pol: i32 = 0 - 1;
@@ -479,10 +512,21 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
             let need: f64 = th.needs_contrast(ts);
             if (!report) {
                 // Adapt with a small margin above the bar (antialiasing moves
-                // the measurement by ~0.1 between passes).
-                if (shade && c < need + 0.2) {
-                    let a: f64 = rec.lane(rc, i, 1);
-                    rec.set_lane(rc, i, 1, m.min_d(a + 0.15 + 0.30 * (need + 0.2 - c), 0.6));
+                // the measurement by ~0.1 between passes): one legibility
+                // level per pass (zk/theme.zag legible_col). Labels on solid
+                // fills (primary, destructive) are white on a fixed fill and
+                // never need it. A light theme stops at full ink (level 2):
+                // its last resort would be a shade, which only darkens.
+                let solid: bool = false;
+                if (k == rec.K_BUTTON()) {
+                    let bk2: i32 = rec.lane(rc, i, 0) as i32;
+                    solid = bk2 == 0 || bk2 == 4;
+                }
+                let top: f64 = 2.0;
+                if (shade) { top = 5.0; }
+                let a: f64 = rec.lane(rc, i, 1);
+                if (!solid && c < need + 0.2 && a < top - 0.01) {
+                    rec.set_lane(rc, i, 1, a + 1.0);
                     found = found + 1;
                 }
             }
@@ -504,7 +548,7 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                     print_f1(c);
                     _zag_print(":1 on its backdrop < ");
                     print_f1(need);
-                    _zag_println(":1 -> use Role.text (or text_secondary, not tertiary), or put it on a zk.glass surface");
+                    _zag_println(":1 even at full ink -> put it on a zk.card / zk.glass surface, or move it off the bright part of the backdrop");
                 }
             }
         }

@@ -53,6 +53,7 @@
 @import("zk/glyph.zag") as gl
 @import("zk/host.zag") as hst
 @import("zk/audit.zag") as aud
+@import("zk/image.zag") as img
 
 // ══ tokens ═══════════════════════════════════════════════════════════════
 
@@ -64,15 +65,17 @@ pub enum Device { desktop, tablet, phone }
 pub enum Space { none, sp1, sp2, sp3, sp4, sp5, sp6, sp8, sp10, sp12, sp16 }
 
 // Fixed sizes. `auto` = not fixed (hug). Semantic: panel 352, sidebar 280,
-// sheet 540, readable 680.
+// sheet 540, form 448 (max-w-md), readable 560 (at most ~75 characters of
+// body text a line), wide 1152 (max-w-6xl).
 pub enum Dim { auto, d16, d20, d24, d28, d32, d36, d40, d44, d48, d56, d64, d88, d120, d240, d320,
-               panel, sidebar, sheet, readable }
+               panel, sidebar, sheet, readable, form, wide }
 
 // Corner radii. `auto` = the component's own (concentric by construction).
 pub enum Radius { auto, none, sm, md, lg, xl, xxl, full }
 
-// Text roles (Inter; line heights on the 4 pt grid).
-pub enum Type { title, headline, body, body_strong, label, footnote, caption }
+// Text roles (Inter; line heights on the 4 pt grid). large_title 34/40 is
+// the hero title (iOS large title) for a screen's top or an empty state.
+pub enum Type { large_title, title, headline, body, body_strong, label, footnote, caption }
 
 // Colour roles. Light and dark resolve automatically.
 pub enum Role { text, text_secondary, text_tertiary, text_on_accent, accent, success, warning,
@@ -96,6 +99,8 @@ pub enum Side { me, them }
 pub enum Cols { c1, c2, c3, c4, c5, c6 }
 // Procedural artwork (album art, photo placeholders).
 pub enum Art { sunset, ocean, forest, grape, ember, mono }
+// How an image fills its box: stretch, letterbox (keep aspect), or crop (keep aspect).
+pub enum Fit { fill, contain, cover }
 // Editing keys a host delivers (zk.input_key).
 pub enum Key { backspace, delete, left, right, home, end, enter, escape, tab, select_all,
                shift_left, shift_right }
@@ -146,7 +151,9 @@ pub fn dim_pt(d: Dim) f64 {
         .panel => { return 352.0; }
         .sidebar => { return 280.0; }
         .sheet => { return 540.0; }
-        .readable => { return 680.0; }
+        .readable => { return 560.0; }
+        .form => { return 448.0; }
+        .wide => { return 1152.0; }
     }
     return 0.0;
 }
@@ -168,6 +175,7 @@ pub fn radius_pt(r: Radius) f64 {
 
 fn type_code(t: Type) i64 {
     switch (t) {
+        .large_title => { return th.T_LARGE(); }
         .title => { return th.T_TITLE(); }
         .headline => { return th.T_HEADLINE(); }
         .body => { return th.T_BODY(); }
@@ -245,6 +253,15 @@ fn icon_code(i: Icon) i32 {
     return 0 - 1;
 }
 
+fn fit_code(f: Fit) i32 {
+    switch (f) {
+        .fill => { return 0; }
+        .contain => { return 1; }
+        .cover => { return 2; }
+    }
+    return 2;
+}
+
 fn btn_code(k: Btn) f64 {
     switch (k) {
         .primary => { return 0.0; }
@@ -308,6 +325,7 @@ pub struct Ui {
     io: state.State,
     ty: tp.Type,
     hs: hst.Host,
+    im: img.Images,
     device: i32,       // 0 desktop, 1 tablet, 2 phone
     scale: f64,
     w_pt: f64,
@@ -343,7 +361,8 @@ pub struct Ui {
     wheel_y: f64,
     time: f64,         // seconds of animation time (spinners, caret blink)
     tabbar: i32,       // this frame's tab bar node (-1 none)
-    tab_h: f64,        // room a scroll leaves under the tab bar
+    tab_h: f64,        // room a scroll leaves under the tab bar (or the dock)
+    dock: i32,         // this frame's dock node (-1 none)
 }
 
 fn canvas_w(d: i32) f64 {
@@ -393,6 +412,7 @@ fn make(dev: i32, live: i32, w: f64, h: f64, cap_w: f64, cap_h: f64, scale: f64,
         .io = state.state_new(),
         .ty = tp.type_new(sc),
         .hs = hst.host_new_cap(w as i32, h as i32, cap_w as i32, cap_h as i32, sc, live),
+        .im = img.images_new(),
         .device = dev, .scale = sc, .w_pt = w, .h_pt = h,
         .theme = theme0(forced), .forced = forced, .glass_open = 0, .key = 0, .keyed = 0, .top_kids = 0,
         .started = 0, .settled = 0, .frames_want = 1, .frames_done = 0, .out_arg = out_arg,
@@ -400,7 +420,7 @@ fn make(dev: i32, live: i32, w: f64, h: f64, cap_w: f64, cap_h: f64, scale: f64,
         .ptr_x = 0.0 - 1000.0, .ptr_y = 0.0 - 1000.0, .ptr_down = 0, .page = 0, .focus = 0 - 1,
         .n_in_p = 0, .n_in = 0, .n_key_p = 0, .n_key = 0,
         .wheel_px = 0.0, .wheel_py = 0.0, .wheel_x = 0.0, .wheel_y = 0.0, .time = 0.0,
-        .tabbar = 0 - 1, .tab_h = 0.0,
+        .tabbar = 0 - 1, .tab_h = 0.0, .dock = 0 - 1,
     };
 }
 
@@ -472,6 +492,7 @@ pub fn ui_free(ui: @consumes *Ui) void {
     state.state_free(&ui.*.io);
     tp.type_free(&ui.*.ty);
     hst.host_free(&ui.*.hs);
+    img.images_free(&ui.*.im);
 }
 
 // The host's page argument (p0-p9; 0 when absent): galleries render one page
@@ -493,6 +514,7 @@ fn begin_frame(ui: @borrows_mut *Ui) void {
     state.begin(&ui.*.io, ui.*.ptr_x, ui.*.ptr_y, ui.*.ptr_down, 0.0333);
     stk.begin(&ui.*.st, ui.*.w_pt, ui.*.h_pt);
     rec.reset(&ui.*.rc);
+    img.frame(&ui.*.im);
     ui.*.glass_open = 0;
     ui.*.keyed = 0;
     ui.*.top_kids = 0;
@@ -502,6 +524,7 @@ fn begin_frame(ui: @borrows_mut *Ui) void {
     ui.*.settled = 0;
     ui.*.tabbar = 0 - 1;
     ui.*.tab_h = 0.0;
+    ui.*.dock = 0 - 1;
     ui.*.time = ui.*.time + ui.*.io.dt;
     // Input given since the last frame becomes this frame's.
     let i: i32 = 0;
@@ -556,6 +579,7 @@ pub fn settle(ui: @borrows_mut *Ui) void {
     while (stk.depth(&ui.*.st) > 0) { stk.close(&ui.*.st); }
     mark_hidden(ui);
     tab_room(ui);
+    apply_caps(ui);
     stk.layout_w(&ui.*.st);
     wrap_texts(ui);
     let _bad: i32 = stk.layout_h(&ui.*.st);
@@ -574,12 +598,13 @@ pub fn settle(ui: @borrows_mut *Ui) void {
             hst.host_begin(&ui.*.hs, ui.*.theme);
             paint_all(ui);
             let _g: i32 = hst.host_end(&ui.*.hs);
-            // Legibility without tint: measure every run on the composited
-            // frame; where one falls short, repaint with a tight scrim under
-            // just that run.
+            // Legibility without tint or halos: measure every run on the
+            // composited frame; where one falls short, raise its legibility
+            // level (ink first: tier, then full strength; a wide row shade
+            // last, dark only) and repaint (zk/theme.zag legible_col).
             let pass: i32 = 0;
             let shade: bool = ui.*.theme < 0.5;
-            while (pass < 4 && aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade) > 0) {
+            while (pass < 5 && aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade) > 0) {
                 ui.*.io.dt = 0.0;   // a repaint must not step the springs again
                 hst.host_begin(&ui.*.hs, ui.*.theme);
                 paint_all(ui);
@@ -887,6 +912,19 @@ pub fn fill_h(ui: @borrows_mut *Ui) void { stk.fill_h(&ui.*.st); }
 pub fn fill(ui: @borrows_mut *Ui) void { stk.fill(&ui.*.st); }
 pub fn fixed(ui: @borrows_mut *Ui, w: Dim, h: Dim) void { stk.fixed_pt(&ui.*.st, dim_pt(w), dim_pt(h)); }
 pub fn pad_xy(ui: @borrows_mut *Ui, x: Space, y: Space) void { stk.pad_pt(&ui.*.st, space_pt(x), space_pt(y)); }
+
+// Cap the width of the node just opened (or added) and centre it in the room
+// it is offered: `max-w-* mx-auto`. zk.max_w(ui, zk.Dim.readable).
+pub fn max_w(ui: @borrows_mut *Ui, w: Dim) void { stk.max_w_pt(&ui.*.st, dim_pt(w)); }
+
+// Opt the node just opened out of the automatic width cap (see apply_caps):
+// it spans whatever its parent gives it, on every device.
+pub fn full_width(ui: @borrows_mut *Ui) void {
+    let t: i32 = stk.last_id(&ui.*.st);
+    if (t < 0) { return; }
+    rec.add_flag(&ui.*.rc, t, rec.F_FULLW());
+    stk.set_max_w(&ui.*.st, t, 0.0);
+}
 
 pub fn align(ui: @borrows_mut *Ui, a: Align) void {
     let c: i32 = 0;
@@ -1634,6 +1672,35 @@ pub fn progress(ui: @borrows_mut *Ui, v: f64) void {
     rec.set_lane(&ui.*.rc, id, 0, m.saturate(v));
 }
 
+// ── images ─────────────────────────────────────────────────────────────────
+
+// A PNG or SVG from a path ("assets/photo.png": absolute, next to the app, or
+// under $ZAGKIT_ROOT). Give both sizes, or one (the other follows the
+// image's aspect), or neither (its natural size). A missing file draws a
+// faint placeholder and logs once.
+pub fn image(ui: @borrows_mut *Ui, path: @borrows []u8, w: Dim, h: Dim, fit: Fit, r: Radius) void {
+    let sz: img.Sz = img.natural(&ui.*.im, path, dim_pt(w), dim_pt(h));
+    let id: i32 = leaf(ui, rec.K_IMAGE(), sz.w, sz.h);
+    img.declare(&ui.*.rc, id, path, fit_code(fit), m.max_d(radius_pt(r), 0.0), 0);
+}
+
+// A round photo avatar (cover-cropped circle) of `size`.
+pub fn avatar_img(ui: @borrows_mut *Ui, path: @borrows []u8, size: Dim) void {
+    let d: f64 = dim_pt(size);
+    if (d <= 0.0) { d = 40.0; }
+    let id: i32 = leaf(ui, rec.K_IMAGE(), d, d);
+    img.declare(&ui.*.rc, id, path, 2, 9999.0, 0);
+}
+
+// A one-colour icon from an SVG (or PNG alpha), tinted with a colour role.
+pub fn icon_img(ui: @borrows_mut *Ui, path: @borrows []u8, size: Dim, r: Role) void {
+    let d: f64 = dim_pt(size);
+    if (d <= 0.0) { d = 24.0; }
+    let id: i32 = leaf(ui, rec.K_IMAGE(), d, d);
+    img.declare(&ui.*.rc, id, path, 1, 0.0, 1);
+    rec.set_role(&ui.*.rc, id, role_code(r));
+}
+
 // A circular progress ring (0..1) of `size`.
 pub fn progress_ring(ui: @borrows_mut *Ui, v: f64, size: Dim) void {
     let d: f64 = dim_pt(size);
@@ -2087,7 +2154,7 @@ fn scroll_post(ui: @borrows_mut *Ui) void {
 
 // Before layout: vertical scrolls leave room under a floating tab bar.
 fn tab_room(ui: @borrows_mut *Ui) void {
-    if (ui.*.tabbar < 0) { return; }
+    if (ui.*.tab_h <= 0.0) { return; }
     let n: i32 = stk.count(&ui.*.st);
     let i: i32 = 0;
     while (i < n) {
@@ -2100,7 +2167,8 @@ fn tab_room(ui: @borrows_mut *Ui) void {
 
 // ── overlays: sheet, menu, tab bar ─────────────────────────────────────────
 
-// A modal sheet over the screen: thick glass, a grabber, pad sp6, gap sp4;
+// A modal sheet over the screen: popover glass (a light frost, so what it
+// covers reads calm), a grabber, pad sp6, gap sp4;
 // a tap on the dimmed content dismisses it. Its content follows; close it with
 // zk.close(ui). Returns whether it is still open.
 pub fn sheet(ui: @borrows_mut *Ui, is_open: bool) bool {
@@ -2259,6 +2327,102 @@ pub fn picker_row(ui: @borrows_mut *Ui, i: Icon, title: @borrows []u8, labels: @
     return picker_core(ui, h, sl, labels, sel, row);
 }
 
+// ── safe widths: the automatic readable cap ────────────────────────────────
+//
+// A weak model writes a login card or a settings list straight into
+// zk.screen; on a desktop window that would stretch it edge to edge. So on
+// desktop and tablet (never phone) zk caps widths before layout and centres
+// the capped node in the room it gets, as `max-w-* mx-auto` would:
+//   root content (a direct child of zk.screen, or of a vertical scroll that
+//   is one):  a column, card, glass, section or group -> Dim.readable (560),
+//             or Dim.form (448) when it is a form (a text field and no list:
+//             no group, list row or section inside); a row, layered stack or
+//             grid -> Dim.wide (1152);
+//   a card / glass / section / group anywhere else, unless an ancestor is
+//             already capped readable or form -> Dim.readable (or form).
+// zk.max_w(ui, d) sets a node's own cap; zk.full_width(ui) opts it out.
+fn apply_caps(ui: @borrows_mut *Ui) void {
+    if (ui.*.device == 2) { return; }
+    let n: i32 = stk.count(&ui.*.st);
+    let i: i32 = 0;
+    while (i < n) {
+        let nd: stk.Node = stk.node_at(&ui.*.st, i);
+        let k: i64 = rec.kind(&ui.*.rc, i);
+        if (stk.is_container(nd) && nd.maxw <= 0.0 && !rec.has(&ui.*.rc, i, rec.F_FULLW() | rec.F_HIDDEN())
+            && !in_overlay(ui, i)) {
+            let surface: bool = k == rec.K_GLASS() || k == rec.K_SECTION() || k == rec.K_GROUP();
+            let column: bool = k == rec.K_STACK() && !stk.is_hrow(nd) && !stk.is_layers(nd);
+            let cap: f64 = 0.0;
+            if (is_root_content(ui, i)) {
+                if (surface || column) {
+                    cap = dim_pt(Dim.readable);
+                    if (is_form(ui, i)) { cap = dim_pt(Dim.form); }
+                } else if (k == rec.K_STACK() || k == rec.K_GRID()) {
+                    cap = dim_pt(Dim.wide);
+                }
+            } else if (surface && !bounded(ui, i)) {
+                cap = dim_pt(Dim.readable);
+                if (is_form(ui, i)) { cap = dim_pt(Dim.form); }
+            }
+            if (cap > 0.0) { stk.set_max_w(&ui.*.st, i, cap); }
+        }
+        i = i + 1;
+    }
+}
+
+fn parent_of(ui: @borrows *Ui, i: i32) i32 {
+    let nd: stk.Node = stk.node_at(&ui.*.st, i);
+    return nd.parent as i32;
+}
+
+fn in_overlay(ui: @borrows *Ui, i: i32) bool {
+    let p: i32 = i;
+    while (p >= 0) {
+        if (rec.kind(&ui.*.rc, p) == rec.K_OVERLAY()) { return true; }
+        p = parent_of(ui, p);
+    }
+    return false;
+}
+
+fn is_root_content(ui: @borrows *Ui, i: i32) bool {
+    let p: i32 = parent_of(ui, i);
+    if (p < 0) { return false; }
+    let pk: i64 = rec.kind(&ui.*.rc, p);
+    if (pk == rec.K_SCREEN()) { return true; }
+    if (pk == rec.K_SCROLL() && rec.lane(&ui.*.rc, p, 0) < 1.5) {
+        let g: i32 = parent_of(ui, p);
+        return g >= 0 && rec.kind(&ui.*.rc, g) == rec.K_SCREEN();
+    }
+    return false;
+}
+
+// An ancestor already holds a readable (or form) cap.
+fn bounded(ui: @borrows *Ui, i: i32) bool {
+    let p: i32 = parent_of(ui, i);
+    let wide: f64 = dim_pt(Dim.wide);
+    while (p >= 0) {
+        let pn: stk.Node = stk.node_at(&ui.*.st, p);
+        if (pn.maxw > 0.0 && pn.maxw < wide - 0.5) { return true; }
+        p = pn.parent as i32;
+    }
+    return false;
+}
+
+// A form: a labelled text field inside, and no list (group, list row,
+// section): a sign-in card, a short column of fields and buttons.
+fn is_form(ui: @borrows *Ui, i: i32) bool {
+    let e: i32 = stk.subtree_end(&ui.*.st, i);
+    let field: bool = false;
+    let j: i32 = i + 1;
+    while (j <= e) {
+        let k: i64 = rec.kind(&ui.*.rc, j);
+        if (k == rec.K_GROUP() || k == rec.K_LROW() || k == rec.K_SECTION() || k == rec.K_ROW()) { return false; }
+        if (k == rec.K_FIELD() && rec.lane(&ui.*.rc, j, 0) < 0.5) { field = true; }
+        j = j + 1;
+    }
+    return field;
+}
+
 fn seg_at(s: @borrows []u8, i: i32) i32 {
     let k: i32 = 0;
     let at: i32 = 0;
@@ -2314,6 +2478,168 @@ pub fn tab_icons(ui: @borrows_mut *Ui, a: Icon, b: Icon, c: Icon, d: Icon) void 
     rec.set_lane(&ui.*.rc, t, 3, icon_code(b) as f64);
     rec.set_lane(&ui.*.rc, t, 4, icon_code(c) as f64);
     rec.set_lane(&ui.*.rc, t, 5, icon_code(d) as f64);
+}
+
+// ── dock ───────────────────────────────────────────────────────────────────
+
+// A macOS-style dock pinned to the bottom centre of the window: up to five
+// apps ("Mail|Music|Photos|Chat|Settings"), one icon each (Icon.none for an
+// unused slot). Under the pointer the icons magnify (the one beneath most,
+// 1.25x; neighbours on a gaussian falloff), each on its own spring, growing
+// up out of a glass shelf that widens to hold them. An app shows a running
+// dot once tapped (or zk.dock_running). Returns the tapped index, or -1.
+// Scrolls leave room under it, as under a tab bar.
+pub fn dock(ui: @borrows_mut *Ui, labels: @borrows []u8, a: Icon, b: Icon, c: Icon, d: Icon, e: Icon) i32 {
+    let h: i64 = ident(ui, rec.K_DOCK(), labels);
+    let d0: i32 = ui.*.io.dups;
+    let sl: i32 = state.slot_for(&ui.*.io, h);
+    let n: i32 = pt.seg_count(labels);
+    if (n > 5) { n = 5; }
+    let k: i32 = 0;
+    while (k < n) {
+        let _isl: i32 = state.slot_for(&ui.*.io, state.mix(h, 300 + (k as i64)));
+        k = k + 1;
+    }
+    let tapped: i32 = 0 - 1;
+    if (state.clicked(&ui.*.io, sl)) {
+        let cx: f64 = state.rect_x(&ui.*.io, sl) + state.rect_w(&ui.*.io, sl) * 0.5;
+        tapped = dock_hit(ui, h, n, cx, ui.*.io.mx);
+        if (tapped >= 0) {
+            let tsl: i32 = state.slot_for(&ui.*.io, state.mix(h, 300 + (tapped as i64)));
+            state.lane_set(&ui.*.io, tsl, 2, 1.0, 0.0);
+        }
+    }
+    let s0: f64 = lk.DOCK_ICON();
+    let pad: f64 = 12.0;
+    let root: i32 = open_overlay(ui, pad);
+    stk.align_i(&ui.*.st, 2);
+    stk.justify_i(&ui.*.st, 2);
+    let w: f64 = s0 * (n as f64) + lk.DOCK_GAP() * ((n - 1) as f64) + lk.DOCK_PAD() * 2.0;
+    let bh: f64 = s0 + lk.DOCK_PAD() * 2.0;
+    let id: i32 = leaf(ui, rec.K_DOCK(), w, bh);
+    bind(ui, id, sl, d0);
+    rec.set_ph(&ui.*.rc, id, h);
+    rec.set_lane(&ui.*.rc, id, 0, n as f64);
+    rec.set_lane(&ui.*.rc, id, 1, icon_code(a) as f64);
+    rec.set_lane(&ui.*.rc, id, 2, icon_code(b) as f64);
+    rec.set_lane(&ui.*.rc, id, 3, icon_code(c) as f64);
+    rec.set_lane(&ui.*.rc, id, 4, icon_code(d) as f64);
+    rec.set_lane(&ui.*.rc, id, 5, icon_code(e) as f64);
+    rec.set_lane(&ui.*.rc, id, 6, 0.0);
+    rec.set_str(&ui.*.rc, id, labels);
+    close_overlay(ui, root);
+    stk.set_last(&ui.*.st, id);
+    ui.*.dock = id;
+    ui.*.tab_h = m.max_d(ui.*.tab_h, bh + pad + 8.0);
+    return tapped;
+}
+
+// Show app `i` (0-based) of the dock just declared as running (a dot).
+pub fn dock_running(ui: @borrows_mut *Ui, i: i32) void {
+    let t: i32 = ui.*.dock;
+    if (t < 0 || i < 0 || i > 4) { return; }
+    let mask: i64 = rec.lane(&ui.*.rc, t, 6) as i64;
+    let bit: i64 = 1;
+    let j: i32 = 0;
+    while (j < i) { bit = bit * 2; j = j + 1; }
+    if ((mask / bit) % 2 == 0) { mask = mask + bit; }
+    rec.set_lane(&ui.*.rc, t, 6, mask as f64);
+}
+
+fn dock_k(ui: @borrows_mut *Ui, h: i64, k: i32) f64 {
+    let isl: i32 = state.slot_for(&ui.*.io, state.mix(h, 300 + (k as i64)));
+    let v: f64 = state.spring_val(&ui.*.io, isl, 0);
+    if (v < 1.0) { v = 1.0; }
+    return v;
+}
+
+// The dock item under `x` for a shelf centred on `cx` (its magnified layout).
+fn dock_hit(ui: @borrows_mut *Ui, h: i64, n: i32, cx: f64, x: f64) i32 {
+    let s0: f64 = lk.DOCK_ICON();
+    let g: f64 = lk.DOCK_GAP();
+    let total: f64 = lk.DOCK_PAD() * 2.0 + g * ((n - 1) as f64);
+    let k: i32 = 0;
+    while (k < n) { total = total + s0 * dock_k(ui, h, k); k = k + 1; }
+    let ix: f64 = cx - total * 0.5 + lk.DOCK_PAD();
+    k = 0;
+    while (k < n) {
+        let si: f64 = s0 * dock_k(ui, h, k);
+        if (x >= ix - g * 0.5 && x < ix + si + g * 0.5) { return k; }
+        ix = ix + si + g;
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn paint_dock(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
+    let f: stk.Frame = stk.frame(&ui.*.st, i);
+    let sl: i32 = rec.slot(&ui.*.rc, i);
+    let h: i64 = rec.ph(&ui.*.rc, i);
+    let n: i32 = rec.lane(&ui.*.rc, i, 0) as i32;
+    let labels: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
+    let mask: i64 = rec.lane(&ui.*.rc, i, 6) as i64;
+    let s0: f64 = lk.DOCK_ICON();
+    let g: f64 = lk.DOCK_GAP();
+    let pd: f64 = lk.DOCK_PAD();
+    let mx: f64 = ui.*.io.mx;
+    let my: f64 = ui.*.io.my;
+    let inz: f64 = 0.0;
+    if (mx >= f.x - 8.0 && mx < f.x + f.w + 8.0 && my >= f.y - 24.0 && my < f.y + f.h) { inz = 1.0; }
+    let dh: f64 = state.spring(&ui.*.io, sl, 0, inz, 90.0, 19.0);
+    let held: bool = state.held(&ui.*.io, sl);
+    let dprs: f64 = state.spring(&ui.*.io, sl, 1, b2f(held), 520.0, 26.0);
+    // Magnification: each icon's spring chases a gaussian of its distance to
+    // the pointer, measured at rest so the wave does not chase itself.
+    let total: f64 = pd * 2.0 + g * ((n - 1) as f64);
+    let k: i32 = 0;
+    while (k < n) {
+        let isl: i32 = state.slot_for(&ui.*.io, state.mix(h, 300 + (k as i64)));
+        let rcx: f64 = f.x + pd + (k as f64) * (s0 + g) + s0 * 0.5;
+        let u: f64 = (mx - rcx) / (s0 * 1.25);
+        let gain: f64 = m.exp_d(0.0 - u * u) * inz;
+        let kk: f64 = state.spring(&ui.*.io, isl, 0, 1.0 + (lk.DOCK_MAX_K() - 1.0) * gain, 360.0, 30.0);
+        total = total + s0 * m.max_d(kk, 1.0);
+        k = k + 1;
+    }
+    let shelf_x: f64 = f.x + (f.w - total) * 0.5;
+    lk.dock_shelf(&ui.*.hs.gpu, &ui.*.hs.fb, shelf_x, f.y, total, f.h, p.lt, mx, my, dh, dprs);
+    let base: f64 = f.y + pd + s0;     // icons stand on one baseline
+    let ix: f64 = shelf_x + pd;
+    let best: i32 = 0 - 1;
+    let bestk: f64 = 1.0;
+    let best_cx: f64 = 0.0;
+    let best_top: f64 = 0.0;
+    let bit: i64 = 1;
+    k = 0;
+    while (k < n) {
+        let isl: i32 = state.slot_for(&ui.*.io, state.mix(h, 300 + (k as i64)));
+        let kk: f64 = m.max_d(state.spring_val(&ui.*.io, isl, 0), 1.0);
+        let si: f64 = s0 * kk;
+        let over: bool = held && mx >= ix && mx < ix + si;
+        let ip: f64 = state.spring(&ui.*.io, isl, 1, b2f(over), 600.0, 34.0);
+        let code: i32 = rec.lane(&ui.*.rc, i, 1 + k) as i32;
+        lk.dock_tile(&ui.*.hs.fb, &ui.*.ty, p, ix, base - si, si, kk, ip, th.tile_col(k as i64), code);
+        let running: bool = (mask / bit) % 2 == 1 || state.spring_val(&ui.*.io, isl, 2) > 0.5;
+        if (running) {
+            lk.dock_dot(&ui.*.hs.fb, p, ix + si * 0.5, f.y + f.h - 5.0);
+        }
+        if (kk > bestk) {
+            best = k;
+            bestk = kk;
+            best_cx = ix + si * 0.5;
+            best_top = base - si;
+        }
+        ix = ix + si + g;
+        bit = bit * 2;
+        k = k + 1;
+    }
+    if (best >= 0 && dh > 0.5) {
+        let a0: i32 = seg_at(labels, best);
+        let a1: i32 = a0;
+        while (a1 < labels.len && labels[a1] != 124) { a1 = a1 + 1; }
+        let vis: f64 = m.saturate((bestk - 1.0) / (lk.DOCK_MAX_K() - 1.0) * 1.6 - 0.4);
+        lk.dock_label(&ui.*.hs.fb, &ui.*.ty, p, best_cx, best_top - 10.0, labels[a0..a1], vis);
+    }
 }
 
 // ── navigation bar, chat ───────────────────────────────────────────────────
@@ -2695,9 +3021,9 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
     let s: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
     let t: i64 = rec.tstyle(&ui.*.rc, i);
     let r: i64 = rec.role(&ui.*.rc, i);
-    let col: m.V3 = th.role_col(p, r);
-    let al: f64 = th.role_a(p, r);
-    let sca: f64 = rec.lane(&ui.*.rc, i, 1);
+    let lv: f64 = rec.lane(&ui.*.rc, i, 1);
+    let col: m.V3 = th.legible_col(p, th.role_col(p, r), th.is_tone_role(r), lv);
+    let al: f64 = th.legible_a(th.role_a(p, r), lv);
     let mode: f64 = rec.lane(&ui.*.rc, i, 2);
     let ta: f64 = rec.lane(&ui.*.rc, i, 4);
     let nl: i32 = rec.lane(&ui.*.rc, i, 5) as i32;
@@ -2709,7 +3035,6 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
     // The common case: one line that fits.
     if (nl == 1 && full <= lw + 0.01 && !has_newline(s)) {
         let x: f64 = f.x + (f.w - full) * 0.5 * ta;
-        if (sca > 0.0) { pt.tight_scrim(&ui.*.hs.fb, t, x, f.y, full, lh, sca); }
         pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x, f.y, lh, s, col, al);
         return;
     }
@@ -2733,12 +3058,10 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
             while (cut > start && s[cut - 1] == 32) { cut = cut - 1; }
             let cw: f64 = th.width(&ui.*.ty, t, s[start..cut]);
             let x: f64 = f.x + (f.w - cw - ell) * 0.5 * ta;
-            if (sca > 0.0) { pt.tight_scrim(&ui.*.hs.fb, t, x, y, cw + ell, lh, sca); }
             pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x, y, lh, s[start..cut], col, al);
             pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x + cw, y, lh, "...", col, al);
         } else {
             let x: f64 = f.x + (f.w - lwid) * 0.5 * ta;
-            if (sca > 0.0) { pt.tight_scrim(&ui.*.hs.fb, t, x, y, lwid, lh, sca); }
             pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x, y, lh, s[start..e], col, al);
         }
         start = next_start(s, e);
@@ -2797,10 +3120,10 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
                          rec.lane(&ui.*.rc, i, 0) as i64, rec.lane(&ui.*.rc, i, 2) as i64, gp_.lt,
                          mx, my, 0.0);
     } else if (k == rec.K_SHEET()) {
-        pt.glass_surface(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, 28.0, 2, 3, gp_.lt, mx, my, 0.0);
+        pt.popover_surface(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, 28.0, gp_.lt);
         lk.grabber(&ui.*.hs.fb, gp_, f.x, f.y, f.w);
     } else if (k == rec.K_MENU()) {
-        pt.glass_surface(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, 16.0, 2, 3, gp_.lt, mx, my, 0.0);
+        pt.popover_surface(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, 16.0, gp_.lt);
     } else if (k == rec.K_SCRIM()) {
         if (rec.lane(&ui.*.rc, i, 1) > 0.5) { lk.scrim(&ui.*.hs.fb, sp_, 0.0, 0.0, ui.*.w_pt, ui.*.h_pt, rec.lane(&ui.*.rc, i, 0)); }
     } else if (k == rec.K_GROUP()) {
@@ -2863,13 +3186,10 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         let prs: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 600.0, 27.0);
         let title: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
         let kc: i64 = rec.lane(&ui.*.rc, i, 0) as i64;
+        let blv: f64 = rec.lane(&ui.*.rc, i, 1);
+        if (p.lt < 0.5 && kc != 0 && kc != 4) { shade_band(ui, i, f.y, f.h, blv); }
         if (kc == 5) { lk.glass_capsule(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, gp_.lt, hot, prs, mx, my); }
-        let bsa: f64 = rec.lane(&ui.*.rc, i, 1);
-        if (bsa > 0.0) {
-            let tw: f64 = rec.lane(&ui.*.rc, i, 3);
-            pt.tight_scrim(&ui.*.hs.fb, th.T_BODY_STRONG(), f.x + (f.w - tw) * 0.5, f.y, tw, f.h, bsa);
-        }
-        pt.button(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, title, kc, hot, prs);
+        pt.button_l(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, title, kc, hot, prs, blv);
     } else if (k == rec.K_ICONBTN()) {
         let hot: f64 = state.spring(&ui.*.io, sl, 0, b2f(state.hovered(&ui.*.io, sl)), 240.0, 26.0);
         let prs: f64 = state.spring(&ui.*.io, sl, 1, b2f(state.held(&ui.*.io, sl)), 600.0, 27.0);
@@ -2943,7 +3263,45 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         lk.bubble(&ui.*.hs.fb, p, on_glass, f.x, f.y, f.w, f.h, rec.lane(&ui.*.rc, i, 0) > 0.5);
     } else if (k == rec.K_TYPING()) {
         lk.typing(&ui.*.hs.fb, p, on_glass, f.x, f.y, f.w, f.h, ui.*.time * 1.4);
+    } else if (k == rec.K_DOCK()) {
+        paint_dock(ui, i, sp_);
+    } else if (k == rec.K_IMAGE()) {
+        let icol: m.V3 = th.role_col(p, rec.role(&ui.*.rc, i));
+        img.paint(&ui.*.hs.fb, &ui.*.im, &ui.*.rc, i, f.x, f.y, f.w, f.h, icol, 1.0, p.ink);
     }
+    // A text child that still falls short at full ink gets its row shade
+    // here, under every sibling (zk/theme.zag shade_a), dark theme only.
+    if (t < 0.5 && k != rec.K_TEXT()) {
+        let nd: stk.Node = stk.node_at(&ui.*.st, i);
+        if (stk.is_container(nd)) {
+            let c: i32 = nd.first as i32;
+            while (c >= 0) {
+                let cn: stk.Node = stk.node_at(&ui.*.st, c);
+                if (rec.kind(&ui.*.rc, c) == rec.K_TEXT()) {
+                    let cf: stk.Frame = stk.frame(&ui.*.st, c);
+                    shade_band(ui, c, cf.y, cf.h, rec.lane(&ui.*.rc, c, 1));
+                }
+                c = cn.next as i32;
+            }
+        }
+    }
+}
+
+// The row shade for node `i` at legibility level `lv`: the band [y, y + h]
+// across its parent (the row or column it sits in), feathered wide.
+fn shade_band(ui: @borrows_mut *Ui, i: i32, y: f64, h: f64, lv: f64) void {
+    let a: f64 = th.shade_a(lv);
+    if (a <= 0.0) { return; }
+    let nd: stk.Node = stk.node_at(&ui.*.st, i);
+    let f: stk.Frame = stk.frame(&ui.*.st, i);
+    let x0: f64 = f.x;
+    let w: f64 = f.w;
+    if (nd.parent >= 0) {
+        let pf: stk.Frame = stk.frame(&ui.*.st, nd.parent as i32);
+        x0 = pf.x;
+        w = pf.w;
+    }
+    pt.row_shade(&ui.*.hs.fb, x0, y, w, h, a);
 }
 
 fn paint_field(ui: @borrows_mut *Ui, i: i32, p: kit.Pal, on_glass: bool) void {

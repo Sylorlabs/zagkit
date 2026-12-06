@@ -146,6 +146,8 @@ pub struct Node {
     cext: f64,    // scroll content extent along its axis (out, padding included)
     ret: i64,     // overlay root: the container to return to on close (-2 = parent)
     cols: i64,    // grid: columns
+    maxw: f64,    // max width (pt), 0 = none: clamps the width it would get and
+                  // centres it in the space it was offered (CSS max-width + mx-auto)
 }
 
 pub struct Frame {
@@ -210,7 +212,7 @@ fn blank() Node {
         .fw = 0.0, .fh = 0.0, .weight = 1.0, .mw = 0.0, .mh = 0.0,
         .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0, .over = 0.0,
         .minw = 0.0 - 1.0, .mnw = 0.0, .scroll = 0, .soff = 0.0, .stick = 0, .cext = 0.0,
-        .ret = 0 - 2, .cols = 1,
+        .ret = 0 - 2, .cols = 1, .maxw = 0.0,
     };
 }
 
@@ -529,6 +531,10 @@ fn measure_axis(st: @borrows_mut *Stack, hx: bool) void {
         // A fill leaf hugs its intrinsic size (flex-basis: content) and may
         // shrink to nothing.
         if (n.axis == AX_LEAF() && mode == SZ_FILL()) { mn = 0.0; }
+        if (hx && n.maxw > 0.0) {
+            if (sz > n.maxw) { sz = n.maxw; }
+            if (mn > n.maxw) { mn = n.maxw; }
+        }
         if (mn > sz) { mn = sz; }
         if (hx) { n.mw = sz; n.mnw = mn; } else { n.mh = sz; }
         st.*.nodes[i] = n;
@@ -661,6 +667,10 @@ fn arrange_axis(st: @borrows_mut *Stack, hx: bool) void {
                 r.x = 0.0;
                 r.w = r.mw;
                 if (r.wmode == SZ_FILL()) { r.w = st.*.root_w; }
+                if (r.maxw > 0.0 && r.w > r.maxw) {
+                    r.x = (st.*.root_w - r.maxw) * 0.5;
+                    r.w = r.maxw;
+                }
             } else {
                 r.y = 0.0;
                 r.h = r.mh;
@@ -703,6 +713,10 @@ fn arrange_axis(st: @borrows_mut *Stack, hx: bool) void {
                     let code: i64 = n.justify + 1;
                     if (code == 4) { code = 1; }
                     if (hx) { code = n.align; }
+                    if (hx && c.maxw > 0.0 && sz > c.maxw - 0.01) {
+                        sz = m_min(sz, c.maxw);
+                        code = 2;
+                    }
                     st.*.nodes[k] = set_pos(c, hx, o0 + place(avail - sz, code), sz);
                     k = c.next as i32;
                 }
@@ -711,7 +725,12 @@ fn arrange_axis(st: @borrows_mut *Stack, hx: bool) void {
                 while (k >= 0) {
                     let c: Node = st.*.nodes[k];
                     let cs: f64 = cross_size(c, hx, avail, n.align);
-                    st.*.nodes[k] = set_pos(c, hx, o0 + place(avail - cs, n.align), cs);
+                    let al: i64 = n.align;
+                    if (hx && c.maxw > 0.0 && cs > c.maxw - 0.01) {
+                        cs = m_min(cs, c.maxw);
+                        al = 2;   // a capped child centres (mx-auto)
+                    }
+                    st.*.nodes[k] = set_pos(c, hx, o0 + place(avail - cs, al), cs);
                     k = c.next as i32;
                 }
             } else {
@@ -775,6 +794,7 @@ fn arrange_axis(st: @borrows_mut *Stack, hx: bool) void {
                     if (mode == SZ_FILL() && weights > 0.0 && free > 0.0) {
                         main = main + free * c.weight / weights;
                     }
+                    if (hx && c.maxw > 0.0 && main > c.maxw) { main = c.maxw; }
                     st.*.nodes[k] = set_pos(c, hx, o0 + pos, main);
                     pos = pos + main + n.gap + between;
                     k = c.next as i32;
@@ -967,6 +987,20 @@ fn rnd(v: f64) f64 {
     let f: f64 = t as f64;
     if (f > v + 0.5) { f = f - 1.0; }   // truncation toward zero for negatives
     return f;
+}
+
+// A max width in points for the modifier target (0 clears it).
+pub fn max_w_pt(st: @borrows_mut *Stack, w: f64) void {
+    let t: i32 = target(st);
+    if (t < 0) { return; }
+    set_max_w(st, t, w);
+}
+
+pub fn set_max_w(st: @borrows_mut *Stack, id: i32, w: f64) void {
+    if (id < 0 || id >= st.*.count) { return; }
+    let n: Node = st.*.nodes[id];
+    n.maxw = w;
+    st.*.nodes[id] = n;
 }
 
 // Read access for the draw pass and the audit.

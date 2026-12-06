@@ -43,3 +43,32 @@ One line per passing step, newest last.
 - 2026-12-06 zk/art.zag: a canvas larger than the 1100x720 wallpaper (phone 390x844) is first filled with the wallpaper's bottom colour (the light phone renders had a dark band below 720 pt). tab_bar points zk.last at the bar; sliders fill the width they are given.
 - 2026-12-06 tests/w7_zk_components.zag PASS (46 checks: frames as token sums on desktop and phone, wheel/clamp/rubber band, checkbox/stepper/button/picker menu/tab bar/field editing/sheet). Gallery p0-p3 x desktop/phone x dark/light and examples p0-p9 (phone, dark+light, dashboard on desktop) all audit=0; lint clean on zk_gallery/zk_examples/zk_display.
 - 2026-12-06 applied docs/w7/live-hooks.patch (io.dt = 0 before contrast repaints and the measured window record). zk_live/zk_replay build against phase 2. Gates: W2 PASS (incl. w7_zk_components, w7_icons_ink), W4/W5 GPU PASS, W3 glass PASS, kit PASS.
+
+## images
+
+Files: `render/image.zag` (texture, resample, CPU draw, recorder), `render/image_gpu.zag` (texture blob + params),
+`render/metal/image.metal` (kernel `image`), `zk/image.zag` (paths, cache, zk glue), `zk/png_read.zag`,
+`zk/svg_read.zag`, `tests/w7_zk_image.zag`, fixtures in `tests/fixtures/zkimg/`.
+
+- Design: an image becomes a premultiplied linear 16-bit texture sized to its box in device px (cache key: source, size, fit),
+  so a draw is a 1:1 blit with a rounded-box coverage mask and optional tint; CPU and GPU read the same texels.
+- Kit decoders (kit/png_decode, kit/svg) are edition 2026 and fail the 2027 checker, so zk has its own: `png_read.zag`
+  (8-bit gray/ga/rgb/rgba/palette, tRNS, CRC, own inflate; matches the kit fixtures byte-for-byte after sRGB round trip)
+  and `svg_read.zag` (fresh: paths incl. arcs, basic shapes, fills, transforms, opacity; gradients paint their first stop; no strokes).
+- Existing render files touched: cmds.zag (`k_image`, `image()`), gpu.zag (Gpu fields `img_pipe`, `img_blob`, `images`;
+  pipeline/blob creation in `open`; `sess_image`; one branch + `blob_begin` in `fbg_record`; `images()` accessor),
+  gpu_glass.zag (`load_image_shader`), shader_src.zag (regenerated), tools/embed_shader.py (one entry).
+- Checker lessons: allocations that outlive a call go into i64-address tables via direct store (`tab[i] = f()`), freed
+  through a named local; do not pass expressions derived from owned locals to uncontracted calls; do not name a param `exp`.
+
+## phase 2 polish
+
+- 2026-12-06 safe widths: ui/stack.zag `maxw` (clamp + centre, CSS max-width + mx-auto); zk `apply_caps` before layout on desktop/tablet (never phone): root column/card/glass/section/group -> Dim.readable 560, forms (labelled text_field, no list) -> Dim.form 448, root rows/grids -> Dim.wide 1152, unbounded surfaces -> readable. `zk.max_w`, `zk.full_width`. Login card on desktop 2100 px -> 896 px (448 pt). Audit `measure` flags body lines > 75 characters.
+- 2026-12-06 halo-free legibility: tight glyph scrims removed. The contrast pass raises a per-run level: tier step-up -> full ink (tones keep hue) -> (dark only) a 40 pt-feather row shade at <= 0.30. Contrast measured on the drawn (aligned) first line (fixed the centred-title 1.2:1 false reading). 1:1 crops out/review/zk3/halo_*_1to1.png: near-ink backdrop dip -17..-27 L before, +0.4..+3 L after.
+- 2026-12-06 popovers: menus and sheets use a light popover frost (bevel 8, refr 0.35, blur 32, no tint); progress ring track is the accent at 0.30 over the ink wash.
+- 2026-12-06 `zk.dock(ui, labels, 5 icons)` + `zk.dock_running` (centre's dock as a component: glass shelf, gaussian 1.25x spring magnification on a baseline, running dots, hover label); gallery p4.
+- 2026-12-06 art/wallpaper.zag (aurora light/dark; `field` = centre's 1100x720, `aurora` stretches the lights down tall canvases); zk/art.zag and demo/centre.zag import it.
+- 2026-12-06 Type.large_title (34/40 SemiBold, atlas slot 8; no Inter Bold in gfx/fonts), used on login, onboarding, search.
+- 2026-12-06 images wired: zk.image / zk.avatar_img / zk.icon_img, zk.Fit (K_IMAGE = 44; 43 is the dock); gallery p0 status card.
+- 2026-12-06 renders out/review/zk3 (before_*, after_* : gallery p0-p4, examples p0-p9, desktop+phone, dark+light): all 70 audit=0; lint 0 findings; w7_zk_components 51 checks PASS.
+- 2026-12-06 gates (in the repo, with the committed image work): W2 PASS (incl. w7_zk_components, w7_zk_image), W4/W5 GPU PASS, W3 glass PASS, kit PASS, lint PASS.

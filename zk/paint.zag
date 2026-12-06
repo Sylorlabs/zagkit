@@ -63,6 +63,42 @@ pub fn glass_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
     let _u: i32 = gp.panel_fx(gpu, fb, gl, 0.0, dy, amb_r, amb_a, 4.0 + dy * 0.25, amb_a * 0.55);
 }
 
+// A popover (menu, modal sheet): a surface over live content. The big surfaces'
+// wide lens (bevel 40) would refract whatever sits under a menu's rim into a
+// busy ghost (a slider knob, a row); a popover uses the regular glass as a
+// light frost instead: a narrow bevel, a softer blur so the content behind it
+// reads calm, and the same untinted, clear face (no milk, no tint).
+pub fn popover_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
+                       x: f64, y: f64, w: f64, h: f64, radius: f64, lt: f64) void {
+    let gl: glass.Glass = glass.glass_regular(x, y, w, h);
+    gl.radius = radius;
+    gl.expn = 4.5;
+    gl.bevel = 8.0;
+    gl.thickness = 12.0;
+    gl.refr = 0.35;
+    gl.dispersion = 0.0;
+    gl.blur = 32.0;
+    gl.tint = m.v3(1.0, 1.0, 1.0);
+    gl.absorb = 0.0;
+    gl.sheen = 0.0;
+    gl.refl = 0.04;
+    gl.glow = 0.03;
+    gl.rim = m.mix_d(0.34, 0.55, lt);
+    gl.rim_w = 0.6;
+    gl.adapt = 0.40 * lt;
+    let amb_a: f64 = m.mix_d(0.40, 0.16, lt);
+    let _u: i32 = gp.panel_fx(gpu, fb, gl, 0.0, 14.0, 40.0, amb_a, 7.5, amb_a * 0.55);
+}
+
+// The last resort for legibility (zk/theme.zag legible_col): a very wide,
+// very low-alpha shade over a whole row band [x, x + w] x [y, y + h], its
+// 40 pt feather carrying it far past the words, so it reads as the wallpaper
+// being a touch deeper there, never as a shape behind the glyphs.
+pub fn row_shade(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, a: f64) void {
+    if (a <= 0.0) { return; }
+    gp.legible_scrim(fb, x, y, w, h, h * 0.5, 40.0, a);
+}
+
 // Legibility on clear glass without tinting it: a feathered shade under one
 // run (render/glass.zag legible_scrim), its plateau over the run's middle.
 pub fn scrim(fb: @borrows_mut *hdr.Fb, x: f64, top: f64, w: f64, h: f64, a: f64) void {
@@ -302,6 +338,14 @@ pub fn button_ink(p: kit.Pal, kind: i64) m.V3 {
 pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
               x: f64, y: f64, w: f64, h: f64, title: @borrows []u8, kind: i64,
               hot: f64, prs: f64) void {
+    button_l(fb, ty, p, x, y, w, h, title, kind, hot, prs, 0.0);
+}
+
+// As button, with the label's legibility level `lv` (zk/theme.zag
+// legible_col): labels on solid fills never need it; the others step up.
+pub fn button_l(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
+                x: f64, y: f64, w: f64, h: f64, title: @borrows []u8, kind: i64,
+                hot: f64, prs: f64, lv: f64) void {
     let bw: f64 = w * (1.0 + 0.030 * prs);
     let bh: f64 = h * (1.0 - 0.070 * prs);
     let bx: f64 = x + (w - bw) * 0.5;
@@ -316,6 +360,7 @@ pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
     if (kind == 3) { fillc = p.accent; fill_a = m.mix_d(0.14, 0.14, p.lt); }
     if (kind == 4) { fillc = th.tone_fill(p, th.TONE_DANGER()); }
     let ink: m.V3 = button_ink(p, kind);
+    if (kind != 0 && kind != 4) { ink = th.legible_col(p, ink, kind == 2 || kind == 3, lv); }
     if (kind == 0 || kind == 4) { kit.soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12); }
     let k: f64 = 1.0 + hot * 0.08 + prs * 0.06;
     if (fill_a > 0.0) {
