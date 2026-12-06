@@ -1,0 +1,558 @@
+// zk/png_read.zag — a PNG reader for the edition-2027 build.
+//
+// kit/png_decode.zag is the kit's decoder (edition 2026: "the kit fails the 2027
+// checker today"), so zk reads PNGs here with the same coverage and the same
+// rules, written to the ownership rules: every pointer a helper touches is a
+// `@borrows` parameter and every allocation is released on the one exit path.
+//
+// Reads 8-bit gray, gray + alpha, RGB, RGBA and palette (with tRNS), all five
+// row filters, non-interlaced. 16-bit and interlaced files are rejected with a
+// code. The output is straight-alpha RGBA8, `w * h * 4` bytes.
+//
+//   let info: *i64 = ...(3 lanes);
+//   let px: i64 = png.decode(bytes, len, info);     // an address; always free it
+//   info[0] width, info[1] height, info[2] error code (0 = ok)
+//
+// Inflate is the small canonical-Huffman decoder (count / symbol tables, as in
+// zlib's `puff`): stored, fixed and dynamic blocks; the zlib header is skipped
+// and the Adler-32 is not checked (the chunk CRCs are).
+
+@import("std:rt")
+@import("../core/alloc.zag") as al
+
+pub fn E_NONE() i32 { return 0; }
+pub fn E_SIG() i32 { return 1; }
+pub fn E_CHUNK() i32 { return 2; }
+pub fn E_CRC() i32 { return 3; }
+pub fn E_TRUNC() i32 { return 4; }
+pub fn E_DEPTH() i32 { return 5; }
+pub fn E_INTERLACE() i32 { return 6; }
+pub fn E_COLOR() i32 { return 7; }
+pub fn E_INFLATE() i32 { return 8; }
+pub fn E_SIZE() i32 { return 9; }
+
+// ── inflate ────────────────────────────────────────────────────────────────
+
+// Bit reader state: byte position, bit buffer, bit count, input length, error.
+struct Bits { pos: i32, buf: i64, cnt: i32, n: i32, err: i32, }
+
+fn bits_new(n: i32, start: i32) Bits {
+    return Bits{ .pos = start, .buf = 0, .cnt = 0, .n = n, .err = 0 };
+}
+
+fn getbits(b: @borrows_mut *Bits, src: @borrows *u8, need: i32) i32 {
+    if (need == 0) { return 0; }
+    while (b.*.cnt < need) {
+        if (b.*.pos >= b.*.n) { b.*.err = 1; return 0; }
+        b.*.buf = b.*.buf | (((src[b.*.pos] as i32) as i64) << (b.*.cnt as i64));
+        b.*.pos = b.*.pos + 1;
+        b.*.cnt = b.*.cnt + 8;
+    }
+    let v: i32 = (b.*.buf & (((1 as i64) << (need as i64)) - 1)) as i32;
+    b.*.buf = b.*.buf >> (need as i64);
+    b.*.cnt = b.*.cnt - need;
+    return v;
+}
+
+// Build the canonical decode tables for `n` code lengths. `count` has 16
+// entries, `symbol` n. Returns 0 for a complete or incomplete-but-usable code.
+fn construct(lens: @borrows *i64, n: i32, count: @borrows_mut *i64, symbol: @borrows_mut *i64,
+             offs: @borrows_mut *i64) void {
+    let i: i32 = 0;
+    while (i < 16) { count[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < n) { count[lens[i] as i32] = count[lens[i] as i32] + 1; i = i + 1; }
+    offs[1] = 0;
+    i = 1;
+    while (i < 15) { offs[i + 1] = offs[i] + count[i]; i = i + 1; }
+    i = 0;
+    while (i < n) {
+        if (lens[i] != 0) {
+            let l: i32 = lens[i] as i32;
+            symbol[offs[l] as i32] = i as i64;
+            offs[l] = offs[l] + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn decode_sym(b: @borrows_mut *Bits, src: @borrows *u8, count: @borrows *i64, symbol: @borrows *i64) i32 {
+    let code: i32 = 0;
+    let first: i32 = 0;
+    let index: i32 = 0;
+    let len: i32 = 1;
+    while (len <= 15) {
+        code = code | getbits(b, src, 1);
+        let c: i32 = count[len] as i32;
+        if (code - c < first) { return symbol[index + (code - first)] as i32; }
+        index = index + c;
+        first = first + c;
+        first = first << 1;
+        code = code << 1;
+        len = len + 1;
+    }
+    return 0 - 1;
+}
+
+fn clorder(i: i32) i32 {
+    if (i == 0) { return 16; } if (i == 1) { return 17; } if (i == 2) { return 18; }
+    if (i == 3) { return 0; } if (i == 4) { return 8; } if (i == 5) { return 7; }
+    if (i == 6) { return 9; } if (i == 7) { return 6; } if (i == 8) { return 10; }
+    if (i == 9) { return 5; } if (i == 10) { return 11; } if (i == 11) { return 4; }
+    if (i == 12) { return 12; } if (i == 13) { return 3; } if (i == 14) { return 13; }
+    if (i == 15) { return 2; } if (i == 16) { return 14; } if (i == 17) { return 1; }
+    return 15;
+}
+
+// Decode literal/length + distance symbols until end of block. Returns the new
+// output length, or -1 on error.
+fn codes(b: @borrows_mut *Bits, src: @borrows *u8, out: @borrows_mut *u8, cap: i32, at: i32,
+         lcount: @borrows *i64, lsym: @borrows *i64, dcount: @borrows *i64, dsym: @borrows *i64,
+         lbase: @borrows *i64, lext: @borrows *i64, dbase: @borrows *i64, dext: @borrows *i64) i32 {
+    let o: i32 = at;
+    let done: bool = false;
+    let bad: bool = false;
+    while (!done && !bad) {
+        let s: i32 = decode_sym(b, src, lcount, lsym);
+        if (s < 0 || b.*.err != 0) {
+            bad = true;
+        } else if (s < 256) {
+            if (o >= cap) { bad = true; } else { out[o] = s as u8; o = o + 1; }
+        } else if (s == 256) {
+            done = true;
+        } else {
+            let li: i32 = s - 257;
+            if (li >= 29) {
+                bad = true;
+            } else {
+                let len: i32 = (lbase[li] as i32) + getbits(b, src, lext[li] as i32);
+                let ds: i32 = decode_sym(b, src, dcount, dsym);
+                if (ds < 0 || ds >= 30) {
+                    bad = true;
+                } else {
+                    let dist: i32 = (dbase[ds] as i32) + getbits(b, src, dext[ds] as i32);
+                    if (dist > o || o + len > cap || b.*.err != 0) {
+                        bad = true;
+                    } else {
+                        let k: i32 = 0;
+                        while (k < len) { out[o + k] = out[o + k - dist]; k = k + 1; }
+                        o = o + len;
+                    }
+                }
+            }
+        }
+    }
+    if (bad) { return 0 - 1; }
+    return o;
+}
+
+// Inflate the zlib stream src[0..n) into out[0..cap). Returns the number of
+// bytes written, or -1.
+pub fn inflate(src: @borrows *u8, n: i32, out: @borrows_mut *u8, cap: i32) i32 {
+    if (n < 6) { return 0 - 1; }
+    let b: Bits = bits_new(n, 2);
+    let lbase: *i64 = _zag_malloc(al.words(32)) as *i64;
+    let lext: *i64 = _zag_malloc(al.words(32)) as *i64;
+    let dbase: *i64 = _zag_malloc(al.words(32)) as *i64;
+    let dext: *i64 = _zag_malloc(al.words(32)) as *i64;
+    let lens: *i64 = _zag_malloc(al.words(360)) as *i64;
+    let lcount: *i64 = _zag_malloc(al.words(16)) as *i64;
+    let lsym: *i64 = _zag_malloc(al.words(320)) as *i64;
+    let dcount: *i64 = _zag_malloc(al.words(16)) as *i64;
+    let dsym: *i64 = _zag_malloc(al.words(32)) as *i64;
+    let offs: *i64 = _zag_malloc(al.words(16)) as *i64;
+    let tl: *i64 = _zag_malloc(al.words(300)) as *i64;
+    let td: *i64 = _zag_malloc(al.words(32)) as *i64;
+    let i: i32 = 0;
+    // Length codes 257..285 and distance codes 0..29.
+    lbase[0] = 3;
+    while (i < 29) {
+        let e: i32 = 0;
+        if (i >= 8) { e = (i - 4) / 4; }
+        if (i == 28) { e = 0; }
+        lext[i] = e as i64;
+        if (i > 0) {
+            let pe: i32 = lext[i - 1] as i32;
+            lbase[i] = lbase[i - 1] + ((1 << pe) as i64);
+        }
+        i = i + 1;
+    }
+    lbase[28] = 258;
+    dbase[0] = 1;
+    i = 0;
+    while (i < 30) {
+        let e: i32 = 0;
+        if (i >= 4) { e = (i - 2) / 2; }
+        dext[i] = e as i64;
+        if (i > 0) {
+            let pe: i32 = dext[i - 1] as i32;
+            dbase[i] = dbase[i - 1] + ((1 << pe) as i64);
+        }
+        i = i + 1;
+    }
+    let o: i32 = 0;
+    let fin: i32 = 0;
+    let bad: bool = false;
+    while (fin == 0 && !bad) {
+        fin = getbits(&b, src, 1);
+        let ty: i32 = getbits(&b, src, 2);
+        if (b.err != 0) {
+            bad = true;
+        } else if (ty == 0) {
+            // Stored: drop the partial byte, then LEN / NLEN.
+            b.buf = 0;
+            b.cnt = 0;
+            if (b.pos + 4 > n) {
+                bad = true;
+            } else {
+                let len: i32 = (src[b.pos] as i32) | ((src[b.pos + 1] as i32) << 8);
+                b.pos = b.pos + 4;
+                if (b.pos + len > n || o + len > cap) {
+                    bad = true;
+                } else {
+                    let k: i32 = 0;
+                    while (k < len) { out[o + k] = src[b.pos + k]; k = k + 1; }
+                    o = o + len;
+                    b.pos = b.pos + len;
+                }
+            }
+        } else if (ty == 3) {
+            bad = true;
+        } else {
+            if (ty == 1) {
+                i = 0;
+                while (i < 144) { lens[i] = 8; i = i + 1; }
+                while (i < 256) { lens[i] = 9; i = i + 1; }
+                while (i < 280) { lens[i] = 7; i = i + 1; }
+                while (i < 288) { lens[i] = 8; i = i + 1; }
+                construct(lens, 288, lcount, lsym, offs);
+                i = 0;
+                while (i < 30) { lens[i] = 5; i = i + 1; }
+                construct(lens, 30, dcount, dsym, offs);
+            } else {
+                let nlen: i32 = getbits(&b, src, 5) + 257;
+                let ndist: i32 = getbits(&b, src, 5) + 1;
+                let ncode: i32 = getbits(&b, src, 4) + 4;
+                if (nlen > 286 || ndist > 30 || b.err != 0) {
+                    bad = true;
+                } else {
+                    i = 0;
+                    while (i < 19) { lens[i] = 0; i = i + 1; }
+                    i = 0;
+                    while (i < ncode) { lens[clorder(i)] = getbits(&b, src, 3) as i64; i = i + 1; }
+                    construct(lens, 19, lcount, lsym, offs);
+                    // The code-length code is in lcount / lsym; read the lengths
+                    // into lens2 (the upper part of lens).
+                    let idx: i32 = 0;
+                    while (idx < nlen + ndist && !bad) {
+                        let sy: i32 = decode_sym(&b, src, lcount, lsym);
+                        if (sy < 0 || b.err != 0) {
+                            bad = true;
+                        } else if (sy < 16) {
+                            lens[20 + idx] = sy as i64;
+                            idx = idx + 1;
+                        } else {
+                            let prev: i64 = 0;
+                            let rep: i32 = 0;
+                            if (sy == 16) {
+                                if (idx == 0) { bad = true; } else { prev = lens[20 + idx - 1]; rep = 3 + getbits(&b, src, 2); }
+                            } else if (sy == 17) {
+                                rep = 3 + getbits(&b, src, 3);
+                            } else {
+                                rep = 11 + getbits(&b, src, 7);
+                            }
+                            if (idx + rep > nlen + ndist) { bad = true; }
+                            if (!bad) {
+                                let r: i32 = 0;
+                                while (r < rep) { lens[20 + idx + r] = prev; r = r + 1; }
+                                idx = idx + rep;
+                            }
+                        }
+                    }
+                    if (!bad) {
+                        // Literal/length lengths first, distance lengths after;
+                        // build into temporaries (lens is reused as the source).
+                        i = 0;
+                        while (i < nlen) { tl[i] = lens[20 + i]; i = i + 1; }
+                        i = 0;
+                        while (i < ndist) { td[i] = lens[20 + nlen + i]; i = i + 1; }
+                        construct(tl, nlen, lcount, lsym, offs);
+                        construct(td, ndist, dcount, dsym, offs);
+                    }
+                }
+            }
+            if (!bad) {
+                let r: i32 = codes(&b, src, out, cap, o, lcount, lsym, dcount, dsym, lbase, lext, dbase, dext);
+                if (r < 0) { bad = true; } else { o = r; }
+            }
+        }
+    }
+    _zag_free(lbase as *i8);
+    _zag_free(lext as *i8);
+    _zag_free(dbase as *i8);
+    _zag_free(dext as *i8);
+    _zag_free(lens as *i8);
+    _zag_free(lcount as *i8);
+    _zag_free(lsym as *i8);
+    _zag_free(dcount as *i8);
+    _zag_free(dsym as *i8);
+    _zag_free(offs as *i8);
+    _zag_free(tl as *i8);
+    _zag_free(td as *i8);
+    if (bad) { return 0 - 1; }
+    return o;
+}
+
+// ── CRC-32 ─────────────────────────────────────────────────────────────────
+
+fn crc_table() *i64 {
+    let t: *i64 = _zag_malloc(al.words(256)) as *i64;
+    let n: i32 = 0;
+    while (n < 256) {
+        let c: i64 = n as i64;
+        let k: i32 = 0;
+        while (k < 8) {
+            if ((c & 1) != 0) { c = 3988292384 ^ (c >> 1); } else { c = c >> 1; }
+            k = k + 1;
+        }
+        t[n] = c;
+        n = n + 1;
+    }
+    return t;
+}
+
+fn crc_of(t: @borrows *i64, p: @borrows *u8, off: i32, len: i32) i64 {
+    let c: i64 = 4294967295;
+    let i: i32 = 0;
+    while (i < len) {
+        c = t[((c ^ ((p[off + i] as i32) as i64)) & 255) as i32] ^ (c >> 8);
+        i = i + 1;
+    }
+    return c ^ 4294967295;
+}
+
+fn be32(p: @borrows *u8, o: i32) i32 {
+    return ((p[o] as i32) << 24) | ((p[o + 1] as i32) << 16) | ((p[o + 2] as i32) << 8) | (p[o + 3] as i32);
+}
+
+fn paeth(a: i32, b: i32, c: i32) i32 {
+    let p: i32 = a + b - c;
+    let pa: i32 = p - a;
+    if (pa < 0) { pa = 0 - pa; }
+    let pb: i32 = p - b;
+    if (pb < 0) { pb = 0 - pb; }
+    let pc: i32 = p - c;
+    if (pc < 0) { pc = 0 - pc; }
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+fn channels(ct: i32) i32 {
+    if (ct == 0) { return 1; }
+    if (ct == 2) { return 3; }
+    if (ct == 3) { return 1; }
+    if (ct == 4) { return 2; }
+    if (ct == 6) { return 4; }
+    return 0 - 1;
+}
+
+// Unfilter `raw` (h rows of 1 + stride bytes) and expand to RGBA8 in `px`.
+// Returns an error code (0 = ok). plte: 768 bytes, trns: 256 bytes.
+fn unfilter(raw: @borrows *u8, w: i32, h: i32, color: i32, plte: @borrows *u8, nplte: i32,
+            trns: @borrows *u8, ntrns: i32, key: @borrows *i64, px: @borrows_mut *u8) i32 {
+    let ch: i32 = channels(color);
+    let stride: i32 = w * ch;
+    let cur: *u8 = _zag_malloc(al.round8(stride + 8)) as *u8;
+    let prv: *u8 = _zag_malloc(al.round8(stride + 8)) as *u8;
+    let z: i32 = 0;
+    while (z < stride) { prv[z] = 0; z = z + 1; }
+    let err: i32 = 0;
+    let y: i32 = 0;
+    while (y < h && err == 0) {
+        let f: i32 = raw[y * (stride + 1)] as i32;
+        if (f > 4) { err = E_CHUNK(); }
+        let src: i32 = y * (stride + 1) + 1;
+        let x: i32 = 0;
+        while (x < stride && err == 0) {
+            let v: i32 = raw[src + x] as i32;
+            let a: i32 = 0;
+            let bb: i32 = 0;
+            let c: i32 = 0;
+            if (x >= ch) { a = cur[x - ch] as i32; }
+            if (y > 0) { bb = prv[x] as i32; }
+            if (x >= ch && y > 0) { c = prv[x - ch] as i32; }
+            let r: i32 = v;
+            if (f == 1) { r = v + a; }
+            else if (f == 2) { r = v + bb; }
+            else if (f == 3) { r = v + (a + bb) / 2; }
+            else if (f == 4) { r = v + paeth(a, bb, c); }
+            cur[x] = (r & 255) as u8;
+            x = x + 1;
+        }
+        x = 0;
+        while (x < stride) { prv[x] = cur[x]; x = x + 1; }
+        let o: i32 = y * w * 4;
+        x = 0;
+        while (x < w && err == 0) {
+            if (color == 6) {
+                px[o + x * 4] = cur[x * 4]; px[o + x * 4 + 1] = cur[x * 4 + 1];
+                px[o + x * 4 + 2] = cur[x * 4 + 2]; px[o + x * 4 + 3] = cur[x * 4 + 3];
+            } else if (color == 2) {
+                let r: i32 = cur[x * 3] as i32;
+                let g: i32 = cur[x * 3 + 1] as i32;
+                let bl: i32 = cur[x * 3 + 2] as i32;
+                px[o + x * 4] = r as u8; px[o + x * 4 + 1] = g as u8; px[o + x * 4 + 2] = bl as u8;
+                let al8: i32 = 255;
+                if ((r as i64) == key[1] && (g as i64) == key[2] && (bl as i64) == key[3]) { al8 = 0; }
+                px[o + x * 4 + 3] = al8 as u8;
+            } else if (color == 0) {
+                let g: i32 = cur[x] as i32;
+                px[o + x * 4] = g as u8; px[o + x * 4 + 1] = g as u8; px[o + x * 4 + 2] = g as u8;
+                let al8: i32 = 255;
+                if ((g as i64) == key[0]) { al8 = 0; }
+                px[o + x * 4 + 3] = al8 as u8;
+            } else if (color == 4) {
+                let g: i32 = cur[x * 2] as i32;
+                px[o + x * 4] = g as u8; px[o + x * 4 + 1] = g as u8; px[o + x * 4 + 2] = g as u8;
+                px[o + x * 4 + 3] = cur[x * 2 + 1];
+            } else {
+                let idx: i32 = cur[x] as i32;
+                if (idx >= nplte) {
+                    err = E_CHUNK();
+                } else {
+                    px[o + x * 4] = plte[idx * 3]; px[o + x * 4 + 1] = plte[idx * 3 + 1];
+                    px[o + x * 4 + 2] = plte[idx * 3 + 2];
+                    let al8: i32 = 255;
+                    if (idx < ntrns) { al8 = trns[idx] as i32; }
+                    px[o + x * 4 + 3] = al8 as u8;
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    _zag_free(cur as *i8);
+    _zag_free(prv as *i8);
+    return err;
+}
+
+// Decode the PNG in `bytes[0..n)`. Returns straight-alpha RGBA8 (`w * h * 4`
+// bytes, free its address with `_zag_free`) or an 8-byte placeholder on failure; `info`
+// (3 lanes) gets width, height and the error code (0 = ok). Always free the
+// result.
+pub fn decode(bytes: @borrows *u8, n: i32, info: @borrows_mut *i64) i64 {
+    info[0] = 0;
+    info[1] = 0;
+    info[2] = E_NONE() as i64;
+    let err: i32 = E_NONE();
+    let w: i32 = 0;
+    let h: i32 = 0;
+    let depth: i32 = 0;
+    let color: i32 = 0 - 1;
+    let inter: i32 = 0;
+    let nplte: i32 = 0;
+    let ntrns: i32 = 0;
+    let nidat: i32 = 0;
+    let saw_ihdr: bool = false;
+    let saw_iend: bool = false;
+    let plte: *u8 = _zag_malloc(al.round8(776)) as *u8;
+    let trns: *u8 = _zag_malloc(al.round8(264)) as *u8;
+    let key: *i64 = _zag_malloc(al.words(4)) as *i64;
+    let idat: *u8 = _zag_malloc(al.round8(n + 8)) as *u8;
+    let ct: *i64 = crc_table();
+    let k: i32 = 0;
+    while (k < 4) { key[k] = 0 - 1; k = k + 1; }
+    if (n < 8) {
+        err = E_TRUNC();
+    } else if ((bytes[0] as i32) != 137 || (bytes[1] as i32) != 80 || (bytes[2] as i32) != 78 ||
+               (bytes[3] as i32) != 71 || (bytes[4] as i32) != 13 || (bytes[5] as i32) != 10 ||
+               (bytes[6] as i32) != 26 || (bytes[7] as i32) != 10) {
+        err = E_SIG();
+    }
+    let off: i32 = 8;
+    while (err == 0 && off < n && !saw_iend) {
+        if (off + 12 > n) {
+            err = E_TRUNC();
+        } else {
+            let clen: i32 = be32(bytes, off);
+            if (clen < 0 || off + 12 + clen > n) {
+                err = E_TRUNC();
+            } else {
+                let ty: i32 = be32(bytes, off + 4);
+                let want: i64 = (be32(bytes, off + 8 + clen) as i64) & 4294967295;
+                if (crc_of(ct, bytes, off + 4, clen + 4) != want) {
+                    err = E_CRC();
+                } else if (ty == 1229472850) {
+                    if (saw_ihdr || clen != 13) { err = E_CHUNK(); } else {
+                        saw_ihdr = true;
+                        w = be32(bytes, off + 8);
+                        h = be32(bytes, off + 12);
+                        depth = bytes[off + 16] as i32;
+                        color = bytes[off + 17] as i32;
+                        inter = bytes[off + 20] as i32;
+                    }
+                } else if (ty == 1347179589) {
+                    if (clen % 3 != 0 || clen > 768) { err = E_CHUNK(); } else {
+                        nplte = clen / 3;
+                        k = 0;
+                        while (k < clen) { plte[k] = bytes[off + 8 + k]; k = k + 1; }
+                    }
+                } else if (ty == 1951551059) {
+                    if (color == 3) {
+                        if (clen > 256) { err = E_CHUNK(); } else {
+                            k = 0;
+                            while (k < clen) { trns[k] = bytes[off + 8 + k]; k = k + 1; }
+                            ntrns = clen;
+                        }
+                    } else if (color == 0 && clen >= 2) {
+                        key[0] = (((bytes[off + 8] as i32) << 8) | (bytes[off + 9] as i32)) as i64;
+                    } else if (color == 2 && clen >= 6) {
+                        key[1] = (((bytes[off + 8] as i32) << 8) | (bytes[off + 9] as i32)) as i64;
+                        key[2] = (((bytes[off + 10] as i32) << 8) | (bytes[off + 11] as i32)) as i64;
+                        key[3] = (((bytes[off + 12] as i32) << 8) | (bytes[off + 13] as i32)) as i64;
+                    }
+                } else if (ty == 1229209940) {
+                    k = 0;
+                    while (k < clen) { idat[nidat + k] = bytes[off + 8 + k]; k = k + 1; }
+                    nidat = nidat + clen;
+                } else if (ty == 1229278788) {
+                    saw_iend = true;
+                }
+                off = off + 12 + clen;
+            }
+        }
+    }
+    if (err == 0 && !saw_ihdr) { err = E_CHUNK(); }
+    if (err == 0 && (w <= 0 || h <= 0 || w > 16384 || h > 16384)) { err = E_SIZE(); }
+    if (err == 0 && depth != 8) { err = E_DEPTH(); }
+    if (err == 0 && inter != 0) { err = E_INTERLACE(); }
+    if (err == 0 && channels(color) < 0) { err = E_COLOR(); }
+    if (err == 0 && nidat == 0) { err = E_CHUNK(); }
+    let need: i32 = 0;
+    let pxn: i32 = 0;
+    if (err == 0) {
+        need = h * (w * channels(color) + 1);
+        pxn = w * h * 4;
+    }
+    let raw: *u8 = _zag_malloc(al.round8(need + 8)) as *u8;
+    let px: *u8 = _zag_malloc(al.round8(pxn + 8)) as *u8;
+    if (err == 0) {
+        let got: i32 = inflate(idat, nidat, raw, need);
+        if (got != need) {
+            err = E_INFLATE();
+        } else {
+            err = unfilter(raw, w, h, color, plte, nplte, trns, ntrns, key, px);
+        }
+    }
+    _zag_free(raw as *i8);
+    _zag_free(plte as *i8);
+    _zag_free(trns as *i8);
+    _zag_free(key as *i8);
+    _zag_free(idat as *i8);
+    _zag_free(ct as *i8);
+    info[0] = w as i64;
+    info[1] = h as i64;
+    info[2] = err as i64;
+    return px as i64;
+}

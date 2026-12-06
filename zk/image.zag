@@ -1,0 +1,603 @@
+// zk/image.zag — images for zk: PNG and SVG from a path, drawn as one recorded
+// command (render/image.zag), the same on the GPU and on the CPU.
+//
+//   zk.image(ui, "assets/photo.png", zk.Dim.d96, zk.Dim.d96, zk.Fit.cover, zk.Radius.lg)
+//   zk.avatar_img(ui, "assets/ada.png", zk.Dim.d40)
+//   zk.icon_img(ui, "assets/logo.svg", zk.Dim.d24, zk.Role.text)
+//
+// This file holds everything those three need that is not layout: finding the
+// file, decoding it (the pure-Zag decoders in kit/: PNG 8-bit gray, gray+alpha,
+// RGB, RGBA and palette, and the SVG subset in kit/svg.zag), the cache, and the
+// paint. zk.zag only declares a leaf of the right size (`declare`) and calls
+// `paint` for it.
+//
+// PATHS resolve like render/ttf.zag finds its fonts: absolute as is; else
+// next to the executable (and up to six folders above it), then under
+// $ZAGKIT_ROOT, then the current folder, then ../ . A missing or undecodable
+// file draws a faint placeholder box and prints one line on stderr.
+//
+// CACHING. A source file is decoded once per process (PNG: RGBA8; SVG: its
+// bytes, rasterised per size). A TEXTURE (render/image.zag) is built per
+// (source, device-pixel size, fit) and kept until it is the least recently used
+// and not needed this frame; evicted textures are freed one frame later, so a
+// command recorded this frame never points at freed pixels. Call `frame`
+// once per frame (zk.begin_frame).
+//
+// FIT. fill stretches to the box; contain keeps the aspect and letterboxes
+// (transparent margins); cover keeps the aspect and crops. An SVG is
+// rasterised at the exact device size it will be drawn at, so it is sharp at
+// any scale (contain and cover place the raster on whole pixels).
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../core/alloc.zag") as al
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/image.zag") as ri
+@import("png_read.zag") as pr
+@import("svg_read.zag") as sv
+@import("rec.zag") as rec
+
+// Local contracts (std:rt's carry none): paths are only borrowed, so a view of
+// the caller's string can be passed and the file bytes freed afterwards.
+extern fn _zag_file_exists(path: @borrows []u8) i32 @io;
+extern fn _zag_read_file(path: @borrows []u8) []u8 @io @alloc;
+extern fn _zag_str_concat(a: @borrows []u8, b: @borrows []u8) []u8 @alloc;
+
+pub fn FIT_FILL() i32 { return 0; }
+pub fn FIT_CONTAIN() i32 { return 1; }
+pub fn FIT_COVER() i32 { return 2; }
+
+fn SRC_MAX() i32 { return 128; }
+fn TEX_MAX() i32 { return 160; }
+fn PATH_CAP() i32 { return 256; }
+fn GRAVE_MAX() i32 { return 64; }
+fn TEX_BYTES_MAX() i64 { return 201326592; }   // 192 MiB of live textures
+
+// Source states and meta lanes (stride 8): state, path length, w, h, data
+// pointer (PNG: RGBA8 pixels; SVG: the file's bytes), data length.
+fn SS_NEW() i64 { return 0; }
+fn SS_PNG() i64 { return 1; }
+fn SS_SVG() i64 { return 2; }
+fn SS_BAD() i64 { return 3; }
+
+@resource
+pub struct Images {
+    spath: @owned(_zag_free) *u8,      // SRC_MAX x PATH_CAP
+    smeta: @owned(_zag_free) *i64,     // SRC_MAX x 8
+    tmeta: @owned(_zag_free) *i64,     // TEX_MAX x 8: src, w, h, fit, pixels, serial, stamp, bytes
+    grave: @owned(_zag_free) *i64,     // textures evicted this frame (freed next frame)
+    ns: i32,
+    nt: i32,
+    ng: i32,
+    serial: i64,
+    tick: i64,
+    bytes: i64,
+    built: i32,                        // textures built (resampled) so far
+    decoded: i32,                      // source files decoded so far
+}
+
+pub fn images_new() Images {
+    let sm: *i64 = _zag_malloc(al.words(SRC_MAX() * 8)) as *i64;
+    let tm: *i64 = _zag_malloc(al.words(TEX_MAX() * 8)) as *i64;
+    let gr: *i64 = _zag_malloc(al.words(GRAVE_MAX())) as *i64;
+    let i: i32 = 0;
+    while (i < SRC_MAX() * 8) { sm[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < TEX_MAX() * 8) { tm[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < GRAVE_MAX()) { gr[i] = 0; i = i + 1; }
+    return Images{
+        .spath = _zag_malloc(al.round8(SRC_MAX() * PATH_CAP())) as *u8,
+        .smeta = sm, .tmeta = tm, .grave = gr,
+        .ns = 0, .nt = 0, .ng = 0, .serial = 0, .tick = 1, .bytes = 0,
+        .built = 0, .decoded = 0,
+    };
+}
+
+pub fn images_free(im: @consumes *Images) void {
+    let i: i32 = 0;
+    while (i < im.*.ns) {
+        let st: i64 = im.*.smeta[i * 8];
+        if ((st == SS_PNG() || st == SS_SVG()) && im.*.smeta[i * 8 + 4] != 0) { rel_slot(im.*.smeta, i * 8 + 4); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < im.*.nt) {
+        if (im.*.tmeta[i * 8 + 4] != 0) { rel_slot(im.*.tmeta, i * 8 + 4); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < im.*.ng) {
+        if (im.*.grave[i] != 0) { rel_slot(im.*.grave, i); }
+        i = i + 1;
+    }
+    _zag_free(im.*.spath as *i8);
+    _zag_free(im.*.smeta as *i8);
+    _zag_free(im.*.tmeta as *i8);
+    _zag_free(im.*.grave as *i8);
+}
+
+// Start of a frame: free what the previous frame evicted.
+pub fn frame(im: @borrows_mut *Images) void {
+    let i: i32 = 0;
+    while (i < im.*.ng) {
+        if (im.*.grave[i] != 0) { rel_slot(im.*.grave, i); }
+        i = i + 1;
+    }
+    im.*.ng = 0;
+    im.*.tick = im.*.tick + 1;
+}
+
+// Counters for tests and the audit.
+pub fn textures(im: @borrows *Images) i32 { return im.*.nt; }
+pub fn built(im: @borrows *Images) i32 { return im.*.built; }
+pub fn decoded(im: @borrows *Images) i32 { return im.*.decoded; }
+pub fn texture_bytes(im: @borrows *Images) i64 { return im.*.bytes; }
+
+// ── finding the file ───────────────────────────────────────────────────────
+
+fn path_cap() i32 { return 1056; }
+
+// Append `s` to buf at n; returns the new length, or -1 on overflow.
+fn put(buf: @borrows_mut *u8, n: i32, s: @borrows []u8) i32 {
+    if (n < 0 || n + s.len >= path_cap()) { return 0 - 1; }
+    let i: i32 = 0;
+    while (i < s.len) { buf[n + i] = s[i]; i = i + 1; }
+    return n + i;
+}
+
+fn ups(i: i32) []u8 {
+    if (i == 0) { return ""; }
+    if (i == 1) { return "../"; }
+    if (i == 2) { return "../../"; }
+    if (i == 3) { return "../../../"; }
+    if (i == 4) { return "../../../../"; }
+    if (i == 5) { return "../../../../../"; }
+    return "../../../../../../";
+}
+
+fn dir_len(path: @borrows []u8) i32 {
+    let i: i32 = path.len - 1;
+    while (i >= 0) {
+        if ((path[i] as i32) == 47) { return i; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// Candidate `i` for relative `path` into buf; its length, or 0 when the
+// candidate does not exist (no executable dir, no env var).
+fn cand_path(i: i32, path: @borrows []u8, buf: @borrows_mut *u8) i32 {
+    let n: i32 = 0;
+    if (i < 7) {
+        let dl: i32 = dir_len(_zag_arg(0));
+        if (dl == 0) { return 0; }
+        n = put(buf, n, _zag_arg(0)[0..dl]);
+        n = put(buf, n, "/");
+        n = put(buf, n, ups(i));
+    } else if (i == 7) {
+        if (_zag_getenv("ZAGKIT_ROOT").len <= 0) { return 0; }
+        n = put(buf, n, _zag_getenv("ZAGKIT_ROOT"));
+        n = put(buf, n, "/");
+    } else if (i == 8) {
+    } else if (i == 9) {
+        n = put(buf, n, "../");
+    } else {
+        return 0;
+    }
+    n = put(buf, n, path);
+    if (n < 0) { return 0; }
+    return n;
+}
+
+// 100 absolute, 0..9 a candidate folder, -1 not found.
+fn find_at(path: @borrows []u8) i32 {
+    if (path.len == 0) { return 0 - 1; }
+    if ((path[0] as i32) == 47) {
+        if (_zag_file_exists(path) != 0) { return 100; }
+        return 0 - 1;
+    }
+    let buf: *u8 = _zag_malloc(al.round8(path_cap())) as *u8;
+    let i: i32 = 0;
+    let found: i32 = 0 - 1;
+    while (i < 10 && found < 0) {
+        let n: i32 = cand_path(i, path, buf);
+        if (n > 0) {
+            if (_zag_file_exists(buf[0..n]) != 0) { found = i; }
+        }
+        i = i + 1;
+    }
+    _zag_free(buf as *i8);
+    return found;
+}
+
+// The file's bytes (a view of a fresh allocation; free its pointer after use).
+// The path is built as a temporary inside the call so the checker can tie the
+// bytes to it (render/ttf.zag does the same).
+fn read_at(i: i32, path: @borrows []u8) []u8 {
+    if (i == 100) { return _zag_read_file(_zag_str_concat("", path)); }
+    if (i < 7) {
+        let dl: i32 = dir_len(_zag_arg(0));
+        return _zag_read_file(_zag_str_concat(_zag_str_concat(_zag_str_concat(_zag_arg(0)[0..dl], "/"), ups(i)), path));
+    }
+    if (i == 7) { return _zag_read_file(_zag_str_concat(_zag_str_concat(_zag_getenv("ZAGKIT_ROOT"), "/"), path)); }
+    if (i == 8) { return _zag_read_file(_zag_str_concat("", path)); }
+    return _zag_read_file(_zag_str_concat("../", path));
+}
+
+// ── sources ────────────────────────────────────────────────────────────────
+
+fn same_path(im: @borrows *Images, i: i32, path: @borrows []u8) bool {
+    if (im.*.smeta[i * 8 + 1] != (path.len as i64)) { return false; }
+    let k: i32 = 0;
+    while (k < path.len) {
+        if (im.*.spath[i * PATH_CAP() + k] != path[k]) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn png_msg(code: i32) []u8 {
+    if (code == pr.E_SIG()) { return "not a PNG (bad signature)"; }
+    if (code == pr.E_CRC()) { return "corrupt PNG (chunk CRC)"; }
+    if (code == pr.E_TRUNC()) { return "truncated PNG"; }
+    if (code == pr.E_DEPTH()) { return "only 8-bit PNG is supported"; }
+    if (code == pr.E_INTERLACE()) { return "interlaced PNG is not supported"; }
+    if (code == pr.E_COLOR()) { return "unsupported PNG colour type"; }
+    if (code == pr.E_INFLATE()) { return "corrupt PNG data"; }
+    if (code == pr.E_SIZE()) { return "bad PNG size"; }
+    return "bad PNG";
+}
+
+// One line on stderr: "zk image: <path>: <why>".
+fn src_fail(im: @borrows_mut *Images, si: i32, path: @borrows []u8, why: @borrows []u8) void {
+    im.*.smeta[si * 8] = SS_BAD();
+    let buf: *u8 = _zag_malloc(al.round8(path_cap())) as *u8;
+    let n: i32 = put(buf, 0, "zk image: ");
+    n = put(buf, n, path);
+    n = put(buf, n, ": ");
+    n = put(buf, n, why);
+    if (n > 0) { _zag_eprintln(buf[0..n]); }
+    _zag_free(buf as *i8);
+}
+
+fn is_svg_path(path: @borrows []u8) bool {
+    if (path.len <= 4) { return false; }
+    let t: i32 = path.len - 4;
+    return (path[t] as i32) == 46 && ((path[t + 1] as i32) | 32) == 115 &&
+           ((path[t + 2] as i32) | 32) == 118 && ((path[t + 3] as i32) | 32) == 103;
+}
+
+// Free the buffer whose address is table[i] and clear the slot. (Buffers that
+// outlive a call live in tables as addresses; a table slot is how the checker
+// lets an allocation be handed to a cache.)
+fn rel_slot(tab: @borrows_mut *i64, i: i32) void {
+    let p: *i8 = tab[i] as *i8;
+    _zag_free(p);
+    tab[i] = 0;
+}
+
+// An owned copy of rp[0..n) (its address).
+fn copy_bytes(rp: @borrows *u8, n: i32) i64 {
+    let c: *u8 = _zag_malloc(al.round8(n)) as *u8;
+    let k: i32 = 0;
+    while (k < n) { c[k] = rp[k]; k = k + 1; }
+    return c as i64;
+}
+
+// Decode `rp[0..rn)` into source `si`'s lanes (the table owns what it keeps).
+fn src_decode(im: @borrows_mut *Images, si: i32, path: @borrows []u8, rp: @borrows *u8, rn: i32) void {
+    let info: *i64 = _zag_malloc(al.words(8)) as *i64;
+    let sm: i32 = si * 8;
+    if (rn < 8) {
+        src_fail(im, si, path, "empty file");
+    } else if (is_svg_path(path)) {
+        // Keep a copy of the bytes (a raster is made per size); a small raster
+        // tells the aspect now.
+        im.*.smeta[sm + 4] = sv.render(rp, rn, 64, info);
+        rel_slot(im.*.smeta, sm + 4);
+        if (info[2] != 0) {
+            src_fail(im, si, path, "unreadable SVG");
+        } else {
+            im.*.smeta[sm + 4] = copy_bytes(rp, rn);
+            im.*.smeta[sm] = SS_SVG();
+            im.*.smeta[sm + 2] = info[0];
+            im.*.smeta[sm + 3] = info[1];
+            im.*.smeta[sm + 5] = rn as i64;
+            im.*.smeta[sm + 6] = info[3];
+            im.*.smeta[sm + 7] = info[4];
+        }
+    } else {
+        im.*.smeta[sm + 4] = pr.decode(rp, rn, info);
+        let code: i32 = info[2] as i32;
+        if (code != 0) {
+            rel_slot(im.*.smeta, sm + 4);
+            src_fail(im, si, path, png_msg(code));
+        } else {
+            im.*.smeta[sm] = SS_PNG();
+            im.*.smeta[sm + 2] = info[0];
+            im.*.smeta[sm + 3] = info[1];
+            im.*.smeta[sm + 5] = 0;
+        }
+    }
+    _zag_free(info as *i8);
+}
+
+// Read candidate `at` of `path` and decode it.
+fn src_read(im: @borrows_mut *Images, si: i32, path: @borrows []u8, at: i32) void {
+    let raw: []u8 = read_at(at, path);
+    let rp: *u8 = _zag_slice_ptr(raw) as *u8;
+    src_decode(im, si, path, rp, raw.len);
+    _zag_free(_zag_slice_ptr(raw));
+    im.*.decoded = im.*.decoded + 1;
+}
+
+fn src_load(im: @borrows_mut *Images, si: i32, path: @borrows []u8) void {
+    let at: i32 = find_at(path);
+    if (at < 0) {
+        src_fail(im, si, path, "file not found");
+    } else {
+        src_read(im, si, path, at);
+    }
+}
+
+// The source index for `path`, decoding it on first use; -1 when it cannot be
+// had (a bad file stays recorded as bad, so it is not retried every frame).
+fn src_get(im: @borrows_mut *Images, path: @borrows []u8) i32 {
+    let i: i32 = 0;
+    while (i < im.*.ns) {
+        if (same_path(im, i, path)) {
+            if (im.*.smeta[i * 8] == SS_BAD()) { return 0 - 1; }
+            return i;
+        }
+        i = i + 1;
+    }
+    if (im.*.ns >= SRC_MAX() || path.len >= PATH_CAP() || path.len == 0) { return 0 - 1; }
+    let si: i32 = im.*.ns;
+    im.*.ns = si + 1;
+    let k: i32 = 0;
+    while (k < path.len) {
+        im.*.spath[si * PATH_CAP() + k] = path[k];
+        k = k + 1;
+    }
+    im.*.smeta[si * 8] = SS_NEW();
+    im.*.smeta[si * 8 + 1] = path.len as i64;
+    src_load(im, si, path);
+    if (im.*.smeta[si * 8] == SS_BAD()) { return 0 - 1; }
+    return si;
+}
+
+// ── sizes ──────────────────────────────────────────────────────────────────
+
+pub struct Sz { w: f64, h: f64, }
+
+// The size in points for a leaf: both given -> as is; one given -> the other
+// follows the image's aspect; neither -> the image's natural size (a PNG's pixels
+// at 2 px per point, an SVG's longer side 24 pt).
+pub fn natural(im: @borrows_mut *Images, path: @borrows []u8, w: f64, h: f64) Sz {
+    if (w > 0.0 && h > 0.0) { return Sz{ .w = w, .h = h }; }
+    let si: i32 = src_get(im, path);
+    if (si < 0) {
+        let d: f64 = m.max_d(w, h);
+        if (d <= 0.0) { d = 24.0; }
+        return Sz{ .w = d, .h = d };
+    }
+    let sw: f64 = im.*.smeta[si * 8 + 2] as f64;
+    let sh: f64 = im.*.smeta[si * 8 + 3] as f64;
+    if (im.*.smeta[si * 8] == SS_SVG()) {
+        sw = im.*.smeta[si * 8 + 6] as f64;
+        sh = im.*.smeta[si * 8 + 7] as f64;
+    }
+    if (w > 0.0) { return Sz{ .w = w, .h = w * sh / sw }; }
+    if (h > 0.0) { return Sz{ .w = h * sw / sh, .h = h }; }
+    if (im.*.smeta[si * 8] == SS_SVG()) {
+        let k: f64 = 24.0 / m.max_d(sw, sh);
+        return Sz{ .w = sw * k, .h = sh * k };
+    }
+    return Sz{ .w = sw * 0.5, .h = sh * 0.5 };
+}
+
+// The content rectangle (cx, cy, cw, ch) a w x h box gives a `sw` x `sh` image.
+// Returns it through `out` (4 lanes).
+pub fn fit_rect(sw: f64, sh: f64, w: f64, h: f64, fit: i32, out: @borrows_mut *f64) void {
+    if (fit == FIT_FILL()) {
+        out[0] = 0.0; out[1] = 0.0; out[2] = w; out[3] = h;
+        return;
+    }
+    let sx: f64 = w / sw;
+    let sy: f64 = h / sh;
+    let s: f64 = m.min_d(sx, sy);
+    if (fit == FIT_COVER()) { s = m.max_d(sx, sy); }
+    let cw: f64 = sw * s;
+    let ch: f64 = sh * s;
+    out[0] = (w - cw) * 0.5;
+    out[1] = (h - ch) * 0.5;
+    out[2] = cw;
+    out[3] = ch;
+}
+
+// ── textures ───────────────────────────────────────────────────────────────
+
+fn build_png(im: @borrows *Images, si: i32, wpx: i32, hpx: i32, fit: i32) i64 {
+    let sw: i32 = im.*.smeta[si * 8 + 2] as i32;
+    let sh: i32 = im.*.smeta[si * 8 + 3] as i32;
+    let src: *u8 = im.*.smeta[si * 8 + 4] as *u8;
+    let r: *f64 = _zag_malloc(al.words(4)) as *f64;
+    fit_rect(sw as f64, sh as f64, wpx as f64, hpx as f64, fit, r);
+    let cx: f64 = r[0];
+    let cy: f64 = r[1];
+    let cw: f64 = r[2];
+    let ch: f64 = r[3];
+    _zag_free(r as *i8);
+    return ri.resample(src, sw, sh, wpx, hpx, cx, cy, cw, ch);
+}
+
+// The raster size an SVG needs so it is drawn 1:1: its longer side in pixels.
+fn svg_long_side(vw: f64, vh: f64, wpx: i32, hpx: i32, fit: i32) i32 {
+    let ar: f64 = vw / vh;
+    let w: f64 = wpx as f64;
+    let h: f64 = hpx as f64;
+    let cw: f64 = w;
+    let ch: f64 = h;
+    if (fit == FIT_CONTAIN()) {
+        cw = m.min_d(w, h * ar);
+        ch = cw / ar;
+    }
+    if (fit == FIT_COVER()) {
+        cw = m.max_d(w, h * ar);
+        ch = cw / ar;
+    }
+    let l: i32 = m.ceil_d(m.max_d(cw, ch) - 0.001) as i32;
+    if (l < 1) { l = 1; }
+    if (l > 1280) { l = 1280; }
+    return l;
+}
+
+fn build_svg(im: @borrows *Images, si: i32, wpx: i32, hpx: i32, fit: i32) i64 {
+    let bytes: *u8 = im.*.smeta[si * 8 + 4] as *u8;
+    let blen: i32 = im.*.smeta[si * 8 + 5] as i32;
+    let vw: f64 = (im.*.smeta[si * 8 + 6] as f64) / 1000.0;
+    let vh: f64 = (im.*.smeta[si * 8 + 7] as f64) / 1000.0;
+    let want: i32 = wpx;
+    if (hpx > want) { want = hpx; }
+    if (fit != FIT_FILL()) { want = svg_long_side(vw, vh, wpx, hpx, fit); }
+    let info: *i64 = _zag_malloc(al.words(8)) as *i64;
+    // info[5] holds the raster's address while it is in use.
+    info[5] = sv.render(bytes, blen, want, info);
+    let rw: i32 = info[0] as i32;
+    let rh: i32 = info[1] as i32;
+    if (info[2] != 0) { rw = 0; rh = 0; }
+    let cx: f64 = 0.0;
+    let cy: f64 = 0.0;
+    let cw: f64 = wpx as f64;
+    let ch: f64 = hpx as f64;
+    if (fit != FIT_FILL()) {
+        // The raster is the content: whole-pixel placement, no resampling blur.
+        cw = rw as f64;
+        ch = rh as f64;
+        cx = m.floor_d(((wpx as f64) - cw) * 0.5);
+        cy = m.floor_d(((hpx as f64) - ch) * 0.5);
+    }
+    let rast: *u8 = info[5] as *u8;
+    let px: i64 = ri.resample(rast, rw, rh, wpx, hpx, cx, cy, cw, ch);
+    rel_slot(info, 5);
+    _zag_free(info as *i8);
+    return px;
+}
+
+// Make room for one texture of `need` bytes: evict least-recently-used ones not
+// used this frame. Returns false if it cannot.
+fn make_room(im: @borrows_mut *Images, need: i64) bool {
+    while (im.*.nt >= TEX_MAX() || im.*.bytes + need > TEX_BYTES_MAX()) {
+        let best: i32 = 0 - 1;
+        let bs: i64 = im.*.tick;
+        let i: i32 = 0;
+        while (i < im.*.nt) {
+            if (im.*.tmeta[i * 8 + 6] < bs) { bs = im.*.tmeta[i * 8 + 6]; best = i; }
+            i = i + 1;
+        }
+        if (best < 0 || im.*.ng >= GRAVE_MAX()) { return false; }
+        im.*.grave[im.*.ng] = im.*.tmeta[best * 8 + 4];
+        im.*.ng = im.*.ng + 1;
+        im.*.bytes = im.*.bytes - im.*.tmeta[best * 8 + 7];
+        let last: i32 = im.*.nt - 1;
+        let k: i32 = 0;
+        while (k < 8) { im.*.tmeta[best * 8 + k] = im.*.tmeta[last * 8 + k]; k = k + 1; }
+        im.*.nt = last;
+    }
+    return true;
+}
+
+// The texture index for (source, size, fit), building it on first use; -1 when
+// it cannot be made.
+fn tex_get(im: @borrows_mut *Images, si: i32, wpx: i32, hpx: i32, fit: i32) i32 {
+    let i: i32 = 0;
+    while (i < im.*.nt) {
+        if (im.*.tmeta[i * 8] == (si as i64) && im.*.tmeta[i * 8 + 1] == (wpx as i64) &&
+            im.*.tmeta[i * 8 + 2] == (hpx as i64) && im.*.tmeta[i * 8 + 3] == (fit as i64)) {
+            im.*.tmeta[i * 8 + 6] = im.*.tick;
+            return i;
+        }
+        i = i + 1;
+    }
+    if (wpx < 1 || hpx < 1 || wpx * hpx > ri.max_texels()) { return 0 - 1; }
+    let need: i64 = ri.tex_bytes(wpx, hpx) as i64;
+    if (!make_room(im, need)) { return 0 - 1; }
+    let t: i32 = im.*.nt;
+    if (im.*.smeta[si * 8] == SS_SVG()) {
+        im.*.tmeta[t * 8 + 4] = build_svg(im, si, wpx, hpx, fit);
+    } else {
+        im.*.tmeta[t * 8 + 4] = build_png(im, si, wpx, hpx, fit);
+    }
+    im.*.nt = t + 1;
+    im.*.serial = im.*.serial + 1;
+    im.*.tmeta[t * 8] = si as i64;
+    im.*.tmeta[t * 8 + 1] = wpx as i64;
+    im.*.tmeta[t * 8 + 2] = hpx as i64;
+    im.*.tmeta[t * 8 + 3] = fit as i64;
+    im.*.tmeta[t * 8 + 5] = im.*.serial;
+    im.*.tmeta[t * 8 + 6] = im.*.tick;
+    im.*.tmeta[t * 8 + 7] = need;
+    im.*.bytes = im.*.bytes + need;
+    im.*.built = im.*.built + 1;
+    return t;
+}
+
+// ── drawing ────────────────────────────────────────────────────────────────
+
+// Draw `path` into the box (x, y, w, h) points. `tmix` 1 draws the image's alpha
+// in `tint` (monochrome marks), 0 its own colours. `ph` colours the placeholder
+// shown when the file cannot be had.
+pub fn draw_path(fb: @borrows_mut *hdr.Fb, im: @borrows_mut *Images, path: @borrows []u8,
+                 x: f64, y: f64, w: f64, h: f64, fit: i32, radius: f64,
+                 tint: m.V3, tmix: f64, alpha: f64, ph: m.V3) void {
+    let s: f64 = hdr.fb_scale(fb);
+    let wpx: i32 = m.floor_d(w * s + 0.5) as i32;
+    let hpx: i32 = m.floor_d(h * s + 0.5) as i32;
+    let si: i32 = src_get(im, path);
+    let ti: i32 = 0 - 1;
+    if (si >= 0) { ti = tex_get(im, si, wpx, hpx, fit); }
+    if (ti < 0) {
+        draw.fill_box(fb, x, y, w, h, radius, ph, 0.10 * alpha);
+        return;
+    }
+    let px: i64 = im.*.tmeta[ti * 8 + 4];
+    ri.draw(fb, px as *u8, im.*.tmeta[ti * 8 + 5], wpx, hpx, x, y, radius, tint, tmix, alpha);
+}
+
+// ── zk glue ────────────────────────────────────────────────────────────────
+
+// Fill a leaf's record: lanes fit, radius (points), mode (0 image, 1 tint) and
+// the path.
+pub fn declare(rc: @borrows_mut *rec.Recs, id: i32, path: @borrows []u8,
+               fit: i32, radius: f64, mode: i32) void {
+    rec.set_lane(rc, id, 0, fit as f64);
+    rec.set_lane(rc, id, 1, radius);
+    rec.set_lane(rc, id, 2, mode as f64);
+    rec.set_str(rc, id, path);
+}
+
+// Paint leaf `id` in its frame. `tint` is the role colour (used when the leaf
+// was declared as an icon), `alpha` its opacity, `ph` the placeholder colour.
+pub fn paint(fb: @borrows_mut *hdr.Fb, im: @borrows_mut *Images, rc: @borrows *rec.Recs, id: i32,
+             x: f64, y: f64, w: f64, h: f64, tint: m.V3, alpha: f64, ph: m.V3) void {
+    let path: []u8 = rc.*.arena[rec.sbeg(rc, id)..rec.send(rc, id)];
+    let mode: f64 = rec.lane(rc, id, 2);
+    let tmix: f64 = 0.0;
+    if (mode > 0.5 && mode < 1.5) { tmix = 1.0; }
+    draw_path(fb, im, path, x, y, w, h, rec.lane(rc, id, 0) as i32, rec.lane(rc, id, 1),
+              tint, tmix, alpha, ph);
+}
+
+// ── for tests and tools ────────────────────────────────────────────────────
+
+// The address of the pixels of the texture for (path, device size, fit),
+// building it if needed (0 when it cannot be made). Valid until it is evicted.
+pub fn texture(im: @borrows_mut *Images, path: @borrows []u8, wpx: i32, hpx: i32, fit: i32) i64 {
+    let si: i32 = src_get(im, path);
+    if (si < 0) { return 0; }
+    let ti: i32 = tex_get(im, si, wpx, hpx, fit);
+    if (ti < 0) { return 0; }
+    return im.*.tmeta[ti * 8 + 4];
+}

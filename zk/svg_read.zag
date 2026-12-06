@@ -1,0 +1,1171 @@
+// zk/svg_read.zag — a small SVG rasterizer for icons and logos, written for the
+// edition-2027 build (kit/svg.zag, the kit's, is edition 2026 and fails the 2027
+// ownership checker; this is a fresh, smaller implementation, not a port).
+//
+// SUPPORTED. <svg viewBox | width height>, <g>, <a>, <switch>, <path> (M L H V C S
+// Q T A Z, absolute and relative), <circle>, <ellipse>, <rect rx ry>, <polygon>,
+// <polyline>; fill as #rgb #rgba #rrggbb #rrggbbaa, rgb() rgba(), twenty CSS
+// names, none, currentColor (paints black: tint it at draw time) and url(#id)
+// (painted as that gradient's FIRST stop colour); fill-opacity, opacity
+// (multiplied down the tree), fill-rule nonzero | evenodd, transform (matrix
+// translate scale rotate skewX skewY), style="prop:value;...", display:none.
+//
+// NOT RENDERED. Strokes, gradients as gradients, clip-path, mask, filter, text,
+// <use>, <image>. Subtrees of defs, clipPath, mask, filter, style, symbol, text
+// and the like are skipped. Bad path data draws up to the error.
+//
+// HOW. Every shape is flattened to line edges in device pixels, accumulated
+// into a signed-area coverage grid with the exact-area scheme render/text.zag
+// uses for glyphs (nonzero = |sum| clamped to 1; evenodd folds it), then
+// composited source-over in premultiplied sRGB, as browsers do. The output is
+// straight-alpha RGBA8.
+//
+//   let info: *i64 = ...(3 lanes);
+//   let px: i64 = sv.render(bytes, len, size_px, info);   // an address; always free it
+//   info[0] width, info[1] height, info[2] error code (0 = ok),
+//   info[3], info[4] the viewBox size x 1000 (the exact aspect); 5 lanes
+//
+// The raster's LONGER side is `size_px` (capped at 1280).
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../core/alloc.zag") as al
+
+pub fn E_NONE() i32 { return 0; }
+pub fn E_EMPTY() i32 { return 1; }
+pub fn E_ROOT() i32 { return 2; }
+pub fn E_VIEWBOX() i32 { return 3; }
+pub fn E_SIZE() i32 { return 4; }
+
+fn MAXE() i32 { return 60000; }       // edges per shape
+fn DEPTH() i32 { return 32; }
+fn SLOT() i32 { return 16; }          // lanes per style slot
+fn MAXPX() i32 { return 1280; }
+
+// Style slot lanes.
+//  0-5 matrix a b c d e f   6 fill kind (0 none, 1 colour)   7-9 r g b (0..1)
+//  10 fill-opacity   11 opacity   12 rule (0 nonzero, 1 evenodd)   13 hidden
+fn L_KIND() i32 { return 6; }
+fn L_R() i32 { return 7; }
+fn L_FO() i32 { return 10; }
+fn L_OP() i32 { return 11; }
+fn L_RULE() i32 { return 12; }
+fn L_HID() i32 { return 13; }
+
+// Arena (f64 words): [style stack | edges | accumulation w*h*4 | coverage].
+fn ED_OFF() i32 { return DEPTH() * SLOT(); }
+fn ACC_OFF() i32 { return ED_OFF() + MAXE() * 4; }
+fn arena_words(w: i32, h: i32) i32 { return ACC_OFF() + w * h * 4 + (w + 3) * h + 16; }
+
+// Scanner / pen / matrix state (scalars only).
+struct Sv {
+    n: i32, w: i32, h: i32,
+    p: i32, ok: i32,
+    has: i32, na: i32, nb: i32, va: i32, vb: i32,
+    ne: i32,
+    ma: f64, mb: f64, mc: f64, md: f64, me: f64, mf: f64,
+    px: f64, py: f64, sx: f64, sy: f64, lcx: f64, lcy: f64, lastc: i32, open: i32,
+    mnx: f64, mny: f64, mxx: f64, mxy: f64,
+    vbx: f64, vby: f64, vbw: f64, vbh: f64,
+}
+
+// ── byte helpers ───────────────────────────────────────────────────────────
+
+fn ch(s: @borrows *u8, i: i32) i32 { return s[i] as i32; }
+
+fn is_ws(c: i32) bool { return c == 32 || c == 9 || c == 10 || c == 13 || c == 12; }
+fn is_digit(c: i32) bool { return c >= 48 && c <= 57; }
+fn lower(c: i32) i32 { if (c >= 65 && c <= 90) { return c + 32; } return c; }
+
+// s[a..b) equals `lit` (case-sensitive).
+fn eq(s: @borrows *u8, a: i32, b: i32, lit: @borrows []u8) bool {
+    if (b - a != lit.len) { return false; }
+    let k: i32 = 0;
+    while (k < lit.len) {
+        if ((s[a + k] as i32) != (lit[k] as i32)) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn starts(s: @borrows *u8, a: i32, b: i32, lit: @borrows []u8) bool {
+    if (b - a < lit.len) { return false; }
+    return eq(s, a, a + lit.len, lit);
+}
+
+// First index >= from where `lit` occurs in s[0..n), or -1.
+fn find_str(s: @borrows *u8, n: i32, from: i32, lit: @borrows []u8) i32 {
+    let i: i32 = from;
+    while (i + lit.len <= n) {
+        if (eq(s, i, i + lit.len, lit)) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn hexv(c: i32) i32 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+// ── numbers ────────────────────────────────────────────────────────────────
+
+fn skip_sep(c: @borrows_mut *Sv, s: @borrows *u8, end: i32) void {
+    while (c.*.p < end && (is_ws(ch(s, c.*.p)) || ch(s, c.*.p) == 44)) { c.*.p = c.*.p + 1; }
+}
+
+// Scan one number at c.p (after separators). Sets c.ok; advances c.p past it.
+fn scan_num(c: @borrows_mut *Sv, s: @borrows *u8, end: i32) f64 {
+    skip_sep(c, s, end);
+    c.*.ok = 0;
+    let i: i32 = c.*.p;
+    if (i >= end) { return 0.0; }
+    let neg: bool = false;
+    if (ch(s, i) == 45) { neg = true; i = i + 1; } else if (ch(s, i) == 43) { i = i + 1; }
+    let v: f64 = 0.0;
+    let nd: i32 = 0;
+    while (i < end && is_digit(ch(s, i))) { v = v * 10.0 + ((ch(s, i) - 48) as f64); i = i + 1; nd = nd + 1; }
+    if (i < end && ch(s, i) == 46) {
+        i = i + 1;
+        let sc: f64 = 1.0;
+        let fr: f64 = 0.0;
+        while (i < end && is_digit(ch(s, i))) {
+            fr = fr * 10.0 + ((ch(s, i) - 48) as f64);
+            sc = sc * 10.0;
+            i = i + 1;
+            nd = nd + 1;
+        }
+        v = v + fr / sc;
+    }
+    if (nd == 0) { return 0.0; }
+    if (i < end && (ch(s, i) == 101 || ch(s, i) == 69)) {
+        let j: i32 = i + 1;
+        let eneg: bool = false;
+        if (j < end && (ch(s, j) == 45 || ch(s, j) == 43)) { eneg = ch(s, j) == 45; j = j + 1; }
+        if (j < end && is_digit(ch(s, j))) {
+            let e: i32 = 0;
+            while (j < end && is_digit(ch(s, j))) { e = e * 10 + (ch(s, j) - 48); j = j + 1; }
+            if (e > 60) { e = 60; }
+            if (eneg) { v = v / m.powi_d(10.0, e); } else { v = v * m.powi_d(10.0, e); }
+            i = j;
+        }
+    }
+    c.*.p = i;
+    c.*.ok = 1;
+    if (neg) { return 0.0 - v; }
+    return v;
+}
+
+// One arc flag: a single '0' or '1' (they may be written without separators).
+fn scan_flag(c: @borrows_mut *Sv, s: @borrows *u8, end: i32) i32 {
+    skip_sep(c, s, end);
+    c.*.ok = 0;
+    if (c.*.p >= end) { return 0; }
+    let d: i32 = ch(s, c.*.p);
+    if (d != 48 && d != 49) { return 0; }
+    c.*.p = c.*.p + 1;
+    c.*.ok = 1;
+    return d - 48;
+}
+
+// The number in s[a..b) (a leading value; any unit suffix is ignored).
+fn num_of(c: @borrows_mut *Sv, s: @borrows *u8, a: i32, b: i32, dflt: f64) f64 {
+    c.*.p = a;
+    let v: f64 = scan_num(c, s, b);
+    if (c.*.ok == 0) { return dflt; }
+    return v;
+}
+
+// ── trig the rasterizer needs (core/math has sin and cos) ──────────────────
+
+fn atan_d(x0: f64) f64 {
+    let x: f64 = x0;
+    let neg: bool = false;
+    if (x < 0.0) { x = 0.0 - x; neg = true; }
+    let inv: bool = false;
+    if (x > 1.0) { x = 1.0 / x; inv = true; }
+    let r: f64 = x / (1.0 + m.sqrt_d(1.0 + x * x));
+    r = r / (1.0 + m.sqrt_d(1.0 + r * r));
+    let r2: f64 = r * r;
+    let a: f64 = r * (1.0 - r2 / 3.0 * (1.0 - r2 * 3.0 / 5.0 * (1.0 - r2 * 5.0 / 7.0 * (1.0 - r2 * 7.0 / 9.0))));
+    a = a * 4.0;
+    if (inv) { a = 1.5707963267948966 - a; }
+    if (neg) { a = 0.0 - a; }
+    return a;
+}
+
+fn atan2_d(y: f64, x: f64) f64 {
+    if (x > 0.0) { return atan_d(y / x); }
+    if (x < 0.0) {
+        if (y >= 0.0) { return atan_d(y / x) + 3.141592653589793; }
+        return atan_d(y / x) - 3.141592653589793;
+    }
+    if (y > 0.0) { return 1.5707963267948966; }
+    if (y < 0.0) { return 0.0 - 1.5707963267948966; }
+    return 0.0;
+}
+
+// ── edges ──────────────────────────────────────────────────────────────────
+
+fn dev_x(c: @borrows *Sv, x: f64, y: f64) f64 { return c.*.ma * x + c.*.mc * y + c.*.me; }
+fn dev_y(c: @borrows *Sv, x: f64, y: f64) f64 { return c.*.mb * x + c.*.md * y + c.*.mf; }
+
+fn add_edge(c: @borrows_mut *Sv, ar: @borrows_mut *f64, x0: f64, y0: f64, x1: f64, y1: f64) void {
+    if (c.*.ne >= MAXE()) { return; }
+    let o: i32 = ED_OFF() + c.*.ne * 4;
+    ar[o] = x0; ar[o + 1] = y0; ar[o + 2] = x1; ar[o + 3] = y1;
+    c.*.ne = c.*.ne + 1;
+    c.*.mnx = m.min_d(c.*.mnx, m.min_d(x0, x1));
+    c.*.mxx = m.max_d(c.*.mxx, m.max_d(x0, x1));
+    c.*.mny = m.min_d(c.*.mny, m.min_d(y0, y1));
+    c.*.mxy = m.max_d(c.*.mxy, m.max_d(y0, y1));
+}
+
+// Pen moves to (x, y) in user space, drawing the edge.
+fn line_abs(c: @borrows_mut *Sv, ar: @borrows_mut *f64, x: f64, y: f64) void {
+    add_edge(c, ar, dev_x(c, c.*.px, c.*.py), dev_y(c, c.*.px, c.*.py), dev_x(c, x, y), dev_y(c, x, y));
+    c.*.px = x;
+    c.*.py = y;
+}
+
+fn close_sub(c: @borrows_mut *Sv, ar: @borrows_mut *f64) void {
+    if (c.*.open != 0 && (c.*.px != c.*.sx || c.*.py != c.*.sy)) { line_abs(c, ar, c.*.sx, c.*.sy); }
+    c.*.px = c.*.sx;
+    c.*.py = c.*.sy;
+}
+
+fn move_abs(c: @borrows_mut *Sv, ar: @borrows_mut *f64, x: f64, y: f64) void {
+    close_sub(c, ar);
+    c.*.px = x; c.*.py = y; c.*.sx = x; c.*.sy = y;
+    c.*.open = 1;
+}
+
+fn seg_count(c: @borrows *Sv, len_user: f64, k: f64) i32 {
+    let sc: f64 = m.sqrt_d(m.abs_d(c.*.ma * c.*.md - c.*.mb * c.*.mc));
+    let n: i32 = (m.sqrt_d(len_user * sc * k) as i32) + 2;
+    if (n > 96) { n = 96; }
+    return n;
+}
+
+fn cubic_abs(c: @borrows_mut *Sv, ar: @borrows_mut *f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) void {
+    let x0: f64 = c.*.px;
+    let y0: f64 = c.*.py;
+    let len: f64 = m.len2(x1 - x0, y1 - y0) + m.len2(x2 - x1, y2 - y1) + m.len2(x3 - x2, y3 - y2);
+    let n: i32 = seg_count(c, len, 1.5);
+    let i: i32 = 1;
+    while (i <= n) {
+        let t: f64 = (i as f64) / (n as f64);
+        let u: f64 = 1.0 - t;
+        let a: f64 = u * u * u;
+        let b: f64 = 3.0 * u * u * t;
+        let cc: f64 = 3.0 * u * t * t;
+        let d: f64 = t * t * t;
+        line_abs(c, ar, a * x0 + b * x1 + cc * x2 + d * x3, a * y0 + b * y1 + cc * y2 + d * y3);
+        i = i + 1;
+    }
+    c.*.lcx = x2; c.*.lcy = y2; c.*.lastc = 1;
+}
+
+fn quad_abs(c: @borrows_mut *Sv, ar: @borrows_mut *f64, x1: f64, y1: f64, x2: f64, y2: f64) void {
+    let x0: f64 = c.*.px;
+    let y0: f64 = c.*.py;
+    let len: f64 = m.len2(x1 - x0, y1 - y0) + m.len2(x2 - x1, y2 - y1);
+    let n: i32 = seg_count(c, len, 1.5);
+    let i: i32 = 1;
+    while (i <= n) {
+        let t: f64 = (i as f64) / (n as f64);
+        let u: f64 = 1.0 - t;
+        line_abs(c, ar, u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2);
+        i = i + 1;
+    }
+    c.*.lcx = x1; c.*.lcy = y1; c.*.lastc = 2;
+}
+
+// SVG elliptical arc (implementation note F.6) from the pen to (x, y).
+fn arc_abs(c: @borrows_mut *Sv, ar: @borrows_mut *f64, rx0: f64, ry0: f64, rot: f64,
+           fa: i32, fs: i32, x: f64, y: f64) void {
+    let x0: f64 = c.*.px;
+    let y0: f64 = c.*.py;
+    let rx: f64 = m.abs_d(rx0);
+    let ry: f64 = m.abs_d(ry0);
+    if (rx < 0.000001 || ry < 0.000001 || (x == x0 && y == y0)) { line_abs(c, ar, x, y); return; }
+    let phi: f64 = rot * 0.017453292519943295;
+    let cp: f64 = m.cos_d(phi);
+    let sp: f64 = m.sin_d(phi);
+    let dx: f64 = (x0 - x) * 0.5;
+    let dy: f64 = (y0 - y) * 0.5;
+    let x1p: f64 = cp * dx + sp * dy;
+    let y1p: f64 = 0.0 - sp * dx + cp * dy;
+    let lam: f64 = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1.0) { let sl: f64 = m.sqrt_d(lam); rx = rx * sl; ry = ry * sl; }
+    let num: f64 = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    let den: f64 = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let co: f64 = 0.0;
+    if (den > 0.0) { co = m.sqrt_d(m.max_d(0.0, num / den)); }
+    if (fa == fs) { co = 0.0 - co; }
+    let cxp: f64 = co * rx * y1p / ry;
+    let cyp: f64 = 0.0 - co * ry * x1p / rx;
+    let cx: f64 = cp * cxp - sp * cyp + (x0 + x) * 0.5;
+    let cy: f64 = sp * cxp + cp * cyp + (y0 + y) * 0.5;
+    let ux: f64 = (x1p - cxp) / rx;
+    let uy: f64 = (y1p - cyp) / ry;
+    let vx: f64 = (0.0 - x1p - cxp) / rx;
+    let vy: f64 = (0.0 - y1p - cyp) / ry;
+    let th1: f64 = atan2_d(uy, ux);
+    let dth: f64 = atan2_d(vy, vx) - th1;
+    if (fs == 0 && dth > 0.0) { dth = dth - 6.283185307179586; }
+    if (fs != 0 && dth < 0.0) { dth = dth + 6.283185307179586; }
+    let sc: f64 = m.sqrt_d(m.abs_d(c.*.ma * c.*.md - c.*.mb * c.*.mc));
+    let rpx: f64 = m.max_d(rx, ry) * sc;
+    if (rpx < 0.5) { rpx = 0.5; }
+    let step: f64 = m.sqrt_d(0.4 / rpx);
+    let n: i32 = (m.abs_d(dth) / step) as i32 + 1;
+    if (n > 160) { n = 160; }
+    let i: i32 = 1;
+    while (i <= n) {
+        let th: f64 = th1 + dth * (i as f64) / (n as f64);
+        let ct: f64 = m.cos_d(th);
+        let st: f64 = m.sin_d(th);
+        let px: f64 = cx + rx * ct * cp - ry * st * sp;
+        let py: f64 = cy + rx * ct * sp + ry * st * cp;
+        if (i == n) { line_abs(c, ar, x, y); } else { line_abs(c, ar, px, py); }
+        i = i + 1;
+    }
+}
+
+// ── path data ──────────────────────────────────────────────────────────────
+
+fn is_cmd(c: i32) bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn path_d(c: @borrows_mut *Sv, ar: @borrows_mut *f64, s: @borrows *u8, a: i32, b: i32) void {
+    c.*.p = a;
+    let cmd: i32 = 0;
+    let stop: bool = false;
+    c.*.open = 0;
+    c.*.lastc = 0;
+    while (!stop) {
+        skip_sep(c, s, b);
+        if (c.*.p >= b) { break; }
+        let k: i32 = ch(s, c.*.p);
+        if (is_cmd(k)) {
+            cmd = k;
+            c.*.p = c.*.p + 1;
+            if (cmd == 90 || cmd == 122) {
+                close_sub(c, ar);
+                c.*.lastc = 0;
+                continue;
+            }
+        } else if (cmd == 0 || cmd == 90 || cmd == 122) {
+            break;
+        }
+        let rel: bool = cmd >= 97;
+        let up: i32 = cmd;
+        if (rel) { up = cmd - 32; }
+        let ox: f64 = 0.0;
+        let oy: f64 = 0.0;
+        if (rel) { ox = c.*.px; oy = c.*.py; }
+        if (up == 77 || up == 76 || up == 84) {
+            let x: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let y: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            if (up == 77) {
+                move_abs(c, ar, ox + x, oy + y);
+                if (rel) { cmd = 108; } else { cmd = 76; }
+                c.*.lastc = 0;
+            } else if (up == 76) {
+                line_abs(c, ar, ox + x, oy + y);
+                c.*.lastc = 0;
+            } else {
+                let qx: f64 = c.*.px;
+                let qy: f64 = c.*.py;
+                if (c.*.lastc == 2) { qx = 2.0 * c.*.px - c.*.lcx; qy = 2.0 * c.*.py - c.*.lcy; }
+                quad_abs(c, ar, qx, qy, ox + x, oy + y);
+            }
+        } else if (up == 72) {
+            let x: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            line_abs(c, ar, ox + x, c.*.py);
+            c.*.lastc = 0;
+        } else if (up == 86) {
+            let y: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            line_abs(c, ar, c.*.px, oy + y);
+            c.*.lastc = 0;
+        } else if (up == 67 || up == 83) {
+            let x1: f64 = c.*.px;
+            let y1: f64 = c.*.py;
+            if (up == 67) {
+                x1 = scan_num(c, s, b);
+                if (c.*.ok == 0) { break; }
+                y1 = scan_num(c, s, b);
+                if (c.*.ok == 0) { break; }
+                x1 = ox + x1;
+                y1 = oy + y1;
+            } else if (c.*.lastc == 1) {
+                x1 = 2.0 * c.*.px - c.*.lcx;
+                y1 = 2.0 * c.*.py - c.*.lcy;
+            }
+            let x2: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let y2: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let x3: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let y3: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            cubic_abs(c, ar, x1, y1, ox + x2, oy + y2, ox + x3, oy + y3);
+        } else if (up == 81) {
+            let x1: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let y1: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let x2: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let y2: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            quad_abs(c, ar, ox + x1, oy + y1, ox + x2, oy + y2);
+        } else if (up == 65) {
+            let rx: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let ry: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let rot: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let fa: i32 = scan_flag(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let fs: i32 = scan_flag(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let x: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            let y: f64 = scan_num(c, s, b);
+            if (c.*.ok == 0) { break; }
+            arc_abs(c, ar, rx, ry, rot, fa, fs, ox + x, oy + y);
+            c.*.lastc = 0;
+        } else {
+            break;
+        }
+    }
+    close_sub(c, ar);
+}
+
+// ── attributes ─────────────────────────────────────────────────────────────
+
+// The next attribute of the tag range [i, end): name [na, nb), value [va, vb)
+// (c.has = 0 when there is none). Returns the position after it.
+fn next_attr(c: @borrows_mut *Sv, s: @borrows *u8, i0: i32, end: i32) i32 {
+    let i: i32 = i0;
+    c.*.has = 0;
+    while (i < end && (is_ws(ch(s, i)) || ch(s, i) == 47)) { i = i + 1; }
+    if (i >= end) { return end; }
+    let a: i32 = i;
+    while (i < end && ch(s, i) != 61 && !is_ws(ch(s, i)) && ch(s, i) != 47) { i = i + 1; }
+    c.*.na = a;
+    c.*.nb = i;
+    while (i < end && is_ws(ch(s, i))) { i = i + 1; }
+    c.*.va = i;
+    c.*.vb = i;
+    if (i < end && ch(s, i) == 61) {
+        i = i + 1;
+        while (i < end && is_ws(ch(s, i))) { i = i + 1; }
+        if (i < end && (ch(s, i) == 34 || ch(s, i) == 39)) {
+            let q: i32 = ch(s, i);
+            i = i + 1;
+            c.*.va = i;
+            while (i < end && ch(s, i) != q) { i = i + 1; }
+            c.*.vb = i;
+            if (i < end) { i = i + 1; }
+        } else {
+            c.*.va = i;
+            while (i < end && !is_ws(ch(s, i))) { i = i + 1; }
+            c.*.vb = i;
+        }
+    }
+    c.*.has = 1;
+    return i;
+}
+
+// Find attribute `name` in [a, b): sets c.va / c.vb, returns whether present.
+fn attr(c: @borrows_mut *Sv, s: @borrows *u8, a: i32, b: i32, name: @borrows []u8) bool {
+    let i: i32 = a;
+    while (i < b) {
+        i = next_attr(c, s, i, b);
+        if (c.*.has == 0) { return false; }
+        if (eq(s, c.*.na, c.*.nb, name)) { return true; }
+    }
+    return false;
+}
+
+fn named_color(s: @borrows *u8, a: i32, b: i32) i32 {
+    if (eq(s, a, b, "black")) { return 0; }
+    if (eq(s, a, b, "white")) { return 16777215; }
+    if (eq(s, a, b, "red")) { return 16711680; }
+    if (eq(s, a, b, "green")) { return 32768; }
+    if (eq(s, a, b, "blue")) { return 255; }
+    if (eq(s, a, b, "yellow")) { return 16776960; }
+    if (eq(s, a, b, "orange")) { return 16753920; }
+    if (eq(s, a, b, "gray") || eq(s, a, b, "grey")) { return 8421504; }
+    if (eq(s, a, b, "silver")) { return 12632256; }
+    if (eq(s, a, b, "purple")) { return 8388736; }
+    if (eq(s, a, b, "pink")) { return 16761035; }
+    if (eq(s, a, b, "cyan") || eq(s, a, b, "aqua")) { return 65535; }
+    if (eq(s, a, b, "magenta") || eq(s, a, b, "fuchsia")) { return 16711935; }
+    if (eq(s, a, b, "brown")) { return 10824234; }
+    if (eq(s, a, b, "navy")) { return 128; }
+    if (eq(s, a, b, "teal")) { return 32896; }
+    if (eq(s, a, b, "lime")) { return 65280; }
+    if (eq(s, a, b, "maroon")) { return 8388608; }
+    if (eq(s, a, b, "gold")) { return 16766720; }
+    return 0 - 1;
+}
+
+// Parse a paint in s[a..b) into slot `o` of the style stack: kind, rgb and the
+// colour's own alpha folded into fill-opacity (multiplied). `depth` guards the
+// gradient lookup.
+fn set_paint(c: @borrows_mut *Sv, ar: @borrows_mut *f64, o: i32, s: @borrows *u8, a0: i32, b0: i32, depth: i32) void {
+    let a: i32 = a0;
+    let b: i32 = b0;
+    while (a < b && is_ws(ch(s, a))) { a = a + 1; }
+    while (b > a && is_ws(ch(s, b - 1))) { b = b - 1; }
+    if (b <= a) { return; }
+    let r: f64 = 0.0;
+    let g: f64 = 0.0;
+    let bl: f64 = 0.0;
+    let al: f64 = 1.0;
+    let kind: f64 = 1.0;
+    if (eq(s, a, b, "none") || eq(s, a, b, "transparent")) {
+        kind = 0.0;
+    } else if (eq(s, a, b, "currentColor") || eq(s, a, b, "currentcolor")) {
+        kind = 1.0;
+    } else if (ch(s, a) == 35) {
+        let n: i32 = b - a - 1;
+        let d: i32 = a + 1;
+        if (n == 3 || n == 4) {
+            r = (hexv(ch(s, d)) as f64) * 17.0 / 255.0;
+            g = (hexv(ch(s, d + 1)) as f64) * 17.0 / 255.0;
+            bl = (hexv(ch(s, d + 2)) as f64) * 17.0 / 255.0;
+            if (n == 4) { al = (hexv(ch(s, d + 3)) as f64) * 17.0 / 255.0; }
+        } else if (n == 6 || n == 8) {
+            r = ((hexv(ch(s, d)) * 16 + hexv(ch(s, d + 1))) as f64) / 255.0;
+            g = ((hexv(ch(s, d + 2)) * 16 + hexv(ch(s, d + 3))) as f64) / 255.0;
+            bl = ((hexv(ch(s, d + 4)) * 16 + hexv(ch(s, d + 5))) as f64) / 255.0;
+            if (n == 8) { al = ((hexv(ch(s, d + 6)) * 16 + hexv(ch(s, d + 7))) as f64) / 255.0; }
+        }
+    } else if (starts(s, a, b, "rgb")) {
+        let p: i32 = a;
+        while (p < b && ch(s, p) != 40) { p = p + 1; }
+        c.*.p = p + 1;
+        let v0: f64 = scan_num(c, s, b);
+        let pc: bool = c.*.p < b && ch(s, c.*.p) == 37;
+        if (pc) { c.*.p = c.*.p + 1; }
+        let v1: f64 = scan_num(c, s, b);
+        if (c.*.p < b && ch(s, c.*.p) == 37) { c.*.p = c.*.p + 1; }
+        let v2: f64 = scan_num(c, s, b);
+        if (c.*.p < b && ch(s, c.*.p) == 37) { c.*.p = c.*.p + 1; }
+        let k: f64 = 1.0 / 255.0;
+        if (pc) { k = 0.01; }
+        r = m.saturate(v0 * k); g = m.saturate(v1 * k); bl = m.saturate(v2 * k);
+        let v3: f64 = scan_num(c, s, b);
+        if (c.*.ok != 0) { al = m.saturate(v3); }
+    } else if (starts(s, a, b, "url(") && depth == 0) {
+        // A gradient paints as its first stop colour: find id="NAME", then the
+        // next stop-color after it.
+        let ns: i32 = a + 4;
+        while (ns < b && ch(s, ns) != 35) { ns = ns + 1; }
+        ns = ns + 1;
+        let ne: i32 = ns;
+        while (ne < b && ch(s, ne) != 41 && ch(s, ne) != 39 && ch(s, ne) != 34) { ne = ne + 1; }
+        let found: bool = false;
+        let at: i32 = 0;
+        while (!found && at >= 0) {
+            at = find_str(s, c.*.n, at, "id=");
+            if (at >= 0) {
+                let q: i32 = at + 3;
+                let same: bool = q + 2 + (ne - ns) < c.*.n && ne > ns;
+                let t: i32 = 0;
+                while (same && t < ne - ns) {
+                    if (ch(s, q + 1 + t) != ch(s, ns + t)) { same = false; }
+                    t = t + 1;
+                }
+                if (same && ch(s, q + 1 + (ne - ns)) == ch(s, q)) { found = true; }
+                at = at + 3;
+            }
+        }
+        if (found) {
+            let sp: i32 = find_str(s, c.*.n, at, "stop-color");
+            if (sp >= 0) {
+                let vs: i32 = sp + 10;
+                while (vs < c.*.n && (ch(s, vs) == 61 || ch(s, vs) == 58 || ch(s, vs) == 34 || ch(s, vs) == 39 || is_ws(ch(s, vs)))) { vs = vs + 1; }
+                let ve: i32 = vs;
+                while (ve < c.*.n && ch(s, ve) != 34 && ch(s, ve) != 39 && ch(s, ve) != 59 && ch(s, ve) != 62) { ve = ve + 1; }
+                set_paint(c, ar, o, s, vs, ve, 1);
+                return;
+            }
+        }
+    } else {
+        let nc: i32 = named_color(s, a, b);
+        if (nc >= 0) {
+            r = ((nc >> 16) & 255) as f64 / 255.0;
+            g = ((nc >> 8) & 255) as f64 / 255.0;
+            bl = (nc & 255) as f64 / 255.0;
+        }
+    }
+    ar[o + L_KIND()] = kind;
+    ar[o + L_R()] = r;
+    ar[o + L_R() + 1] = g;
+    ar[o + L_R() + 2] = bl;
+    if (depth == 0) { ar[o + L_FO()] = ar[o + L_FO()] * al; }
+}
+
+fn matmul(ar: @borrows_mut *f64, o: i32, ta: f64, tb: f64, tc: f64, td: f64, te: f64, tf: f64) void {
+    let a: f64 = ar[o];
+    let b: f64 = ar[o + 1];
+    let c: f64 = ar[o + 2];
+    let d: f64 = ar[o + 3];
+    let e: f64 = ar[o + 4];
+    let f: f64 = ar[o + 5];
+    ar[o] = a * ta + c * tb;
+    ar[o + 1] = b * ta + d * tb;
+    ar[o + 2] = a * tc + c * td;
+    ar[o + 3] = b * tc + d * td;
+    ar[o + 4] = a * te + c * tf + e;
+    ar[o + 5] = b * te + d * tf + f;
+}
+
+// transform="..." applied to slot `o`.
+fn set_transform(c: @borrows_mut *Sv, ar: @borrows_mut *f64, o: i32, s: @borrows *u8, a: i32, b: i32) void {
+    let i: i32 = a;
+    while (i < b) {
+        while (i < b && (is_ws(ch(s, i)) || ch(s, i) == 44)) { i = i + 1; }
+        let ns: i32 = i;
+        while (i < b && ch(s, i) != 40 && !is_ws(ch(s, i))) { i = i + 1; }
+        let ne: i32 = i;
+        while (i < b && ch(s, i) != 40) { i = i + 1; }
+        if (i >= b) { return; }
+        let ps: i32 = i + 1;
+        let pe: i32 = ps;
+        while (pe < b && ch(s, pe) != 41) { pe = pe + 1; }
+        c.*.p = ps;
+        let v0: f64 = scan_num(c, s, pe);
+        let n0: i32 = c.*.ok;
+        let v1: f64 = scan_num(c, s, pe);
+        let n1: i32 = c.*.ok;
+        let v2: f64 = scan_num(c, s, pe);
+        let n2: i32 = c.*.ok;
+        let v3: f64 = scan_num(c, s, pe);
+        let v4: f64 = scan_num(c, s, pe);
+        let v5: f64 = scan_num(c, s, pe);
+        let n5: i32 = c.*.ok;
+        if (eq(s, ns, ne, "matrix") && n5 != 0) {
+            matmul(ar, o, v0, v1, v2, v3, v4, v5);
+        } else if (eq(s, ns, ne, "translate") && n0 != 0) {
+            let ty: f64 = 0.0;
+            if (n1 != 0) { ty = v1; }
+            matmul(ar, o, 1.0, 0.0, 0.0, 1.0, v0, ty);
+        } else if (eq(s, ns, ne, "scale") && n0 != 0) {
+            let sy: f64 = v0;
+            if (n1 != 0) { sy = v1; }
+            matmul(ar, o, v0, 0.0, 0.0, sy, 0.0, 0.0);
+        } else if (eq(s, ns, ne, "rotate") && n0 != 0) {
+            let r: f64 = v0 * 0.017453292519943295;
+            let cs: f64 = m.cos_d(r);
+            let sn: f64 = m.sin_d(r);
+            if (n2 != 0) {
+                matmul(ar, o, 1.0, 0.0, 0.0, 1.0, v1, v2);
+                matmul(ar, o, cs, sn, 0.0 - sn, cs, 0.0, 0.0);
+                matmul(ar, o, 1.0, 0.0, 0.0, 1.0, 0.0 - v1, 0.0 - v2);
+            } else {
+                matmul(ar, o, cs, sn, 0.0 - sn, cs, 0.0, 0.0);
+            }
+        } else if (eq(s, ns, ne, "skewX") && n0 != 0) {
+            matmul(ar, o, 1.0, 0.0, m.sin_d(v0 * 0.017453292519943295) / m.cos_d(v0 * 0.017453292519943295), 1.0, 0.0, 0.0);
+        } else if (eq(s, ns, ne, "skewY") && n0 != 0) {
+            matmul(ar, o, 1.0, m.sin_d(v0 * 0.017453292519943295) / m.cos_d(v0 * 0.017453292519943295), 0.0, 1.0, 0.0, 0.0);
+        }
+        i = pe + 1;
+    }
+}
+
+// One presentation property (an attribute or a style declaration).
+fn apply_prop(c: @borrows_mut *Sv, ar: @borrows_mut *f64, o: i32, s: @borrows *u8,
+              na: i32, nb: i32, va: i32, vb: i32) void {
+    if (eq(s, na, nb, "fill")) {
+        set_paint(c, ar, o, s, va, vb, 0);
+    } else if (eq(s, na, nb, "fill-opacity")) {
+        ar[o + L_FO()] = ar[o + L_FO()] * m.saturate(num_of(c, s, va, vb, 1.0));
+    } else if (eq(s, na, nb, "opacity")) {
+        ar[o + L_OP()] = ar[o + L_OP()] * m.saturate(num_of(c, s, va, vb, 1.0));
+    } else if (eq(s, na, nb, "fill-rule")) {
+        if (eq(s, va, vb, "evenodd")) { ar[o + L_RULE()] = 1.0; } else { ar[o + L_RULE()] = 0.0; }
+    } else if (eq(s, na, nb, "display")) {
+        if (eq(s, va, vb, "none")) { ar[o + L_HID()] = 1.0; }
+    } else if (eq(s, na, nb, "visibility")) {
+        if (eq(s, va, vb, "hidden")) { ar[o + L_HID()] = 1.0; }
+    } else if (eq(s, na, nb, "transform")) {
+        set_transform(c, ar, o, s, va, vb);
+    }
+}
+
+// All attributes of the tag [a, b) onto slot `o`; `style="..."` last.
+fn apply_attrs(c: @borrows_mut *Sv, ar: @borrows_mut *f64, o: i32, s: @borrows *u8, a: i32, b: i32) void {
+    let i: i32 = a;
+    let sa: i32 = 0 - 1;
+    let sb: i32 = 0 - 1;
+    while (i < b) {
+        i = next_attr(c, s, i, b);
+        if (c.*.has == 0) { break; }
+        if (eq(s, c.*.na, c.*.nb, "style")) {
+            sa = c.*.va;
+            sb = c.*.vb;
+        } else {
+            apply_prop(c, ar, o, s, c.*.na, c.*.nb, c.*.va, c.*.vb);
+        }
+    }
+    if (sa >= 0) {
+        // style="prop:value;prop:value"
+        let k: i32 = sa;
+        while (k < sb) {
+            while (k < sb && (is_ws(ch(s, k)) || ch(s, k) == 59)) { k = k + 1; }
+            let ps: i32 = k;
+            while (k < sb && ch(s, k) != 58 && ch(s, k) != 59) { k = k + 1; }
+            let pe: i32 = k;
+            while (pe > ps && is_ws(ch(s, pe - 1))) { pe = pe - 1; }
+            if (k < sb && ch(s, k) == 58) {
+                k = k + 1;
+                while (k < sb && is_ws(ch(s, k))) { k = k + 1; }
+                let vs: i32 = k;
+                while (k < sb && ch(s, k) != 59) { k = k + 1; }
+                apply_prop(c, ar, o, s, ps, pe, vs, k);
+            }
+        }
+    }
+}
+
+// ── filling ────────────────────────────────────────────────────────────────
+
+// Signed-area accumulation of one edge (render/text.zag acc_line): the exact
+// coverage of every pixel it crosses, left in the running-sum grid.
+fn acc_line(a: @borrows_mut *f64, base: i32, stride: i32, h: i32, ax: f64, ay: f64, bx: f64, by: f64) void {
+    if (ay == by) { return; }
+    let dir: f64 = 1.0;
+    let x0p: f64 = ax;
+    let y0p: f64 = ay;
+    let x1p: f64 = bx;
+    let y1p: f64 = by;
+    if (ay > by) {
+        dir = 0.0 - 1.0;
+        x0p = bx; y0p = by; x1p = ax; y1p = ay;
+    }
+    let dxdy: f64 = (x1p - x0p) / (y1p - y0p);
+    let x: f64 = x0p;
+    let ys: i32 = 0;
+    if (y0p < 0.0) { x = x - y0p * dxdy; } else { ys = y0p as i32; }
+    let ye: i32 = m.ceil_d(y1p) as i32;
+    if (ye > h) { ye = h; }
+    let wmax: f64 = (stride - 3) as f64;
+    let y: i32 = ys;
+    while (y < ye) {
+        let fy: f64 = y as f64;
+        let top: f64 = m.max_d(fy, y0p);
+        let bot: f64 = m.min_d(fy + 1.0, y1p);
+        let dy: f64 = bot - top;
+        let xn: f64 = x + dxdy * dy;
+        let d: f64 = dy * dir;
+        let xa: f64 = m.clamp_d(m.min_d(x, xn), 0.0, wmax);
+        let xb: f64 = m.clamp_d(m.max_d(x, xn), 0.0, wmax);
+        let ls: i32 = base + y * stride;
+        let x0i: i32 = xa as i32;
+        let x0f: f64 = xa - (x0i as f64);
+        let x1i: i32 = m.ceil_d(xb) as i32;
+        if (x1i <= x0i + 1) {
+            let xmf: f64 = 0.5 * (xa + xb) - (x0i as f64);
+            a[ls + x0i] = a[ls + x0i] + d - d * xmf;
+            a[ls + x0i + 1] = a[ls + x0i + 1] + d * xmf;
+        } else {
+            let sv: f64 = 1.0 / (xb - xa);
+            let a0: f64 = 0.5 * sv * (1.0 - x0f) * (1.0 - x0f);
+            let x1f: f64 = xb - (x1i as f64) + 1.0;
+            let am: f64 = 0.5 * sv * x1f * x1f;
+            a[ls + x0i] = a[ls + x0i] + d * a0;
+            if (x1i == x0i + 2) {
+                a[ls + x0i + 1] = a[ls + x0i + 1] + d * (1.0 - a0 - am);
+            } else {
+                let a1: f64 = sv * (1.5 - x0f);
+                a[ls + x0i + 1] = a[ls + x0i + 1] + d * (a1 - a0);
+                let xi: i32 = x0i + 2;
+                while (xi < x1i - 1) {
+                    a[ls + xi] = a[ls + xi] + d * sv;
+                    xi = xi + 1;
+                }
+                let a2: f64 = a1 + ((x1i - x0i - 3) as f64) * sv;
+                a[ls + x1i - 1] = a[ls + x1i - 1] + d * (1.0 - a2 - am);
+            }
+            a[ls + x1i] = a[ls + x1i] + d * am;
+        }
+        x = xn;
+        y = y + 1;
+    }
+}
+
+// Rasterise the edges collected for the current shape with style slot `o`.
+fn fill_shape(c: @borrows_mut *Sv, ar: @borrows_mut *f64, o: i32) void {
+    if (c.*.ne == 0 || ar[o + L_KIND()] < 0.5 || ar[o + L_HID()] > 0.5) { return; }
+    let alpha: f64 = ar[o + L_FO()] * ar[o + L_OP()];
+    if (alpha <= 0.0) { return; }
+    let x0: i32 = m.clamp_d(m.floor_d(c.*.mnx), 0.0, c.*.w as f64) as i32;
+    let y0: i32 = m.clamp_d(m.floor_d(c.*.mny), 0.0, c.*.h as f64) as i32;
+    let x1: i32 = m.clamp_d(m.ceil_d(c.*.mxx), 0.0, c.*.w as f64) as i32;
+    let y1: i32 = m.clamp_d(m.ceil_d(c.*.mxy), 0.0, c.*.h as f64) as i32;
+    if (x1 <= x0 || y1 <= y0) { return; }
+    let bw: i32 = x1 - x0;
+    let bh: i32 = y1 - y0;
+    let stride: i32 = bw + 3;
+    let cov: i32 = ACC_OFF() + c.*.w * c.*.h * 4;
+    let z: i32 = 0;
+    while (z < stride * bh) { ar[cov + z] = 0.0; z = z + 1; }
+    let e: i32 = 0;
+    while (e < c.*.ne) {
+        let eo: i32 = ED_OFF() + e * 4;
+        acc_line(ar, cov, stride, bh, ar[eo] - (x0 as f64), ar[eo + 1] - (y0 as f64),
+                 ar[eo + 2] - (x0 as f64), ar[eo + 3] - (y0 as f64));
+        e = e + 1;
+    }
+    let r: f64 = ar[o + L_R()];
+    let g: f64 = ar[o + L_R() + 1];
+    let bl: f64 = ar[o + L_R() + 2];
+    let evenodd: bool = ar[o + L_RULE()] > 0.5;
+    let yy: i32 = 0;
+    while (yy < bh) {
+        let run: f64 = 0.0;
+        let xx: i32 = 0;
+        while (xx < bw) {
+            run = run + ar[cov + yy * stride + xx];
+            let k: f64 = m.abs_d(run);
+            if (evenodd) {
+                k = k - 2.0 * m.floor_d(k * 0.5);
+                if (k > 1.0) { k = 2.0 - k; }
+            } else if (k > 1.0) {
+                k = 1.0;
+            }
+            if (k > 0.002) {
+                let a: f64 = k * alpha;
+                let d: i32 = ACC_OFF() + ((y0 + yy) * c.*.w + (x0 + xx)) * 4;
+                let ia: f64 = 1.0 - a;
+                ar[d] = r * a + ar[d] * ia;
+                ar[d + 1] = g * a + ar[d + 1] * ia;
+                ar[d + 2] = bl * a + ar[d + 2] * ia;
+                ar[d + 3] = a + ar[d + 3] * ia;
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+// ── elements ───────────────────────────────────────────────────────────────
+
+fn begin_shape(c: @borrows_mut *Sv, ar: @borrows *f64, o: i32) void {
+    c.*.ne = 0;
+    c.*.mnx = 1000000000.0; c.*.mny = 1000000000.0;
+    c.*.mxx = 0.0 - 1000000000.0; c.*.mxy = 0.0 - 1000000000.0;
+    c.*.ma = ar[o]; c.*.mb = ar[o + 1]; c.*.mc = ar[o + 2];
+    c.*.md = ar[o + 3]; c.*.me = ar[o + 4]; c.*.mf = ar[o + 5];
+    c.*.px = 0.0; c.*.py = 0.0; c.*.sx = 0.0; c.*.sy = 0.0; c.*.open = 0; c.*.lastc = 0;
+}
+
+fn ellipse_path(c: @borrows_mut *Sv, ar: @borrows_mut *f64, cx: f64, cy: f64, rx: f64, ry: f64) void {
+    if (rx <= 0.0 || ry <= 0.0) { return; }
+    move_abs(c, ar, cx + rx, cy);
+    arc_abs(c, ar, rx, ry, 0.0, 1, 1, cx - rx, cy);
+    arc_abs(c, ar, rx, ry, 0.0, 1, 1, cx + rx, cy);
+    close_sub(c, ar);
+}
+
+fn rect_path(c: @borrows_mut *Sv, ar: @borrows_mut *f64, x: f64, y: f64, w: f64, h: f64, rx0: f64, ry0: f64) void {
+    if (w <= 0.0 || h <= 0.0) { return; }
+    let rx: f64 = m.min_d(rx0, w * 0.5);
+    let ry: f64 = m.min_d(ry0, h * 0.5);
+    if (rx <= 0.0 || ry <= 0.0) {
+        move_abs(c, ar, x, y);
+        line_abs(c, ar, x + w, y);
+        line_abs(c, ar, x + w, y + h);
+        line_abs(c, ar, x, y + h);
+        close_sub(c, ar);
+        return;
+    }
+    move_abs(c, ar, x + rx, y);
+    line_abs(c, ar, x + w - rx, y);
+    arc_abs(c, ar, rx, ry, 0.0, 0, 1, x + w, y + ry);
+    line_abs(c, ar, x + w, y + h - ry);
+    arc_abs(c, ar, rx, ry, 0.0, 0, 1, x + w - rx, y + h);
+    line_abs(c, ar, x + rx, y + h);
+    arc_abs(c, ar, rx, ry, 0.0, 0, 1, x, y + h - ry);
+    line_abs(c, ar, x, y + ry);
+    arc_abs(c, ar, rx, ry, 0.0, 0, 1, x + rx, y);
+    close_sub(c, ar);
+}
+
+fn points_path(c: @borrows_mut *Sv, ar: @borrows_mut *f64, s: @borrows *u8, a: i32, b: i32, closed: bool) void {
+    c.*.p = a;
+    let first: bool = true;
+    let go: bool = true;
+    while (go) {
+        let x: f64 = scan_num(c, s, b);
+        if (c.*.ok == 0) { break; }
+        let y: f64 = scan_num(c, s, b);
+        if (c.*.ok == 0) { break; }
+        if (first) { move_abs(c, ar, x, y); first = false; } else { line_abs(c, ar, x, y); }
+    }
+    if (closed) { close_sub(c, ar); } else { c.*.open = 0; }
+}
+
+// Draw the shape element named [na, nb) whose attributes are [a, b).
+fn shape(c: @borrows_mut *Sv, ar: @borrows_mut *f64, o: i32, s: @borrows *u8,
+         na: i32, nb: i32, a: i32, b: i32) void {
+    begin_shape(c, ar, o);
+    if (eq(s, na, nb, "path")) {
+        if (attr(c, s, a, b, "d")) { path_d(c, ar, s, c.*.va, c.*.vb); }
+    } else if (eq(s, na, nb, "circle")) {
+        let cx: f64 = 0.0;
+        let cy: f64 = 0.0;
+        let r: f64 = 0.0;
+        if (attr(c, s, a, b, "cx")) { cx = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "cy")) { cy = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "r")) { r = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        ellipse_path(c, ar, cx, cy, r, r);
+    } else if (eq(s, na, nb, "ellipse")) {
+        let cx: f64 = 0.0;
+        let cy: f64 = 0.0;
+        let rx: f64 = 0.0;
+        let ry: f64 = 0.0;
+        if (attr(c, s, a, b, "cx")) { cx = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "cy")) { cy = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "rx")) { rx = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "ry")) { ry = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        ellipse_path(c, ar, cx, cy, rx, ry);
+    } else if (eq(s, na, nb, "rect")) {
+        let x: f64 = 0.0;
+        let y: f64 = 0.0;
+        let w: f64 = 0.0;
+        let h: f64 = 0.0;
+        let rx: f64 = 0.0 - 1.0;
+        let ry: f64 = 0.0 - 1.0;
+        if (attr(c, s, a, b, "x")) { x = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "y")) { y = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "width")) { w = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "height")) { h = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "rx")) { rx = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, a, b, "ry")) { ry = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (rx < 0.0 && ry < 0.0) { rx = 0.0; ry = 0.0; }
+        if (rx < 0.0) { rx = ry; }
+        if (ry < 0.0) { ry = rx; }
+        rect_path(c, ar, x, y, w, h, rx, ry);
+    } else if (eq(s, na, nb, "polygon") || eq(s, na, nb, "polyline")) {
+        if (attr(c, s, a, b, "points")) {
+            points_path(c, ar, s, c.*.va, c.*.vb, true);
+        }
+    }
+    fill_shape(c, ar, o);
+}
+
+fn is_shape(s: @borrows *u8, a: i32, b: i32) bool {
+    return eq(s, a, b, "path") || eq(s, a, b, "circle") || eq(s, a, b, "ellipse") || eq(s, a, b, "rect") ||
+           eq(s, a, b, "polygon") || eq(s, a, b, "polyline");
+}
+
+fn is_group(s: @borrows *u8, a: i32, b: i32) bool {
+    return eq(s, a, b, "g") || eq(s, a, b, "a") || eq(s, a, b, "switch") || eq(s, a, b, "svg");
+}
+
+fn copy_slot(ar: @borrows_mut *f64, from: i32, to: i32) void {
+    let k: i32 = 0;
+    while (k < SLOT()) { ar[to + k] = ar[from + k]; k = k + 1; }
+}
+
+// The document: the root's size, then every element in order.
+// Returns an error code (0 = ok) and sets c.w / c.h.
+fn read_root(c: @borrows_mut *Sv, s: @borrows *u8, size_px: i32) i32 {
+    let a: i32 = find_str(s, c.*.n, 0, "<svg");
+    if (a < 0) { return E_ROOT(); }
+    let e: i32 = a;
+    let q: i32 = 0;
+    while (e < c.*.n && (ch(s, e) != 62 || q != 0)) {
+        let k: i32 = ch(s, e);
+        if (q == 0 && (k == 34 || k == 39)) { q = k; } else if (q != 0 && k == q) { q = 0; }
+        e = e + 1;
+    }
+    let ta: i32 = a + 4;
+    let vw: f64 = 0.0;
+    let vh: f64 = 0.0;
+    c.*.vbx = 0.0; c.*.vby = 0.0;
+    if (attr(c, s, ta, e, "viewBox")) {
+        c.*.p = c.*.va;
+        let end: i32 = c.*.vb;
+        c.*.vbx = scan_num(c, s, end);
+        c.*.vby = scan_num(c, s, end);
+        vw = scan_num(c, s, end);
+        vh = scan_num(c, s, end);
+        if (c.*.ok == 0) { return E_VIEWBOX(); }
+    } else {
+        if (attr(c, s, ta, e, "width")) { vw = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+        if (attr(c, s, ta, e, "height")) { vh = num_of(c, s, c.*.va, c.*.vb, 0.0); }
+    }
+    if (vw <= 0.0 || vh <= 0.0) { return E_VIEWBOX(); }
+    c.*.vbw = vw;
+    c.*.vbh = vh;
+    let sz: i32 = size_px;
+    if (sz < 1) { return E_SIZE(); }
+    if (sz > MAXPX()) { sz = MAXPX(); }
+    let k: f64 = (sz as f64) / m.max_d(vw, vh);
+    c.*.w = m.floor_d(vw * k + 0.5) as i32;
+    c.*.h = m.floor_d(vh * k + 0.5) as i32;
+    if (c.*.w < 1) { c.*.w = 1; }
+    if (c.*.h < 1) { c.*.h = 1; }
+    return E_NONE();
+}
+
+fn walk(c: @borrows_mut *Sv, ar: @borrows_mut *f64, s: @borrows *u8) void {
+    let n: i32 = c.*.n;
+    let sx: f64 = (c.*.w as f64) / c.*.vbw;
+    let sy: f64 = (c.*.h as f64) / c.*.vbh;
+    // Root slot: the viewBox transform, black opaque fill.
+    ar[0] = sx; ar[1] = 0.0; ar[2] = 0.0; ar[3] = sy;
+    ar[4] = 0.0 - c.*.vbx * sx; ar[5] = 0.0 - c.*.vby * sy;
+    ar[L_KIND()] = 1.0;
+    ar[L_R()] = 0.0; ar[L_R() + 1] = 0.0; ar[L_R() + 2] = 0.0;
+    ar[L_FO()] = 1.0; ar[L_OP()] = 1.0; ar[L_RULE()] = 0.0; ar[L_HID()] = 0.0;
+    let depth: i32 = 0;
+    let skip: i32 = 0;
+    let saw_root: bool = false;
+    let i: i32 = find_str(s, n, 0, "<svg");
+    if (i < 0) { return; }
+    while (i < n) {
+        // Next '<'.
+        while (i < n && ch(s, i) != 60) { i = i + 1; }
+        if (i >= n - 1) { break; }
+        let nx: i32 = ch(s, i + 1);
+        if (nx == 33) {
+            if (starts(s, i, n, "<!--")) {
+                let e: i32 = find_str(s, n, i + 4, "-->");
+                if (e < 0) { break; }
+                i = e + 3;
+            } else {
+                let e: i32 = find_str(s, n, i, ">");
+                if (e < 0) { break; }
+                i = e + 1;
+            }
+        } else if (nx == 63) {
+            let e: i32 = find_str(s, n, i, "?>");
+            if (e < 0) { break; }
+            i = e + 2;
+        } else {
+            // Tag end, honouring quotes.
+            let e: i32 = i + 1;
+            let q: i32 = 0;
+            while (e < n && (ch(s, e) != 62 || q != 0)) {
+                let k: i32 = ch(s, e);
+                if (q == 0 && (k == 34 || k == 39)) { q = k; } else if (q != 0 && k == q) { q = 0; }
+                e = e + 1;
+            }
+            let self_close: bool = e > i + 1 && ch(s, e - 1) == 47;
+            if (nx == 47) {
+                if (skip > 0) { skip = skip - 1; } else if (depth > 0) { depth = depth - 1; }
+            } else {
+                let na: i32 = i + 1;
+                let nb: i32 = na;
+                while (nb < e && !is_ws(ch(s, nb)) && ch(s, nb) != 47) { nb = nb + 1; }
+                if (skip > 0) {
+                    if (!self_close) { skip = skip + 1; }
+                } else if (eq(s, na, nb, "svg") && !saw_root) {
+                    saw_root = true;
+                    // The root: its own presentation attributes (fill, opacity...).
+                    // The viewBox transform is already in slot 0; skip width/height.
+                    let o0: i32 = 0;
+                    apply_attrs(c, ar, o0, s, nb, e);
+                    // transform on the root would double-apply the viewBox; ignored.
+                    ar[0] = sx; ar[1] = 0.0; ar[2] = 0.0; ar[3] = sy;
+                    ar[4] = 0.0 - c.*.vbx * sx; ar[5] = 0.0 - c.*.vby * sy;
+                    if (!self_close) { depth = depth + 0; }
+                } else if (is_group(s, na, nb)) {
+                    if (depth + 1 < DEPTH() - 2) {
+                        let from: i32 = depth * SLOT();
+                        let to: i32 = (depth + 1) * SLOT();
+                        copy_slot(ar, from, to);
+                        apply_attrs(c, ar, to, s, nb, e);
+                        if (!self_close) { depth = depth + 1; }
+                    }
+                } else if (is_shape(s, na, nb)) {
+                    let from: i32 = depth * SLOT();
+                    let to: i32 = (depth + 1) * SLOT();
+                    copy_slot(ar, from, to);
+                    apply_attrs(c, ar, to, s, nb, e);
+                    shape(c, ar, to, s, na, nb, nb, e);
+                } else if (!self_close) {
+                    skip = 1;
+                }
+            }
+            i = e + 1;
+        }
+    }
+}
+
+// Rasterise the SVG in `bytes[0..n)` so its longer side is `size_px`. Returns
+// straight-alpha RGBA8 (`w * h * 4` bytes) or an 8-byte placeholder on failure;
+// `info` (3 lanes) gets width, height and the error code. Always free the result.
+pub fn render(bytes: @borrows *u8, n: i32, size_px: i32, info: @borrows_mut *i64) i64 {
+    let c: Sv = Sv{
+        .n = n, .w = 0, .h = 0, .p = 0, .ok = 0, .has = 0, .na = 0, .nb = 0, .va = 0, .vb = 0, .ne = 0,
+        .ma = 1.0, .mb = 0.0, .mc = 0.0, .md = 1.0, .me = 0.0, .mf = 0.0,
+        .px = 0.0, .py = 0.0, .sx = 0.0, .sy = 0.0, .lcx = 0.0, .lcy = 0.0, .lastc = 0, .open = 0,
+        .mnx = 0.0, .mny = 0.0, .mxx = 0.0, .mxy = 0.0,
+        .vbx = 0.0, .vby = 0.0, .vbw = 1.0, .vbh = 1.0,
+    };
+    info[0] = 0;
+    info[1] = 0;
+    info[3] = 0;
+    info[4] = 0;
+    let err: i32 = E_NONE();
+    if (n < 8) { err = E_EMPTY(); } else { err = read_root(&c, bytes, size_px); }
+    let words: i32 = 16;
+    let pxn: i32 = 8;
+    if (err == 0) {
+        words = arena_words(c.w, c.h);
+        pxn = c.w * c.h * 4 + 8;
+    }
+    let ar: *f64 = _zag_malloc(al.words(words)) as *f64;
+    let px: *u8 = _zag_malloc(al.round8(pxn)) as *u8;
+    if (err == 0) {
+        let z: i32 = 0;
+        while (z < ACC_OFF() + c.w * c.h * 4) { ar[z] = 0.0; z = z + 1; }
+        walk(&c, ar, bytes);
+        let k: i32 = 0;
+        while (k < c.w * c.h) {
+            let o: i32 = ACC_OFF() + k * 4;
+            let a: f64 = ar[o + 3];
+            if (a <= 0.0005) {
+                px[k * 4] = 0; px[k * 4 + 1] = 0; px[k * 4 + 2] = 0; px[k * 4 + 3] = 0;
+            } else {
+                if (a > 1.0) { a = 1.0; }
+                let cr: f64 = ar[o] / a;
+                let cg: f64 = ar[o + 1] / a;
+                let cb: f64 = ar[o + 2] / a;
+                px[k * 4] = ((m.saturate(cr) * 255.0 + 0.5) as i32) as u8;
+                px[k * 4 + 1] = ((m.saturate(cg) * 255.0 + 0.5) as i32) as u8;
+                px[k * 4 + 2] = ((m.saturate(cb) * 255.0 + 0.5) as i32) as u8;
+                px[k * 4 + 3] = ((a * 255.0 + 0.5) as i32) as u8;
+            }
+            k = k + 1;
+        }
+        info[0] = c.w as i64;
+        info[1] = c.h as i64;
+        info[3] = (c.vbw * 1000.0) as i64;
+        info[4] = (c.vbh * 1000.0) as i64;
+    }
+    info[2] = err as i64;
+    _zag_free(ar as *i8);
+    return px as i64;
+}

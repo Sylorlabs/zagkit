@@ -39,5 +39,6 @@ if __name__ == "__main__":
                 ("render/metal/encode.metal", "encode_msl"),
                 ("render/metal/compose.metal", "compose_msl"),
                 ("render/metal/png.metal", "png_msl"),
-                ("render/metal/present.metal", "present_msl")],
+                ("render/metal/present.metal", "present_msl"),
+                ("render/metal/image.metal", "image_msl")],
                "render/metal/shader_src.zag")

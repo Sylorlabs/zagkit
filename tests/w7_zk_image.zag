@@ -1,0 +1,575 @@
+// tests/w7_zk_image.zag — zk images: decode, fit, resample, and the CPU raster
+// against the recorded GPU command.
+//
+//   1. render/image.zag: sRGB decode, premultiplied-linear filtering, fit
+//      geometry (cover / contain / fill) on synthetic pixels.
+//   2. zk/image.zag: PNG (RGBA, RGB, palette, gray) and SVG decoded from the
+//      repo's fixtures through the path lookup, the round trip back to the
+//      source bytes, the cache (hit, miss, eviction, missing file).
+//   3. The CPU raster's geometry: radius clip, letterbox, cover crop.
+//   4. One scene drawn on the CPU and recorded for the GPU, compared per pixel.
+//
+// No zk.zag import: this runs against the renderer and zk/image.zag only.
+// Writes out/review/zkimg/{cpu,gpu}.png and zoomed crops (the runner makes the
+// folder).
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../core/alloc.zag") as al
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/cmds.zag") as cmds
+@import("../render/gpu.zag") as gp
+@import("../render/png.zag") as png
+@import("../render/image.zag") as ri
+@import("../zk/image.zag") as zi
+
+extern fn _zag_read_file(path: @borrows []u8) []u8 @io @alloc;
+extern fn _zag_str_concat(a: @borrows []u8, b: @borrows []u8) []u8 @alloc;
+
+fn near(a: f64, b: f64, tol: f64) bool {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d <= tol;
+}
+
+fn say(label: @borrows []u8, v: f64) void {
+    let t: []u8 = _zag_i64_to_str((v * 10000.0) as i64);
+    _zag_print(label);
+    _zag_print("=");
+    _zag_print(t);
+    _zag_println("e-4");
+    _zag_str_free(t);
+}
+
+fn fail(fails: @borrows_mut *i32, what: @borrows []u8) void {
+    fails.* = fails.* + 1;
+    _zag_print("  FAIL: ");
+    _zag_println(what);
+}
+
+// Textures made by the tests live in a small table, like the cache's.
+fn rel_slot(tab: @borrows_mut *i64, i: i32) void {
+    let p: *i8 = tab[i] as *i8;
+    _zag_free(p);
+    tab[i] = 0;
+}
+
+// ── 1. render/image.zag on synthetic pixels ───────────────────────────────
+
+fn rgba_buf(n: i32) *u8 {
+    let b: *u8 = _zag_malloc(al.round8(n * 4)) as *u8;
+    let i: i32 = 0;
+    while (i < n * 4) { b[i] = 0; i = i + 1; }
+    return b;
+}
+
+fn set_px(b: @borrows_mut *u8, i: i32, r: i32, g: i32, bl: i32, a: i32) void {
+    b[i * 4] = r as u8; b[i * 4 + 1] = g as u8; b[i * 4 + 2] = bl as u8; b[i * 4 + 3] = a as u8;
+}
+
+// texel `t`, lane `l` of texture `px` is `want` within `tol`.
+fn expect(fails: @borrows_mut *i32, px: @borrows *u8, t: i32, l: i32, want: f64, tol: f64,
+          what: @borrows []u8) void {
+    let v: f64 = ri.texel(px, t, l);
+    if (!near(v, want, tol)) {
+        fail(fails, what);
+        say("    got", v);
+    }
+}
+
+fn expect_f(fails: @borrows_mut *i32, p: @borrows *f64, i: i32, want: f64, tol: f64, what: @borrows []u8) void {
+    let v: f64 = p[i];
+    if (!near(v, want, tol)) { fail(fails, what); say("    got", v); }
+}
+
+fn test_resample(fails: @borrows_mut *i32) void {
+    let tx: *i64 = _zag_malloc(al.words(10)) as *i64;
+    let lut: *f64 = ri.lut_new();
+    expect_f(fails, lut, 0, 0.0, 0.0000001, "lut[0]");
+    expect_f(fails, lut, 255, 1.0, 0.00001, "lut[255]");
+    expect_f(fails, lut, 128, 0.2158605, 0.0002, "lut[128] is the sRGB EOTF");
+    expect_f(fails, lut, 10, 10.0 / 255.0 / 12.92, 0.000001, "the lut toe is linear");
+    _zag_free(lut as *i8);
+
+    // 2x1 red | blue, stretched to 4x2.
+    let s1: *u8 = rgba_buf(2);
+    set_px(s1, 0, 255, 0, 0, 255);
+    set_px(s1, 1, 0, 0, 255, 255);
+    tx[1] = ri.resample(s1, 2, 1, 4, 2, 0.0, 0.0, 4.0, 2.0);
+    expect(fails, tx[1] as *u8, 0, 0, 1.0, 0.0001, "fill: left is red");
+    expect(fails, tx[1] as *u8, 0, 3, 1.0, 0.0001, "fill: left is opaque");
+    expect(fails, tx[1] as *u8, 7, 2, 1.0, 0.0001, "fill: right is blue");
+    expect(fails, tx[1] as *u8, 7, 0, 0.0, 0.0001, "fill: right has no red");
+    // Bilinear: pixel 1 sits 3/4 of the way between source centres 0 and 1... (0.75 red).
+    expect(fails, tx[1] as *u8, 1, 0, 0.75, 0.0001, "fill: bilinear blend of the neighbours (red)");
+    expect(fails, tx[1] as *u8, 1, 2, 0.25, 0.0001, "fill: bilinear blend of the neighbours (blue)");
+    rel_slot(tx, 1);
+
+    // Contain: a 4x2 content rectangle at y = 1 in a 4x4 box.
+    tx[2] = ri.resample(s1, 2, 1, 4, 4, 0.0, 1.0, 4.0, 2.0);
+    expect(fails, tx[2] as *u8, 0, 3, 0.0, 0.0001, "contain: the top margin is transparent");
+    expect(fails, tx[2] as *u8, 12, 3, 0.0, 0.0001, "contain: the bottom margin is transparent");
+    expect(fails, tx[2] as *u8, 4, 3, 1.0, 0.0001, "contain: the content is opaque");
+    expect(fails, tx[2] as *u8, 11, 3, 1.0, 0.0001, "contain: the content is opaque (second row)");
+    rel_slot(tx, 2);
+    // A content edge between pixels is antialiased: content [0.5, 3.5) of 4.
+    tx[3] = ri.resample(s1, 2, 1, 4, 1, 0.5, 0.0, 3.0, 1.0);
+    expect(fails, tx[3] as *u8, 0, 3, 0.5, 0.0001, "a fractional content edge covers half a pixel (left)");
+    expect(fails, tx[3] as *u8, 3, 3, 0.5, 0.0001, "a fractional content edge covers half a pixel (right)");
+    expect(fails, tx[3] as *u8, 1, 3, 1.0, 0.0001, "inside the edge the pixel is whole");
+    rel_slot(tx, 3);
+    // Cover: the content overhangs the box on the left.
+    tx[4] = ri.resample(s1, 2, 1, 2, 1, 0.0 - 1.0, 0.0, 4.0, 1.0);
+    expect(fails, tx[4] as *u8, 0, 3, 1.0, 0.0001, "cover: opaque");
+    rel_slot(tx, 4);
+
+    // Premultiplied: 50% white has alpha 0.502 and r = lin(1) * a.
+    let s2: *u8 = rgba_buf(1);
+    set_px(s2, 0, 255, 255, 255, 128);
+    tx[5] = ri.resample(s2, 1, 1, 1, 1, 0.0, 0.0, 1.0, 1.0);
+    expect(fails, tx[5] as *u8, 0, 3, 128.0 / 255.0, 0.0001, "premultiplied alpha");
+    expect(fails, tx[5] as *u8, 0, 0, 128.0 / 255.0, 0.0001, "premultiplied colour");
+    rel_slot(tx, 5);
+
+    // Linear-light filtering: a black/white checker shrunk to one pixel is 0.5
+    // in linear light (an sRGB average would be 0.2158).
+    let s3: *u8 = rgba_buf(16);
+    let i: i32 = 0;
+    while (i < 16) {
+        let cx: i32 = i % 4;
+        let cy: i32 = i / 4;
+        if ((cx + cy) % 2 == 0) { set_px(s3, i, 255, 255, 255, 255); } else { set_px(s3, i, 0, 0, 0, 255); }
+        i = i + 1;
+    }
+    tx[6] = ri.resample(s3, 4, 4, 1, 1, 0.0, 0.0, 1.0, 1.0);
+    expect(fails, tx[6] as *u8, 0, 0, 0.5, 0.0001, "a downscale averages in linear light");
+    expect(fails, tx[6] as *u8, 0, 3, 1.0, 0.0001, "an opaque checker stays opaque");
+    rel_slot(tx, 6);
+    // A transparent neighbour carries no colour (premultiplied filtering).
+    let s4: *u8 = rgba_buf(2);
+    set_px(s4, 0, 255, 255, 255, 255);
+    set_px(s4, 1, 0, 0, 0, 0);
+    tx[7] = ri.resample(s4, 2, 1, 1, 1, 0.0, 0.0, 1.0, 1.0);
+    expect(fails, tx[7] as *u8, 0, 3, 0.5, 0.0001, "half transparent: alpha");
+    expect(fails, tx[7] as *u8, 0, 0, 0.5, 0.0001, "half transparent: colour is not darkened");
+    rel_slot(tx, 7);
+
+    let r: *f64 = _zag_malloc(al.words(4)) as *f64;
+    zi.fit_rect(96.0, 64.0, 100.0, 100.0, zi.FIT_CONTAIN(), r);
+    expect_f(fails, r, 2, 100.0, 0.001, "fit_rect contain: width");
+    expect_f(fails, r, 3, 66.6667, 0.001, "fit_rect contain: height");
+    expect_f(fails, r, 1, 16.6667, 0.001, "fit_rect contain: top");
+    zi.fit_rect(96.0, 64.0, 100.0, 100.0, zi.FIT_COVER(), r);
+    expect_f(fails, r, 2, 150.0, 0.001, "fit_rect cover: width");
+    expect_f(fails, r, 3, 100.0, 0.001, "fit_rect cover: height");
+    expect_f(fails, r, 0, 0.0 - 25.0, 0.001, "fit_rect cover: left");
+    zi.fit_rect(96.0, 64.0, 100.0, 100.0, zi.FIT_FILL(), r);
+    expect_f(fails, r, 2, 100.0, 0.001, "fit_rect fill: width");
+    expect_f(fails, r, 3, 100.0, 0.001, "fit_rect fill: height");
+    _zag_free(r as *i8);
+    _zag_free(s1 as *i8); _zag_free(s2 as *i8); _zag_free(s3 as *i8); _zag_free(s4 as *i8);
+    _zag_free(tx as *i8);
+}
+
+// ── 2. decoders and the cache ─────────────────────────────────────────────
+
+fn be32(b: @borrows *u8, o: i32) i32 {
+    return ((b[o] as i32) << 24) | ((b[o + 1] as i32) << 16) | ((b[o + 2] as i32) << 8) | (b[o + 3] as i32);
+}
+
+// Decode a kit fixture at its native size (fill, 1:1), then compare each texel,
+// re-encoded to sRGB 8-bit, with the fixture's expected straight RGBA.
+fn compare_ref(t: @borrows *u8, refpx: @borrows *u8, w: i32, h: i32, name: @borrows []u8,
+               fails: @borrows_mut *i32) void {
+    let worst: i32 = 0;
+    let worst_a: i32 = 0;
+    let n: i32 = 0;
+    while (n < w * h) {
+        let a: f64 = ri.texel(t, n, 3);
+        let ea: i32 = refpx[8 + n * 4 + 3] as i32;
+        let da: i32 = ((a * 255.0 + 0.5) as i32) - ea;
+        if (da < 0) { da = 0 - da; }
+        if (da > worst_a) { worst_a = da; }
+        if (ea == 255) {
+            let c: i32 = 0;
+            while (c < 3) {
+                let lv: f64 = ri.texel(t, n, c);
+                let v: i32 = (hdr.srgb_encode(lv) * 255.0 + 0.5) as i32;
+                let d: i32 = v - (refpx[8 + n * 4 + c] as i32);
+                if (d < 0) { d = 0 - d; }
+                if (d > worst) { worst = d; }
+                c = c + 1;
+            }
+        }
+        n = n + 1;
+    }
+    _zag_print("  ");
+    _zag_print(name);
+    _zag_print(" ");
+    _zag_print(_zag_i64_to_str(w as i64));
+    _zag_print("x");
+    _zag_print(_zag_i64_to_str(h as i64));
+    _zag_print(" worst colour code diff=");
+    _zag_print(_zag_i64_to_str(worst as i64));
+    _zag_print(" alpha diff=");
+    _zag_println(_zag_i64_to_str(worst_a as i64));
+    if (worst > 1) { fail(fails, "round trip: colour within one code"); }
+    if (worst_a > 1) { fail(fails, "round trip: alpha within one code"); }
+}
+
+fn check_fixture(im: @borrows_mut *zi.Images, path: []u8, refp: []u8, fails: @borrows_mut *i32) void {
+    let refpx: []u8 = _zag_read_file(_zag_str_concat(refp, ""));
+    let ep: *u8 = _zag_slice_ptr(refpx) as *u8;
+    let w: i32 = be32(ep, 0);
+    let h: i32 = be32(ep, 4);
+    let t: i64 = zi.texture(im, path, w, h, zi.FIT_FILL());
+    if (t == 0) {
+        fail(fails, "fixture decodes");
+        _zag_println(path);
+    } else {
+        compare_ref(t as *u8, ep, w, h, path, fails);
+    }
+    _zag_free(_zag_slice_ptr(refpx));
+}
+
+fn test_decoders(im: @borrows_mut *zi.Images, fails: @borrows_mut *i32) void {
+    check_fixture(im, "kit/tests/fixtures/rgba.png", "kit/tests/fixtures/rgba.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/rgb.png", "kit/tests/fixtures/rgb.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/palette.png", "kit/tests/fixtures/palette.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/palette_opaque.png", "kit/tests/fixtures/palette_opaque.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/gray.png", "kit/tests/fixtures/gray.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/gray_alpha.png", "kit/tests/fixtures/gray_alpha.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/filter0.png", "kit/tests/fixtures/filter0.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/filter1.png", "kit/tests/fixtures/filter1.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/filter2.png", "kit/tests/fixtures/filter2.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/filter3.png", "kit/tests/fixtures/filter3.png.rgba", fails);
+    check_fixture(im, "kit/tests/fixtures/filter4.png", "kit/tests/fixtures/filter4.png.rgba", fails);
+
+    let a: zi.Sz = zi.natural(im, "tests/fixtures/zkimg/demo.png", 0.0, 0.0);
+    if (!near(a.w, 48.0, 0.001) || !near(a.h, 32.0, 0.001)) { fail(fails, "natural size of a PNG is its pixels / 2"); }
+    let b: zi.Sz = zi.natural(im, "tests/fixtures/zkimg/demo.png", 96.0, 0.0);
+    if (!near(b.w, 96.0, 0.001) || !near(b.h, 64.0, 0.001)) { fail(fails, "one dimension follows the aspect"); }
+    let c: zi.Sz = zi.natural(im, "tests/fixtures/zkimg/mark.svg", 0.0, 0.0);
+    if (!near(c.w, 24.0, 0.001) || !near(c.h, 12.0, 0.2)) { fail(fails, "natural size of an SVG: longer side 24 pt"); }
+
+    // SVG: sharp at its device size. mark.svg is 48x24; at 96x48 px the disc
+    // (centre 12,12 r 6 in a 48 wide box) is centred at (24,24) px, radius 12.
+    let t: i64 = zi.texture(im, "tests/fixtures/zkimg/mark.svg", 96, 48, zi.FIT_CONTAIN());
+    if (t == 0) {
+        fail(fails, "svg rasterises");
+    } else {
+        expect(fails, t as *u8, 24 * 96 + 24, 3, 1.0, 0.002, "svg: the disc is opaque");
+        expect(fails, t as *u8, 0, 3, 0.0, 0.002, "svg: the rounded corner is clear");
+        expect(fails, t as *u8, 24 * 96 + 60, 3, 0.35, 0.03, "svg: fill-opacity 0.35 plate");
+    }
+    // Contain into a taller box letterboxes: rows above the band are clear.
+    let t2: i64 = zi.texture(im, "tests/fixtures/zkimg/mark.svg", 96, 96, zi.FIT_CONTAIN());
+    if (t2 == 0) {
+        fail(fails, "svg contain");
+    } else {
+        expect(fails, t2 as *u8, 10 * 96 + 24, 3, 0.0, 0.0001, "svg contain: the letterbox rows are clear");
+        expect(fails, t2 as *u8, 48 * 96 + 24, 3, 1.0, 0.002, "svg contain: the band is drawn");
+    }
+    let t3: i64 = zi.texture(im, "tests/fixtures/zkimg/color.svg", 64, 64, zi.FIT_COVER());
+    if (t3 == 0) {
+        fail(fails, "colour svg");
+    } else {
+        expect(fails, t3 as *u8, 32 * 64 + 8, 3, 1.0, 0.002, "colour svg: the disc is opaque");
+        let red: f64 = ri.texel(t3 as *u8, 32 * 64 + 8, 0);
+        if (!(red > 0.9)) { fail(fails, "colour svg: orange is red-dominant (linear)"); }
+        let blue: f64 = ri.texel(t3 as *u8, 32 * 64 + 8, 2);
+        if (!(blue < 0.05)) { fail(fails, "colour svg: orange has no blue"); }
+    }
+}
+
+fn test_cache(im: @borrows_mut *zi.Images, fails: @borrows_mut *i32) void {
+    let before: i32 = zi.built(im);
+    let p: []u8 = "tests/fixtures/zkimg/demo.png";
+    let a0: i64 = zi.texture(im, p, 50, 50, zi.FIT_COVER());
+    let a1: i64 = zi.texture(im, p, 50, 50, zi.FIT_COVER());
+    if (zi.built(im) != before + 1 || a0 != a1 || a0 == 0) { fail(fails, "a repeated size is a cache hit"); }
+    let a2: i64 = zi.texture(im, p, 51, 50, zi.FIT_COVER());
+    let a3: i64 = zi.texture(im, p, 50, 50, zi.FIT_CONTAIN());
+    if (zi.built(im) != before + 3 || a2 == a3) { fail(fails, "a new size or fit is a new texture"); }
+    if (zi.texture(im, "tests/fixtures/zkimg/nope.png", 10, 10, zi.FIT_FILL()) != 0) { fail(fails, "a missing file yields no texture"); }
+    let sz: zi.Sz = zi.natural(im, "tests/fixtures/zkimg/nope.png", 40.0, 0.0);
+    if (!near(sz.w, 40.0, 0.001) || !near(sz.h, 40.0, 0.001)) { fail(fails, "a missing file keeps a square box"); }
+    if (zi.texture(im, "kit/tests/fixtures/badsig.png", 10, 10, zi.FIT_FILL()) != 0) { fail(fails, "a corrupt file yields no texture"); }
+    if (zi.texture(im, "kit/tests/fixtures/crc_bad.png", 10, 10, zi.FIT_FILL()) != 0) { fail(fails, "a CRC error yields no texture"); }
+    if (zi.texture(im, "kit/tests/fixtures/interlaced.png", 10, 10, zi.FIT_FILL()) != 0) { fail(fails, "an interlaced file yields no texture"); }
+    if (zi.texture(im, "kit/tests/fixtures/depth16.png", 10, 10, zi.FIT_FILL()) != 0) { fail(fails, "a 16-bit file yields no texture"); }
+    // Fill the table within one frame: it must stop, not overflow.
+    let k: i32 = 0;
+    while (k < 200) {
+        let t: i64 = zi.texture(im, p, 8 + k, 8, zi.FIT_FILL());
+        k = k + 1;
+        if (t == 0 && k < 100) { fail(fails, "the table fills before 100 textures"); }
+    }
+    if (zi.textures(im) > 160) { fail(fails, "the texture table is bounded"); }
+    // Next frame: old ones are evictable, new ones build again.
+    zi.frame(im);
+    let nb: i32 = zi.built(im);
+    let e: i64 = zi.texture(im, p, 300, 300, zi.FIT_FILL());
+    if (e == 0 || zi.built(im) != nb + 1) { fail(fails, "after a frame the least recently used is evicted"); }
+    zi.frame(im);
+}
+
+// ── 3. CPU geometry ───────────────────────────────────────────────────────
+
+fn dark(fb: @borrows_mut *hdr.Fb) void { hdr.fb_clear(fb, 0.0, 0.0, 0.0); }
+fn wh() m.V3 { return m.v3(1.0, 1.0, 1.0); }
+
+fn test_geometry(im: @borrows_mut *zi.Images, fails: @borrows_mut *i32) void {
+    let fb: hdr.Fb = hdr.fb_new(64, 64);
+    dark(&fb);
+    // demo.png (96 x 64, red square top-left) contained in 48 x 48 at (8, 8):
+    // content 48 x 32 at y 8 + 8. Radius 16.
+    zi.draw_path(&fb, im, "tests/fixtures/zkimg/demo.png", 8.0, 8.0, 48.0, 48.0,
+                 zi.FIT_CONTAIN(), 0.0, wh(), 0.0, 1.0, wh());
+    let c0: m.V3 = hdr.fb_get(&fb, 8 + 2, 8 + 8 + 2);
+    if (!(c0.x > 0.5 && c0.y < 0.1 && c0.z < 0.1)) { fail(fails, "contain: the red marker is at the content's top-left"); }
+    let l0: m.V3 = hdr.fb_get(&fb, 8 + 24, 8 + 3);
+    if (l0.x != 0.0 || l0.y != 0.0 || l0.z != 0.0) { fail(fails, "contain: the letterbox above the content is untouched"); }
+    let l1: m.V3 = hdr.fb_get(&fb, 8 + 24, 8 + 8 + 32 + 3);
+    if (l1.x != 0.0 || l1.y != 0.0 || l1.z != 0.0) { fail(fails, "contain: the letterbox below the content is untouched"); }
+    let g0: m.V3 = hdr.fb_get(&fb, 8 + 44, 8 + 8 + 2);
+    if (!(g0.y > 0.4 && g0.x < 0.1)) { fail(fails, "contain: the green marker is at the top-right"); }
+    // The alpha column (left 6 source px, alpha 110/255): dimmer than the rest.
+    let dim: m.V3 = hdr.fb_get(&fb, 8 + 2, 8 + 8 + 20);
+    let full: m.V3 = hdr.fb_get(&fb, 8 + 10, 8 + 8 + 20);
+    if (!(dim.x + dim.y + dim.z < (full.x + full.y + full.z) * 0.8)) { fail(fails, "alpha is honoured over a dark ground"); }
+
+    // Cover with a radius: corners clipped by the distance field, centre drawn.
+    dark(&fb);
+    zi.draw_path(&fb, im, "tests/fixtures/zkimg/demo.png", 8.0, 8.0, 48.0, 48.0,
+                 zi.FIT_COVER(), 16.0, wh(), 0.0, 1.0, wh());
+    let k0: m.V3 = hdr.fb_get(&fb, 8, 8);
+    if (k0.x != 0.0 || k0.y != 0.0 || k0.z != 0.0) { fail(fails, "radius: the box corner is clipped"); }
+    let k1: m.V3 = hdr.fb_get(&fb, 8 + 24, 8);
+    if (!(k1.x + k1.y + k1.z > 0.05)) { fail(fails, "radius: the middle of the top edge is drawn"); }
+    let k2: m.V3 = hdr.fb_get(&fb, 8 + 24, 8 + 24);
+    if (!(k2.x + k2.y + k2.z > 0.05)) { fail(fails, "cover: the centre is drawn"); }
+    // Cover crops the sides of the 3:2 source: the red corner square (12 source
+    // px wide) is gone, the first source column is not at the left edge.
+    let k3: m.V3 = hdr.fb_get(&fb, 8 + 20, 8 + 4);
+    if (k3.x > 0.55 && k3.y < 0.05 && k3.z < 0.05) { fail(fails, "cover: the cropped corner marker is not visible"); }
+    // A full radius makes a circle: the corner of the box is dark, the edge middle is not.
+    dark(&fb);
+    zi.draw_path(&fb, im, "tests/fixtures/zkimg/rgb.png", 8.0, 8.0, 40.0, 40.0,
+                 zi.FIT_COVER(), 9999.0, wh(), 0.0, 1.0, wh());
+    let ca: m.V3 = hdr.fb_get(&fb, 9, 9);
+    if (ca.x != 0.0) { fail(fails, "circle: corner clear"); }
+    let cb: m.V3 = hdr.fb_get(&fb, 8 + 20, 9);
+    if (!(cb.x + cb.y + cb.z > 0.02)) { fail(fails, "circle: edge middle drawn"); }
+    // Tint: a monochrome mark takes the tint colour, weighted by its alpha.
+    dark(&fb);
+    zi.draw_path(&fb, im, "tests/fixtures/zkimg/mark.svg", 8.0, 8.0, 48.0, 24.0,
+                 zi.FIT_CONTAIN(), 0.0, m.v3(0.2, 0.4, 0.8), 1.0, 1.0, wh());
+    let tc: m.V3 = hdr.fb_get(&fb, 8 + 12, 8 + 12);
+    if (!near(tc.x, 0.2, 0.01) || !near(tc.y, 0.4, 0.01) || !near(tc.z, 0.8, 0.01)) { fail(fails, "tint: the opaque disc is exactly the tint"); }
+    // Placeholder for a missing file: a faint box, not nothing and not a crash.
+    dark(&fb);
+    zi.draw_path(&fb, im, "tests/fixtures/zkimg/nope.png", 8.0, 8.0, 20.0, 20.0,
+                 zi.FIT_COVER(), 4.0, wh(), 0.0, 1.0, wh());
+    let ph: m.V3 = hdr.fb_get(&fb, 18, 18);
+    if (!near(ph.x, 0.10, 0.005)) { fail(fails, "a missing file draws a faint placeholder"); }
+    hdr.fb_free(&fb);
+}
+
+// ── 4. CPU against the recorded GPU command ───────────────────────────────
+
+fn scene(fb: @borrows_mut *hdr.Fb, im: @borrows_mut *zi.Images) void {
+    draw.vgrad_box(fb, 0.0, 0.0, 160.0, 120.0, 0.0, m.v3(0.05, 0.07, 0.14), m.v3(0.01, 0.02, 0.05), 1.0, 2.0);
+    // cover + radius
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/demo.png", 10.0, 10.0, 80.0, 80.0, zi.FIT_COVER(), 20.0,
+                 wh(), 0.0, 1.0, wh());
+    // contain, no radius
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/demo.png", 100.0, 10.0, 48.0, 48.0, zi.FIT_CONTAIN(), 0.0,
+                 wh(), 0.0, 1.0, wh());
+    // fill into a circle (an avatar), a large source shrunk
+    zi.draw_path(fb, im, "kit/demo/assets/kory-logo.png", 100.0, 62.0, 40.0, 40.0, zi.FIT_COVER(), 9999.0,
+                 wh(), 0.0, 1.0, wh());
+    // a monochrome svg tinted, then a colour svg at alpha
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/mark.svg", 10.0, 94.0, 48.0, 24.0, zi.FIT_CONTAIN(), 0.0,
+                 m.v3(0.85, 0.9, 1.0), 1.0, 0.9, wh());
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/color.svg", 66.0, 92.0, 28.0, 28.0, zi.FIT_CONTAIN(), 0.0,
+                 wh(), 0.0, 0.85, wh());
+    // an RGB image, half transparent, at a fractional position
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/rgb.png", 112.5, 105.25, 40.0, 14.0, zi.FIT_FILL(), 6.0,
+                 wh(), 0.0, 0.5, wh());
+    // clipped to a scroll viewport (device px) and drawn over the first image
+    hdr.fb_clip(fb, 40, 40, 120, 150);
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/demo.png", 30.0, 30.0, 60.0, 40.0, zi.FIT_FILL(), 8.0,
+                 wh(), 0.0, 0.8, wh());
+    hdr.fb_unclip(fb);
+    // a missing file's placeholder
+    zi.draw_path(fb, im, "tests/fixtures/zkimg/nope.png", 66.0, 60.0, 24.0, 24.0, zi.FIT_COVER(), 6.0,
+                 wh(), 0.0, 1.0, wh());
+}
+
+fn le32(mem: @borrows *u8, off: i32) i32 {
+    return (mem[off] as i32) | ((mem[off + 1] as i32) << 8) | ((mem[off + 2] as i32) << 16) | ((mem[off + 3] as i32) << 24);
+}
+
+fn from_bits(bits: i32) f64 {
+    let s: i32 = (bits >> 31) & 1;
+    let e: i32 = (bits >> 23) & 255;
+    let mm: i32 = bits & 8388607;
+    let sgn: f64 = 1.0;
+    if (s != 0) { sgn = 0.0 - 1.0; }
+    if (e == 0) {
+        if (mm == 0) { return 0.0; }
+        return sgn * (mm as f64) * m.powi_d(2.0, 0 - 149);
+    }
+    let mant: f64 = 1.0 + (mm as f64) / 8388608.0;
+    return sgn * mant * m.powi_d(2.0, e - 127);
+}
+
+// Zoom a region of an RGB8 frame by `k` (nearest) and write it as a PNG.
+fn crop(buf: @borrows *u8, fw: i32, x0: i32, y0: i32, cw: i32, ch: i32, k: i32, path: @borrows []u8) void {
+    let out: *u8 = _zag_malloc(al.round8(cw * k * ch * k * 3)) as *u8;
+    let y: i32 = 0;
+    while (y < ch * k) {
+        let x: i32 = 0;
+        while (x < cw * k) {
+            let s: i32 = ((y0 + y / k) * fw + (x0 + x / k)) * 3;
+            let d: i32 = (y * cw * k + x) * 3;
+            out[d] = buf[s]; out[d + 1] = buf[s + 1]; out[d + 2] = buf[s + 2];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let _w: i32 = png.write_rgb8(path, cw * k, ch * k, out);
+    _zag_free(out as *i8);
+}
+
+fn test_cpu_gpu(im: @borrows_mut *zi.Images, fails: @borrows_mut *i32) void {
+    let scale: f64 = 2.0;
+    let w: i32 = 160;
+    let h: i32 = 120;
+    let pw: i32 = hdr.fb_px(w, scale);
+    let ph: i32 = hdr.fb_px(h, scale);
+    // CPU reference.
+    let cpu: hdr.Fb = hdr.fb_new_scaled(w, h, scale);
+    hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
+    scene(&cpu, im);
+    let cbuf: *u8 = _zag_malloc(al.round8(pw * ph * 3)) as *u8;
+    hdr.fb_to_rgb8(&cpu, cbuf);
+    let _w1: i32 = png.write_rgb8("out/review/zkimg/cpu.png", pw, ph, cbuf);
+    crop(cbuf, pw, 20, 20, 160, 160, 3, "out/review/zkimg/crop_cover.png");
+    crop(cbuf, pw, 196, 120, 88, 88, 4, "out/review/zkimg/crop_avatar.png");
+    crop(cbuf, pw, 16, 184, 112, 56, 4, "out/review/zkimg/crop_svg.png");
+    gpu_half(im, fails, &cpu, cbuf, w, h, scale);
+    _zag_free(cbuf as *i8);
+    hdr.fb_free(&cpu);
+}
+
+// The same scene recorded for the GPU, resolved, and compared with the CPU frame.
+fn gpu_half(im: @borrows_mut *zi.Images, fails: @borrows_mut *i32, cpu: @borrows *hdr.Fb,
+            cbuf: @borrows *u8, w: i32, h: i32, scale: f64) void {
+    let pw: i32 = hdr.fb_px(w, scale);
+    let ph: i32 = hdr.fb_px(h, scale);
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), pw * ph * 2, pw * ph, pw * ph, pw * ph * 4);
+    let rec: hdr.Fb = hdr.fb_new_scaled(w, h, scale);
+    let gbuf: *u8 = _zag_malloc(al.round8(pw * ph * 3)) as *u8;
+    let gf: *u8 = _zag_malloc(al.round8(pw * ph * 12)) as *u8;
+    if (!gp.is_gpu(&gpu)) {
+        _zag_println("  SKIP: no GPU (the CPU half of the test ran)");
+    } else {
+        hdr.fb_clear(&rec, 0.0, 0.0, 0.0);
+        if (gp.fbg_begin(&gpu, pw, ph) == 0 || gp.fbg_upload(&gpu, &rec) == 0) { fail(fails, "gpu frame begins"); }
+        cmds.reset(&rec);
+        cmds.glyph_reset(&rec);
+        cmds.copy_bg(&rec);
+        hdr.fb_set_record(&rec, 1);
+        scene(&rec, im);
+        hdr.fb_set_record(&rec, 0);
+        let n: i32 = gp.fbg_resolve_encode(&gpu, &rec, gbuf);
+        if (n == 0) { fail(fails, "the command list resolves on the GPU"); }
+        gp.fbg_read(&gpu, gf, pw * ph);
+        compare_frames(cpu, cbuf, gf, gbuf, pw, ph, fails);
+        let _w2: i32 = png.write_rgb8("out/review/zkimg/gpu.png", pw, ph, gbuf);
+        _zag_print("  cmds="); _zag_print(_zag_i64_to_str(n as i64));
+        _zag_print(" gpu image dispatches="); _zag_println(_zag_i64_to_str(gp.images(&gpu) as i64));
+        if (gp.images(&gpu) < 7) { fail(fails, "the GPU drew every image command"); }
+        // A second frame: the textures are resident, nothing re-uploads.
+        cmds.reset(&rec);
+        cmds.glyph_reset(&rec);
+        cmds.copy_bg(&rec);
+        hdr.fb_set_record(&rec, 1);
+        scene(&rec, im);
+        hdr.fb_set_record(&rec, 0);
+        let n2: i32 = gp.fbg_resolve_encode(&gpu, &rec, gbuf);
+        if (n2 != n) { fail(fails, "a second frame resolves the same list"); }
+    }
+    _zag_free(gf as *i8);
+    _zag_free(gbuf as *i8);
+    hdr.fb_free(&rec);
+    gp.close(&gpu);
+}
+
+fn compare_frames(cpu: @borrows *hdr.Fb, cbuf: @borrows *u8, gf: @borrows *u8, gbuf: @borrows *u8,
+                  pw: i32, ph: i32, fails: @borrows_mut *i32) void {
+    let worst: f64 = 0.0;
+    let over: i32 = 0;
+    let wx: i32 = 0;
+    let wy: i32 = 0;
+    let y: i32 = 0;
+    while (y < ph) {
+        let x: i32 = 0;
+        while (x < pw) {
+            let c: m.V3 = hdr.fb_get(cpu, x, y);
+            let o: i32 = (y * pw + x) * 12;
+            let b0: i32 = le32(gf, o);
+            let b1: i32 = le32(gf, o + 4);
+            let b2: i32 = le32(gf, o + 8);
+            let gr: f64 = from_bits(b0);
+            let gg2: f64 = from_bits(b1);
+            let gb: f64 = from_bits(b2);
+            let d: f64 = m.max_d(m.abs_d(gr - c.x), m.max_d(m.abs_d(gg2 - c.y), m.abs_d(gb - c.z)));
+            if (d > worst) { worst = d; wx = x; wy = y; }
+            if (d > 0.004) { over = over + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let bw: i32 = 0;
+    let q: i32 = 0;
+    while (q < pw * ph * 3) {
+        let c8: i32 = cbuf[q] as i32;
+        let g8: i32 = gbuf[q] as i32;
+        let d8: i32 = c8 - g8;
+        if (d8 < 0) { d8 = 0 - d8; }
+        if (d8 > bw) { bw = d8; }
+        q = q + 1;
+    }
+    say("  worst linear diff", worst);
+    _zag_print("  worst at "); _zag_print(_zag_i64_to_str(wx as i64)); _zag_print(","); _zag_println(_zag_i64_to_str(wy as i64));
+    _zag_print("  pixels over 0.004: "); _zag_println(_zag_i64_to_str(over as i64));
+    _zag_print("  worst 8-bit code diff: "); _zag_println(_zag_i64_to_str(bw as i64));
+    if (worst > 0.01) { fail(fails, "the GPU frame matches the CPU frame"); }
+    if (bw > 2) { fail(fails, "the encoded frames match within two codes"); }
+}
+
+fn main() i32 {
+    let fails: i32 = 0;
+    _zag_println("[synthetic]");
+    test_resample(&fails);
+    let im: zi.Images = zi.images_new();
+    _zag_println("[decoders]");
+    test_decoders(&im, &fails);
+    _zag_println("[cache]");
+    test_cache(&im, &fails);
+    _zag_println("[cpu geometry]");
+    test_geometry(&im, &fails);
+    _zag_println("[cpu vs gpu]");
+    test_cpu_gpu(&im, &fails);
+    zi.images_free(&im);
+    if (fails != 0) {
+        _zag_println("W7-ZK-IMAGE: FAIL");
+        return 1;
+    }
+    _zag_println("W7-ZK-IMAGE: PASS");
+    return 0;
+}

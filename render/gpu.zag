@@ -33,6 +33,7 @@
 @import("../render/hdr.zag") as hdr
 @import("../render/cmds.zag") as cmds
 @import("../render/gpu_glass.zag") as gg
+@import("../render/image_gpu.zag") as ig
 @import("../host/metal.zag") as mtl
 @import("../host/vulkan.zag") as vk
 @import("../core/alloc.zag") as al
@@ -134,6 +135,11 @@ pub struct Gpu {
     clip_y0: f64,
     clip_x1: f64,
     clip_y1: f64,
+    // Images (render/image.zag): the kernel and the texture blob. Optional:
+    // without them an image command fails the frame and the CPU draws it.
+    img_pipe: mtl.Pipeline,
+    img_blob: mtl.Buffer,
+    images: i32,
 }
 
 fn nil_buf() mtl.Buffer {
@@ -281,6 +287,28 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
                                  mtl.pipeline_ok(&cp6) && mtl.pipeline_ok(&cp7) &&
                                  mtl.pipeline_ok(&cp8);
 
+    // The image kernel and its texture blob (render/image_gpu.zag).
+    let ipipe: mtl.Pipeline = nil_pipe();
+    let pimg: mtl.Buffer = nil_buf();
+    let isrc: *u8 = _zag_malloc(16384) as *u8;
+    let ikn: *u8 = _zag_malloc(16) as *u8;
+    let ilen: i32 = gg.load_image_shader(isrc, 16384);
+    let kl: i32 = cstr_buf(ikn, "image");
+    if (have_compose_all && ilen > 200) {
+        ipipe = mtl.pipeline_new_h(d.dev, isrc[0..ilen], ikn[0..kl]);
+    }
+    _zag_free(isrc as *i8);
+    _zag_free(ikn as *i8);
+    if (mtl.pipeline_ok(&ipipe)) { pimg = mtl.buffer_new_h(d.dev, ig.blob_bytes()); }
+    let have_img: bool = mtl.pipeline_ok(&ipipe) && mtl.buffer_ok(&pimg);
+    if (!have_img) {
+        if (mtl.pipeline_ok(&ipipe)) { mtl.pipeline_free(&ipipe); }
+        if (mtl.buffer_ok(&pimg)) { mtl.buffer_free(&pimg); }
+        ipipe = nil_pipe();
+        pimg = nil_buf();
+    }
+    if (have_img) { ig.blob_reset(pimg.data); }
+
     let pb: mtl.Buffer = nil_buf();
     let po: mtl.Buffer = nil_buf();
     let pp: mtl.Buffer = nil_buf();
@@ -334,6 +362,7 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
     // Whatever happened, hand back a complete object. Unused GPU objects are
     // released here so the returned value owns exactly what it claims to.
     if (!use_gpu) {
+        if (have_img) { mtl.pipeline_free(&ipipe); mtl.buffer_free(&pimg); }
         if (have_pipe) { mtl.pipeline_free(&p); }
         if (have_blur) { mtl.pipeline_free(&bp); }
         if (have_shadow) { mtl.pipeline_free(&sp); }
@@ -415,6 +444,9 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
             .bg_px = bg_px, .out_px = out_px, .shad_px = shad_px, .panels = 0, .blur_passes = 0, .shadow_runs = 0,
             .fills = 0, .glyph_runs = 0, .encoded = 0, .bakes = 0,
             .clip_x0 = 0.0, .clip_y0 = 0.0, .clip_x1 = 0.0, .clip_y1 = 0.0,
+            .img_pipe = mtl.Pipeline{ .obj = ipipe.obj, .ok = ipipe.ok, .err = ipipe.err, .stage = ipipe.stage },
+            .img_blob = mtl.Buffer{ .obj = pimg.obj, .data = pimg.data, .len = pimg.len, .ok = pimg.ok },
+            .images = 0,
         };
     }
     return Gpu{
@@ -439,6 +471,7 @@ pub fn open(prefer: i32, bg_px: i32, out_px: i32, frame_px: i32, shad_px: i32) G
         .bg_px = bg_px, .out_px = out_px, .shad_px = shad_px, .panels = 0, .blur_passes = 0, .shadow_runs = 0,
             .fills = 0, .glyph_runs = 0, .encoded = 0, .bakes = 0,
         .clip_x0 = 0.0, .clip_y0 = 0.0, .clip_x1 = 0.0, .clip_y1 = 0.0,
+        .img_pipe = nil_pipe(), .img_blob = nil_buf(), .images = 0,
     };
 }
 
@@ -464,6 +497,8 @@ pub fn panels(g: @borrows *Gpu) i32 { return g.*.panels; }
 pub fn blur_passes(g: @borrows *Gpu) i32 { return g.*.blur_passes; }
 pub fn fills(g: @borrows *Gpu) i32 { return g.*.fills; }
 pub fn glyph_runs(g: @borrows *Gpu) i32 { return g.*.glyph_runs; }
+// Image commands the GPU executed (render/image.zag).
+pub fn images(g: @borrows *Gpu) i32 { return g.*.images; }
 pub fn encoded(g: @borrows *Gpu) i32 { return g.*.encoded; }
 pub fn bakes(g: @borrows *Gpu) i32 { return g.*.bakes; }
 
@@ -505,6 +540,8 @@ pub fn close(g: @consumes *Gpu) void {
         mtl.buffer_free(&g.*.enc_dst);
         mtl.buffer_free(&g.*.enc_dst4);
         mtl.buffer_free(&g.*.enc_par);
+        if (mtl.pipeline_ok(&g.*.img_pipe)) { mtl.pipeline_free(&g.*.img_pipe); }
+        if (mtl.buffer_ok(&g.*.img_blob)) { mtl.buffer_free(&g.*.img_blob); }
         mtl.device_free_h(g.*.dev.dev, g.*.dev.queue);
     }
     _zag_free(g.*.st_frame as *i8);
@@ -1525,6 +1562,47 @@ fn sess_glyph(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
     return 1;
 }
 
+// One image command: make sure its texture is resident, then one dispatch over
+// the box (render/image_gpu.zag, render/metal/image.metal).
+fn sess_image(sess: @borrows_mut *mtl.Session, g: @borrows_mut *Gpu,
+              fb: @borrows_mut *hdr.Fb, i: i32) i32 {
+    if (!mtl.pipeline_ok(&g.*.img_pipe) || !mtl.buffer_ok(&g.*.img_blob)) { return 0; }
+    let tw: i32 = cmds.lane_at(fb, i, 15) as i32;
+    let th: i32 = cmds.lane_at(fb, i, 16) as i32;
+    if (tw < 1 || th < 1) { return 1; }
+    let x: f64 = cmds.lane_at(fb, i, 1);
+    let y: f64 = cmds.lane_at(fb, i, 2);
+    let ox: i32 = 0;
+    let oy: i32 = 0;
+    let bw: i32 = 0;
+    let bh: i32 = 0;
+    let okb: i32 = ig.box_of(x, y, tw as f64, th as f64,
+                             cmds.lane_at(fb, i, 44), cmds.lane_at(fb, i, 45),
+                             cmds.lane_at(fb, i, 46), cmds.lane_at(fb, i, 47),
+                             g.*.frame_w, g.*.frame_h, &ox, &oy, &bw, &bh);
+    if (okb == 0) { return 1; }
+    let pxp: i64 = cmds.lane_at(fb, i, 14) as i64;
+    let off: i32 = ig.blob_put(g.*.img_blob.data, cmds.lane_at(fb, i, 13) as i64,
+                               pxp as *u8, tw * th);
+    if (off < 0) { return 0; }
+    let ip: *u8 = g.*.st_par;
+    ig.image_params(ip, ox, oy, bw, bh, g.*.frame_w, g.*.frame_h, x, y,
+                    tw as f64, th as f64, cmds.lane_at(fb, i, 5),
+                    m.v3(cmds.lane_at(fb, i, 6), cmds.lane_at(fb, i, 7), cmds.lane_at(fb, i, 8)),
+                    cmds.lane_at(fb, i, 9), cmds.lane_at(fb, i, 12), off, tw, th);
+    let o1: i32 = par_slot(g);
+    par_put(g, o1, ip, ig.image_lanes() * 4);
+    let rc: i32 = mtl.session_dispatch_off(sess, g.*.img_pipe.obj,
+                                           mtl.buffer_object(&g.*.fbg), 0,
+                                           mtl.buffer_object(&g.*.par_arena), o1,
+                                           mtl.buffer_object(&g.*.img_blob), 0,
+                                           0, 0, 3,
+                                           (bw + 7) / 8, (bh + 7) / 8, 8, 8);
+    if (rc != 0) { return 0; }
+    g.*.images = g.*.images + 1;
+    return 1;
+}
+
 // Execute a recorded command list into the GPU framebuffer, then optionally
 // encode it to RGB8 in the same session.
 //
@@ -1561,6 +1639,7 @@ pub fn fbg_record(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb,
     if (n <= 0) { return 0; }
     upload_glyphs(g, fb);
     par_reset(g);
+    if (mtl.buffer_ok(&g.*.img_blob)) { ig.blob_begin(g.*.img_blob.data); }
     let i: i32 = 0;
     while (i < n) {
         let kind: i32 = cmds.kind_at(fb, i);
@@ -1599,6 +1678,8 @@ pub fn fbg_record(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb,
                              cmds.lane_at(fb, i, 18) as i32);
         } else if (kind == cmds.k_glyph()) {
             ok = sess_glyph(sess, g, fb, i);
+        } else if (kind == cmds.k_image()) {
+            ok = sess_image(sess, g, fb, i);
         } else {
             ok = sess_fill(sess, g, fb, i);
         }

@@ -1,0 +1,335 @@
+// render/image.zag — images as a recorded draw command, CPU and GPU alike.
+//
+// An image is turned into a TEXTURE once per (source, device size, fit): a
+// premultiplied, linear-light, 16-bit-per-channel bitmap that is exactly the
+// box it will fill, one texel per device pixel. Drawing it is then a 1:1 blit
+// with a rounded-box coverage mask, so there is no per-frame filtering and the
+// CPU raster and the GPU kernel (render/metal/image.metal) read the very same
+// texels and apply the very same arithmetic.
+//
+//   * sRGB decode and premultiply happen ONCE, at resample time, in f64:
+//     straight 8-bit sRGB in, linear premultiplied out. Filtering (box average
+//     when shrinking, bilinear when enlarging) is done on linear premultiplied
+//     values, so a downscaled photo does not darken and a transparent edge
+//     does not fringe.
+//   * Fit (cover / contain / fill) is the content rectangle handed to
+//     `resample`; the part of the box it does not cover is transparent, and the
+//     content edge is antialiased (fractional pixel coverage).
+//   * A draw composites source-over in the framebuffer's linear light:
+//         dst = dst * (1 - a) + c        (a = alpha * texel alpha * coverage)
+//     with an optional TINT (monochrome marks): c = tint * a instead of the
+//     texel colour.
+//   * The corner radius is the same distance-field edge as draw.fill_box.
+//
+// TEXEL LAYOUT. 8 bytes: r, g, b, a as little-endian u16, 0..65535. Packed by
+// hand through a byte pointer, because typed u16 access is 8 bytes wide here.
+//
+// RECORDING. With a recording framebuffer `draw` appends one k_image command
+// (render/cmds.zag) carrying the pixel address and a serial number; the GPU
+// executor uploads the pixels once per serial (render/image_gpu.zag). The
+// pixels must stay valid until the frame has been resolved.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../core/alloc.zag") as al
+@import("../render/hdr.zag") as hdr
+@import("../render/cmds.zag") as cmds
+
+// Largest texture, in texels (the GPU blob holds 12M).
+pub fn max_texels() i32 { return 6000000; }
+pub fn tex_bytes(w: i32, h: i32) i32 { return w * h * 8; }
+
+// ── sRGB decode ────────────────────────────────────────────────────────────
+
+// 256-entry LUT: 8-bit sRGB code -> linear light. Free with `_zag_free`.
+pub fn lut_new() *f64 {
+    let t: *f64 = _zag_malloc(al.words(256)) as *f64;
+    let i: i32 = 0;
+    while (i < 256) {
+        let c: f64 = (i as f64) / 255.0;
+        if (c <= 0.04045) {
+            t[i] = c / 12.92;
+        } else {
+            t[i] = m.pow_d((c + 0.055) / 1.055, 2.4);
+        }
+        i = i + 1;
+    }
+    return t;
+}
+
+// ── one-axis resampling taps ───────────────────────────────────────────────
+//
+// Destination pixel d covers [d, d + 1). The content occupies [c0, c0 + cn)
+// of the destination axis and maps onto all `sn` source texels. For each d:
+//   cov[d]            the fraction of the pixel the content covers
+//   first[d], cnt[d]  the source texels read
+//   wts[d*maxt + k]   their weights (sum 1)
+// Enlarging (<= 1 source texel per pixel) is bilinear at the covered middle;
+// shrinking is the exact area average over the covered source interval.
+
+fn clampi(v: i32, lo: i32, hi: i32) i32 {
+    let r: i32 = v;
+    if (r < lo) { r = lo; }
+    if (r > hi) { r = hi; }
+    return r;
+}
+
+fn axis_taps(dn: i32, sn: i32, c0: f64, cn: f64, maxt: i32,
+             first: @borrows_mut *i64, cnt: @borrows_mut *i64,
+             cov: @borrows_mut *f64, wts: @borrows_mut *f64) void {
+    let s: f64 = (sn as f64) / cn;
+    let d: i32 = 0;
+    while (d < dn) {
+        let df: f64 = d as f64;
+        let lo: f64 = m.max_d(df, c0);
+        let hi: f64 = m.min_d(df + 1.0, c0 + cn);
+        first[d] = 0;
+        cnt[d] = 0;
+        cov[d] = 0.0;
+        if (hi - lo > 0.000001) {
+            cov[d] = hi - lo;
+            let a: f64 = (lo - c0) * s;
+            let b: f64 = (hi - c0) * s;
+            if (s <= 1.0) {
+                let pos: f64 = 0.5 * (a + b) - 0.5;
+                let i0f: f64 = m.floor_d(pos);
+                let t: f64 = pos - i0f;
+                let ia: i32 = clampi(i0f as i32, 0, sn - 1);
+                let ib: i32 = clampi((i0f as i32) + 1, 0, sn - 1);
+                first[d] = ia as i64;
+                if (ia == ib) {
+                    cnt[d] = 1;
+                    wts[d * maxt] = 1.0;
+                } else {
+                    cnt[d] = 2;
+                    wts[d * maxt] = 1.0 - t;
+                    wts[d * maxt + 1] = t;
+                }
+            } else {
+                let i0: i32 = clampi(m.floor_d(a) as i32, 0, sn - 1);
+                let i1: i32 = clampi((m.ceil_d(b) as i32) - 1, 0, sn - 1);
+                if (i1 < i0) { i1 = i0; }
+                if (i1 - i0 + 1 > maxt) { i1 = i0 + maxt - 1; }
+                first[d] = i0 as i64;
+                cnt[d] = (i1 - i0 + 1) as i64;
+                let sum: f64 = 0.0;
+                let k: i32 = 0;
+                while (k <= i1 - i0) {
+                    let fi: f64 = (i0 + k) as f64;
+                    let ov: f64 = m.min_d(fi + 1.0, b) - m.max_d(fi, a);
+                    if (ov < 0.0) { ov = 0.0; }
+                    wts[d * maxt + k] = ov;
+                    sum = sum + ov;
+                    k = k + 1;
+                }
+                if (sum <= 0.0) {
+                    wts[d * maxt] = 1.0;
+                    cnt[d] = 1;
+                } else {
+                    k = 0;
+                    while (k <= i1 - i0) {
+                        wts[d * maxt + k] = wts[d * maxt + k] / sum;
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+        d = d + 1;
+    }
+}
+
+fn taps_max(sn: i32, cn: f64) i32 {
+    let s: f64 = (sn as f64) / cn;
+    if (s < 1.0) { s = 1.0; }
+    return (m.ceil_d(s) as i32) + 3;
+}
+
+// Resample straight-alpha RGBA8 (`src`, sw x sh) into a dw x dh texture whose
+// content rectangle is (cx, cy, cw, ch) in destination pixels (it may overhang
+// the texture: cover; or leave transparent margins: contain). Returns the
+// ADDRESS of a new buffer of tex_bytes(dw, dh) bytes (an address, not a pointer,
+// because the owner is a cache table; free it with `_zag_free` on a pointer
+// made from it).
+pub fn resample(src: @borrows *u8, sw: i32, sh: i32, dw: i32, dh: i32,
+                cx: f64, cy: f64, cw: f64, ch: f64) i64 {
+    let nb: i32 = tex_bytes(dw, dh);
+    let out: *u8 = _zag_malloc(al.round8(nb)) as *u8;
+    let z: i32 = 0;
+    while (z < nb) { out[z] = 0; z = z + 1; }
+    if (cw <= 0.0 || ch <= 0.0 || sw < 1 || sh < 1 || dw < 1 || dh < 1) { return out as i64; }
+    let lut: *f64 = lut_new();
+    let mtx: i32 = taps_max(sw, cw);
+    let mty: i32 = taps_max(sh, ch);
+    let hfirst: *i64 = _zag_malloc(al.words(dw)) as *i64;
+    let hcnt: *i64 = _zag_malloc(al.words(dw)) as *i64;
+    let hcov: *f64 = _zag_malloc(al.words(dw)) as *f64;
+    let hwts: *f64 = _zag_malloc(al.words(dw * mtx)) as *f64;
+    let vfirst: *i64 = _zag_malloc(al.words(dh)) as *i64;
+    let vcnt: *i64 = _zag_malloc(al.words(dh)) as *i64;
+    let vcov: *f64 = _zag_malloc(al.words(dh)) as *f64;
+    let vwts: *f64 = _zag_malloc(al.words(dh * mty)) as *f64;
+    let acc: *f64 = _zag_malloc(al.words(sw * 4)) as *f64;
+    axis_taps(dw, sw, cx, cw, mtx, hfirst, hcnt, hcov, hwts);
+    axis_taps(dh, sh, cy, ch, mty, vfirst, vcnt, vcov, vwts);
+    let y: i32 = 0;
+    while (y < dh) {
+        if (vcnt[y] > 0) {
+            let q: i32 = 0;
+            while (q < sw * 4) { acc[q] = 0.0; q = q + 1; }
+            let k: i32 = 0;
+            while (k < (vcnt[y] as i32)) {
+                let r: i32 = (vfirst[y] as i32) + k;
+                let wv: f64 = vwts[y * mty + k];
+                let base: i32 = r * sw * 4;
+                let x: i32 = 0;
+                while (x < sw) {
+                    let o: i32 = base + x * 4;
+                    let a: f64 = (src[o + 3] as f64) / 255.0;
+                    if (a > 0.0) {
+                        let wa: f64 = wv * a;
+                        acc[x * 4] = acc[x * 4] + wa * lut[src[o] as i32];
+                        acc[x * 4 + 1] = acc[x * 4 + 1] + wa * lut[src[o + 1] as i32];
+                        acc[x * 4 + 2] = acc[x * 4 + 2] + wa * lut[src[o + 2] as i32];
+                        acc[x * 4 + 3] = acc[x * 4 + 3] + wa;
+                    }
+                    x = x + 1;
+                }
+                k = k + 1;
+            }
+            let dx: i32 = 0;
+            while (dx < dw) {
+                if (hcnt[dx] > 0) {
+                    let c0: f64 = 0.0;
+                    let c1: f64 = 0.0;
+                    let c2: f64 = 0.0;
+                    let c3: f64 = 0.0;
+                    let j: i32 = 0;
+                    while (j < (hcnt[dx] as i32)) {
+                        let xi: i32 = (hfirst[dx] as i32) + j;
+                        let wj: f64 = hwts[dx * mtx + j];
+                        c0 = c0 + wj * acc[xi * 4];
+                        c1 = c1 + wj * acc[xi * 4 + 1];
+                        c2 = c2 + wj * acc[xi * 4 + 2];
+                        c3 = c3 + wj * acc[xi * 4 + 3];
+                        j = j + 1;
+                    }
+                    let kk: f64 = vcov[y] * hcov[dx] * 65535.0;
+                    let o2: i32 = (y * dw + dx) * 8;
+                    put16(out, o2, c0 * kk);
+                    put16(out, o2 + 2, c1 * kk);
+                    put16(out, o2 + 4, c2 * kk);
+                    put16(out, o2 + 6, c3 * kk);
+                }
+                dx = dx + 1;
+            }
+        }
+        y = y + 1;
+    }
+    _zag_free(lut as *i8);
+    _zag_free(hfirst as *i8);
+    _zag_free(hcnt as *i8);
+    _zag_free(hcov as *i8);
+    _zag_free(hwts as *i8);
+    _zag_free(vfirst as *i8);
+    _zag_free(vcnt as *i8);
+    _zag_free(vcov as *i8);
+    _zag_free(vwts as *i8);
+    _zag_free(acc as *i8);
+    return out as i64;
+}
+
+// Store v (0..65535, rounded and clamped) as a little-endian u16.
+fn put16(p: @borrows_mut *u8, o: i32, v: f64) void {
+    let q: i32 = (v + 0.5) as i32;
+    if (q < 0) { q = 0; }
+    if (q > 65535) { q = 65535; }
+    p[o] = (q & 255) as u8;
+    p[o + 1] = ((q >> 8) & 255) as u8;
+}
+
+// One lane of the texel at index `t` (0 r, 1 g, 2 b, 3 a), 0..1.
+pub fn texel(px: @borrows *u8, t: i32, lane: i32) f64 {
+    let o: i32 = t * 8 + lane * 2;
+    let v: i32 = (px[o] as i32) + ((px[o + 1] as i32) << 8);
+    return (v as f64) / 65535.0;
+}
+
+// ── drawing ────────────────────────────────────────────────────────────────
+
+fn sdf_edge(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, px: f64, py: f64) f64 {
+    let qx: f64 = m.abs_d(px - cx) - (hw - r);
+    let qy: f64 = m.abs_d(py - cy) - (hh - r);
+    if (qx <= 0.0 && qy <= 0.0) { return m.max_d(qx, qy) - r; }
+    let ox: f64 = m.max_d(qx, 0.0);
+    let oy: f64 = m.max_d(qy, 0.0);
+    return m.len2_fast(ox, oy) + m.min_d(m.max_d(qx, qy), 0.0) - r;
+}
+
+// Draw the texture `px` (tw x th texels, `serial` identifies it to the GPU) with
+// its top-left at (x, y) points, corner radius `radius` points, alpha, and either
+// its own colours (tmix 0) or `tint` weighted by its alpha (tmix 1). The origin
+// snaps to a whole device pixel. Records when the framebuffer records.
+pub fn draw(fb: @borrows_mut *hdr.Fb, px: @borrows *u8, serial: i64, tw: i32, th: i32,
+            x: f64, y: f64, radius: f64, tint: m.V3, tmix: f64, alpha: f64) void {
+    if (alpha <= 0.0 || tw < 1 || th < 1) { return; }
+    let s: f64 = hdr.fb_scale(fb);
+    let x0: i32 = m.floor_d(x * s + 0.5) as i32;
+    let y0: i32 = m.floor_d(y * s + 0.5) as i32;
+    let r: f64 = radius * s;
+    if (hdr.fb_recording(fb)) {
+        cmds.image(fb, x0 as f64, y0 as f64, tw as f64, th as f64, r, tint, tmix, alpha,
+                   serial, px as i64);
+        return;
+    }
+    let fw: i32 = fb.*.w;
+    let fh: i32 = fb.*.h;
+    let hw: f64 = (tw as f64) * 0.5;
+    let hh: f64 = (th as f64) * 0.5;
+    let rr: f64 = m.clamp_d(r, 0.0, m.min_d(hw, hh));
+    let cx: f64 = (x0 as f64) + hw;
+    let cy: f64 = (y0 as f64) + hh;
+    let black: m.V3 = m.v3(0.0, 0.0, 0.0);
+    let ty0: i32 = 0;
+    if (y0 < 0) { ty0 = 0 - y0; }
+    let ty1: i32 = th;
+    if (y0 + th > fh) { ty1 = fh - y0; }
+    let tx0: i32 = 0;
+    if (x0 < 0) { tx0 = 0 - x0; }
+    let tx1: i32 = tw;
+    if (x0 + tw > fw) { tx1 = fw - x0; }
+    let ty: i32 = ty0;
+    while (ty < ty1) {
+        let tx: i32 = tx0;
+        while (tx < tx1) {
+            let t: i32 = ty * tw + tx;
+            let o: i32 = t * 8;
+            // Alpha first: most transparent texels stop here.
+            let av: i32 = (px[o + 6] as i32) + ((px[o + 7] as i32) << 8);
+            if (av > 0) {
+                let cov: f64 = 1.0;
+                if (rr > 0.0) {
+                    let sd: f64 = sdf_edge(cx, cy, hw, hh, rr,
+                                           (x0 + tx) as f64 + 0.5, (y0 + ty) as f64 + 0.5);
+                    cov = m.saturate(0.5 - sd);
+                }
+                if (cov > 0.0) {
+                    let k: f64 = cov * alpha;
+                    let al: f64 = ((av as f64) / 65535.0) * k;
+                    let cr: f64 = tint.x * ((av as f64) / 65535.0);
+                    let cg: f64 = tint.y * ((av as f64) / 65535.0);
+                    let cb: f64 = tint.z * ((av as f64) / 65535.0);
+                    let ir: f64 = texel(px, t, 0);
+                    let ig: f64 = texel(px, t, 1);
+                    let ib: f64 = texel(px, t, 2);
+                    let col: m.V3 = m.v3((ir + (cr - ir) * tmix) * k,
+                                         (ig + (cg - ig) * tmix) * k,
+                                         (ib + (cb - ib) * tmix) * k);
+                    hdr.fb_blend(fb, x0 + tx, y0 + ty, black, al);
+                    hdr.fb_add(fb, x0 + tx, y0 + ty, col, 1.0);
+                }
+            }
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+}

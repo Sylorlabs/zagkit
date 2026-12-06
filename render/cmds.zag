@@ -54,6 +54,7 @@ pub fn k_copy_bg() i32 { return 100; }
 pub fn k_glass() i32 { return 101; }
 pub fn k_glyph() i32 { return 102; }
 pub fn k_shadow() i32 { return 103; }
+pub fn k_image() i32 { return 104; }   // render/image.zag, render/metal/image.metal
 
 // ── buffer access ─────────────────────────────────────────────────────────
 
@@ -223,6 +224,22 @@ pub fn bands(fb: @borrows_mut *hdr.Fb) void {
 
 pub fn grain(fb: @borrows_mut *hdr.Fb) void {
     let _i: i32 = record(fb, k_grain());
+}
+
+// An image: a premultiplied linear 16-bit texture (render/image.zag) of
+// tw x th texels placed 1:1 at the whole-pixel origin (x, y). Lanes:
+//   1 x  2 y  3 w  4 h  5 radius  6..8 tint  9 tint mix (0 image, 1 tint*alpha)
+//   12 alpha  13 texture serial  14 pixel address  15 tw  16 th
+// The pixels stay on the host; the executor uploads them once per serial.
+pub fn image(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
+             tint: m.V3, tmix: f64, a: f64, serial: i64, px: i64) void {
+    let i: i32 = record(fb, k_image());
+    put(fb, i, 1, x); put(fb, i, 2, y); put(fb, i, 3, w); put(fb, i, 4, h);
+    put(fb, i, 5, r);
+    put(fb, i, 6, tint.x); put(fb, i, 7, tint.y); put(fb, i, 8, tint.z);
+    put(fb, i, 9, tmix); put(fb, i, 12, a);
+    put(fb, i, 13, serial as f64); put(fb, i, 14, px as f64);
+    put(fb, i, 15, w); put(fb, i, 16, h);
 }
 
 // A run of glyphs: `offset`/`count` index the glyph list buffer, and (ox, oy) is

@@ -1,0 +1,147 @@
+// render/image_gpu.zag — the GPU side of render/image.zag.
+//
+// Three small pieces, kept out of render/gpu.zag so that file only gains one
+// dispatch branch:
+//
+//   * (the shader loader is gpu_glass.load_image_shader: the embedded shader
+//     sources are one module, imported once);
+//   * the texture BLOB: one device buffer holding every uploaded texture. A
+//     64 KiB header at its start (i64 words, host-side only; the kernel never
+//     reads it) is a residency table: [0] entry count, [1] next free texel,
+//     [2] overflow flag, then (serial, first texel, texel count) triples from
+//     word 8. Textures are immutable and keyed by serial, so an upload is a
+//     lookup that usually hits. When the blob fills, the frame reports failure
+//     (the caller renders it on the CPU) and the table is cleared at the start
+//     of the next frame, when nothing can still reference an old offset;
+//   * the parameter block (all f32 bit patterns, as every kernel here).
+//
+// A texel is 8 bytes (render/image.zag), so offsets and counts are in texels
+// and stay below 2^24, the limit of an exactly representable float integer.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/gpu_glass.zag") as gg
+
+pub fn blob_bytes() i32 { return 100663296; }    // 96 MiB = 12M texels
+fn blob_texels() i32 { return 12582912; }
+fn head_texels() i32 { return 8192; }            // the 64 KiB header
+fn table_max() i32 { return 2700; }
+
+// ── residency table ────────────────────────────────────────────────────────
+
+pub fn blob_reset(data: @borrows_mut *u8) void {
+    let w: *i64 = data as *i64;
+    w[0] = 0;
+    w[1] = head_texels() as i64;
+    w[2] = 0;
+}
+
+// Start of a frame: clear the table if the last frame overflowed it or it is
+// nearly full. Nothing recorded yet this frame can hold an old offset.
+pub fn blob_begin(data: @borrows_mut *u8) void {
+    let w: *i64 = data as *i64;
+    if (w[2] != 0 || w[1] > ((blob_texels() / 8) * 7) as i64 || w[0] >= (table_max() - 8) as i64) {
+        blob_reset(data);
+    }
+    if (w[1] < head_texels() as i64) { blob_reset(data); }
+}
+
+// The first texel of texture `serial` in the blob, uploading its `ntex` texels
+// from `src` if it is not resident. -1 when it does not fit (and the overflow
+// flag is set for the next frame).
+pub fn blob_put(data: @borrows_mut *u8, serial: i64, src: @borrows *u8, ntex: i32) i32 {
+    let w: *i64 = data as *i64;
+    let n: i32 = w[0] as i32;
+    let e: i32 = 0;
+    while (e < n) {
+        if (w[8 + e * 3] == serial) { return w[9 + e * 3] as i32; }
+        e = e + 1;
+    }
+    let at: i32 = w[1] as i32;
+    if (n >= table_max() || at + ntex > blob_texels() || ntex < 1) {
+        w[2] = 1;
+        return 0 - 1;
+    }
+    let d: *i64 = (data + at * 8) as *i64;
+    let s: *i64 = src as *i64;
+    let i: i32 = 0;
+    while (i < ntex) { d[i] = s[i]; i = i + 1; }
+    w[8 + n * 3] = serial;
+    w[9 + n * 3] = at as i64;
+    w[10 + n * 3] = ntex as i64;
+    w[0] = (n + 1) as i64;
+    w[1] = (at + ntex) as i64;
+    return at;
+}
+
+// ── dispatch geometry and parameters ───────────────────────────────────────
+
+fn clampi(v: i32, lo: i32, hi: i32) i32 {
+    let r: i32 = v;
+    if (r < lo) { r = lo; }
+    if (r > hi) { r = hi; }
+    return r;
+}
+
+// The part of the image's box that is inside the frame and the command's clip
+// (device px; clip x1 <= x0 = none). Returns 0 when nothing is left.
+pub fn box_of(x: f64, y: f64, w: f64, h: f64,
+              clx0: f64, cly0: f64, clx1: f64, cly1: f64, fw: i32, fh: i32,
+              ox: *i32, oy: *i32, obw: *i32, obh: *i32) i32 {
+    let x0: f64 = x;
+    let y0: f64 = y;
+    let x1: f64 = x + w;
+    let y1: f64 = y + h;
+    if (clx1 > clx0) {
+        x0 = m.max_d(x0, clx0);
+        y0 = m.max_d(y0, cly0);
+        x1 = m.min_d(x1, clx1);
+        y1 = m.min_d(y1, cly1);
+    }
+    let a0: i32 = clampi(m.floor_d(x0) as i32, 0, fw);
+    let b0: i32 = clampi(m.floor_d(y0) as i32, 0, fh);
+    let a1: i32 = clampi(m.ceil_d(x1) as i32, 0, fw);
+    let b1: i32 = clampi(m.ceil_d(y1) as i32, 0, fh);
+    if (a1 <= a0 || b1 <= b0) { return 0; }
+    ox.* = a0;
+    oy.* = b0;
+    obw.* = a1 - a0;
+    obh.* = b1 - b0;
+    return 1;
+}
+
+pub fn image_lanes() i32 { return 19; }
+
+fn lane(dst: @borrows_mut *u8, i: i32, v: f64) void {
+    let b: i32 = gg.f32_bits(v);
+    let o: i32 = i * 4;
+    dst[o] = (b & 255) as u8;
+    dst[o + 1] = ((b >> 8) & 255) as u8;
+    dst[o + 2] = ((b >> 16) & 255) as u8;
+    dst[o + 3] = ((b >> 24) & 255) as u8;
+}
+
+// Mirrors `struct IP` in render/metal/image.metal.
+pub fn image_params(dst: @borrows_mut *u8, ox: i32, oy: i32, bw: i32, bh: i32,
+                    fw: i32, fh: i32, x: f64, y: f64, w: f64, h: f64, r: f64,
+                    tint: m.V3, tmix: f64, a: f64, off: i32, tw: i32, th: i32) void {
+    lane(dst, 0, ox as f64);
+    lane(dst, 1, oy as f64);
+    lane(dst, 2, bw as f64);
+    lane(dst, 3, bh as f64);
+    lane(dst, 4, fw as f64);
+    lane(dst, 5, fh as f64);
+    lane(dst, 6, x);
+    lane(dst, 7, y);
+    lane(dst, 8, w);
+    lane(dst, 9, h);
+    lane(dst, 10, r);
+    lane(dst, 11, tint.x);
+    lane(dst, 12, tint.y);
+    lane(dst, 13, tint.z);
+    lane(dst, 14, tmix);
+    lane(dst, 15, a);
+    lane(dst, 16, off as f64);
+    lane(dst, 17, tw as f64);
+    lane(dst, 18, th as f64);
+}
