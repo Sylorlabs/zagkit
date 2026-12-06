@@ -42,6 +42,8 @@ pub struct Present {
     // can be read back after the frame completes (`present_snapshot_rgb`).
     keep: i32,
     kept: i64,
+    // A wait on the GPU failed or timed out (mtl.WAIT_MS): the queue is not trusted again.
+    stalled: i32,
 }
 
 fn nil() *u8 { return null as *u8; }
@@ -52,7 +54,7 @@ pub fn nil_present() Present {
     return Present{ .pipe = mtl.Pipeline{ .obj = nil(), .ok = 0, .err = 0, .stage = 0 },
                     .par = mtl.Buffer{ .obj = nil(), .data = nil(), .len = 0, .ok = 0 },
                     .layer = 0, .prev = 0, .ok = 0, .presented = 0,
-                    .no_drawable = 0, .keep = 0, .kept = 0 };
+                    .no_drawable = 0, .keep = 0, .kept = 0, .stalled = 0 };
 }
 
 // Compile the present kernel (compose.metal + present.metal as one source, so the
@@ -105,7 +107,7 @@ pub fn present_new(g: @borrows *gp.Gpu, layer: i64) Present {
     return Present{ .pipe = mtl.Pipeline{ .obj = pipe.obj, .ok = pipe.ok, .err = pipe.err, .stage = pipe.stage },
                     .par = mtl.Buffer{ .obj = par.obj, .data = par.data, .len = par.len, .ok = par.ok },
                     .layer = layer, .prev = 0, .ok = 1, .presented = 0,
-                    .no_drawable = 0, .keep = 0, .kept = 0 };
+                    .no_drawable = 0, .keep = 0, .kept = 0, .stalled = 0 };
 }
 
 pub fn present_ok(p: @borrows *Present) bool { return p.*.ok != 0; }
@@ -126,8 +128,14 @@ pub fn present_resize(p: @borrows_mut *Present, g: @borrows *gp.Gpu) void {
 // the GPU reads, and before teardown.
 pub fn present_idle(p: @borrows_mut *Present) void {
     if (p.*.prev != 0) {
-        let _w: i32 = mtl.cmd_wait(p.*.prev);
-        mtl.cmd_release(p.*.prev);
+        let w: i32 = mtl.cmd_wait(p.*.prev);
+        if (w != 0) {
+            // Errored or never completed within the bound: leak the buffer (the
+            // GPU may still own it) and refuse further frames rather than race it.
+            p.*.stalled = 1;
+        } else {
+            mtl.cmd_release(p.*.prev);
+        }
         p.*.prev = 0;
     }
 }
@@ -141,6 +149,7 @@ pub fn present_keep(p: @borrows_mut *Present, on: i32) void { p.*.keep = on; }
 pub fn present_snapshot_rgb(p: @borrows_mut *Present, tmp: @borrows_mut *u8,
                             rgb: @borrows_mut *u8, w: i32, h: i32) i32 {
     present_idle(p);
+    if (p.*.stalled != 0) { return 4; }
     if (p.*.kept == 0) { return 1; }
     let tex: *u8 = mtl.drawable_texture(p.*.kept as *u8);
     if (tex == nil()) { return 2; }
@@ -174,9 +183,10 @@ pub fn present_free(p: @borrows_mut *Present) void {
 // and -1 if no drawable was available this time (nothing was presented).
 pub fn fbg_resolve_present(g: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
                            p: @borrows_mut *Present) i32 {
-    if (p.*.ok == 0 || !gp.fbg_ready(g)) { return 0; }
+    if (p.*.ok == 0 || p.*.stalled != 0 || !gp.fbg_ready(g)) { return 0; }
     // The previous frame must be done before its shared buffers are rewritten.
     present_idle(p);
+    if (p.*.stalled != 0) { return 0; }
     let sess: mtl.Session = mtl.session_begin(g.*.dev.queue);
     if (!mtl.session_ok(&sess)) { return 0; }
     // Blocks on the display: this is the frame pacing.

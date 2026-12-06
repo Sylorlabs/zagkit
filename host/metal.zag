@@ -709,12 +709,27 @@ pub fn session_dispatch_off(s: @borrows_mut *Session, pipe: @borrows *u8,
     return ok();
 }
 
+// Wait for a committed command buffer, at most `ms`. Polls `status` (4 completed,
+// 5 error) on the monotonic clock instead of `waitUntilCompleted`, so a GPU that
+// never finishes (a hung kernel, a stalled queue) costs `ms`, not the process.
+// Returns the final status, or 0 - 1 on timeout.
+pub fn wait_bounded(cmd: @borrows *u8, ms: i32) i64 {
+    let t0: i64 = _zag_clock_monotonic_ms();
+    while (true) {
+        let st: i64 = msg0(cmd, sel("status")) as i64;
+        if (st >= 4) { return st; }
+        if (_zag_clock_monotonic_ms() - t0 >= (ms as i64)) { return 0 - 1; }
+    }
+    return 0 - 1;
+}
+
+pub fn WAIT_MS() i32 { return 2000; }
+
 pub fn session_end(s: @borrows_mut *Session) i32 {
     if (s.*.ok == 0) { return err_unavailable(); }
     let _e: *u8 = msg0(s.*.enc, sel("endEncoding"));
     let _c: *u8 = msg0(s.*.cmd, sel("commit"));
-    let _w: *u8 = msg0(s.*.cmd, sel("waitUntilCompleted"));
-    let status: i64 = msg0(s.*.cmd, sel("status")) as i64;
+    let status: i64 = wait_bounded(s.*.cmd, WAIT_MS());
     pool_close(s.*.pool);
     s.*.enc = nil();
     s.*.cmd = nil();
@@ -806,8 +821,7 @@ pub fn texture_read_bgra(tex: @borrows *u8, dst: @borrows_mut *u8, w: i32, h: i3
 pub fn cmd_wait(h: i64) i32 {
     if (h == 0) { return ok(); }
     let cmd: *u8 = h as *u8;
-    let _w: *u8 = msg0(cmd, sel("waitUntilCompleted"));
-    let status: i64 = msg0(cmd, sel("status")) as i64;
+    let status: i64 = wait_bounded(cmd, WAIT_MS());
     if (status != 4) { return err_execution(); }
     return ok();
 }
@@ -859,9 +873,8 @@ fn run_dispatch(queue: @borrows *u8, pipe: @borrows *u8,
                        nil(), nil(), nil(), nil());
     let _e: *u8 = msg0(enc, sel("endEncoding"));
     let _c: *u8 = msg0(cmd, sel("commit"));
-    let _w: *u8 = msg0(cmd, sel("waitUntilCompleted"));
     // MTLCommandBufferStatusCompleted == 4
-    let status: i64 = msg0(cmd, sel("status")) as i64;
+    let status: i64 = wait_bounded(cmd, WAIT_MS());
     if (status != 4) { return err_execution(); }
     return ok();
 }

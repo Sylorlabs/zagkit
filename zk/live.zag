@@ -443,6 +443,8 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     if (t > 0.5) { end = 1; }
     let measure: i32 = 1;
     if (lv.*.exact == 0) {
+        // A measure costs ~0.35 s at 2x (up to six paints, each a full readback),
+        // so morph frames blend the two cached ends instead of measuring.
         if (morphing) {
             measure = 0;
             restore(ui, lv, sig, t);
@@ -452,6 +454,10 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
         }
     }
     ui.*.hs.measure = measure;
+    // A measuring frame reads the composited frame back through the same GPU
+    // buffers the previous present is still reading (and queues behind it):
+    // let that frame retire first.
+    if (measure == 1) { pres.present_idle(&lv.*.pr); }
     zk.settle(ui);
     if (measure == 1) {
         lv.*.measured = lv.*.measured + 1;
@@ -593,6 +599,8 @@ fn follow_resize(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) void {
 // then begin the next declaration. False when the window closed or a limit hit.
 pub fn frame(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     if (lv.*.ok == 0 || lv.*.closed != 0) { return false; }
+    // --run-ms is a wall-clock kill: checked before anything that can block.
+    if (lv.*.run_ms > 0 && _zag_clock_monotonic_ms() - lv.*.t0 >= lv.*.run_ms) { lv.*.closed = 1; return false; }
     if (lv.*.attached == 0) {
         lv.*.attached = 1;
         if (host.attach_metal(&lv.*.win, ui.*.hs.gpu.dev.dev) == 0) {

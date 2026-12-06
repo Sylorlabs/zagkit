@@ -2,7 +2,7 @@
 # tools/zkbuild.sh — development build helper for zk apps and tests.
 #
 #   ./tools/zkbuild.sh demo/zk_display.zag             # -> out/zk_display
-#   ./tools/zkbuild.sh demo/zk_display.zag tests/w7_zk.zag   # several, in parallel
+#   ./tools/zkbuild.sh demo/zk_display.zag tests/w7_zk.zag   # several, one at a time
 #   ./tools/zkbuild.sh --force demo/zk_display.zag     # ignore the staleness check
 #   ./tools/zkbuild.sh demo/zk_display.zag -- --no-analyze   # extra znc flags after --
 #
@@ -14,8 +14,9 @@
 # --vectorize=off, --cpu=generic all measured within +-5 %; --debug fails).
 # So this helper saves time the only safe ways:
 #   1. skip the build when no source file is newer than the binary,
-#   2. build several targets in parallel (one process each; the front end is
-#      single-threaded, so 4 targets cost about one),
+#   2. build several targets one after another, at nice 19 (NOT in parallel:
+#      each znc also starts a zagd check, a second compiler, and parallel
+#      builds have frozen the whole machine),
 #   3. link the frameworks a zk program needs (Metal, Foundation) so the one
 #      command line is the same everywhere.
 # The gate scripts (tests/run_*.sh) do not use it and keep their own flags.
@@ -52,7 +53,8 @@ build_one() {
     if ! stale "$bin"; then echo "$name: up to date (no source newer than $bin)"; return 0; fi
     start=$(date +%s)
     # shellcheck disable=SC2086
-    if "$ZNC" "$src" --target macos-arm64 --dynamic \
+    rm -f "$bin"
+    if nice -n 19 "$ZNC" "$src" --target macos-arm64 --dynamic \
         -F "$SDK/System/Library/Frameworks" -framework Metal -framework Foundation \
         $EXTRA -o "$bin" > "$OUT/$name.build.log" 2>&1; then
         echo "$name: built in $(( $(date +%s) - start ))s -> $bin"
@@ -62,11 +64,8 @@ build_one() {
     fi
 }
 
-PIDS=""
-for s in $SRCS; do
-    build_one "$s" &
-    PIDS="$PIDS $!"
-done
 RC=0
-for p in $PIDS; do wait "$p" || RC=1; done
+for s in $SRCS; do
+    build_one "$s" || RC=1
+done
 exit $RC
