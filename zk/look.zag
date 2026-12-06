@@ -12,7 +12,7 @@
 @import("../render/gpu.zag") as gp
 @import("../render/glass.zag") as glass
 @import("../ui/anim.zag") as anim
-@import("../ui/kit.zag") as kit
+@import("base.zag") as zb
 @import("../ui/type.zag") as tp
 @import("theme.zag") as th
 @import("glyph.zag") as gl
@@ -43,7 +43,7 @@ pub fn text_centred(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: 
 
 // A glyph's colour for a disabled control: the ink pulled toward the surface
 // (glyphs draw opaque, see zk/glyph.zag).
-pub fn muted(p: kit.Pal, c: m.V3) m.V3 {
+pub fn muted(p: zb.Pal, c: m.V3) m.V3 {
     let bg: m.V3 = p.black;
     if (p.lt > 0.5) { bg = p.white; }
     return anim.mix_oklab(c, bg, 0.62);
@@ -60,7 +60,7 @@ pub fn tile(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, col: m.V3)
 }
 
 // Pressed / hovered wash over a row (inside the group's platter).
-pub fn row_press(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, hot: f64, prs: f64) void {
+pub fn row_press(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, hot: f64, prs: f64) void {
     let a: f64 = (0.03 * hot + 0.07 * prs) * p.ink_a;
     if (a <= 0.002) { return; }
     draw.fill_box(fb, x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.ink, a);
@@ -68,17 +68,17 @@ pub fn row_press(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h
 
 // ── badges, pills, avatars ────────────────────────────────────────────────
 
-pub fn badge(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn badge(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64, y: f64, w: f64, h: f64,
              s: @borrows []u8) void {
     draw.fill_box(fb, x, y, w, h, h * 0.5, th.tone_fill(p, th.TONE_DANGER()), 1.0);
     text_centred(fb, ty, th.T_LABEL(), x, y, w, h, s, p.white, 1.0);
 }
 
-pub fn pill(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn pill(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64, y: f64, w: f64, h: f64,
             s: @borrows []u8, tone: i64) void {
     let base: m.V3 = th.tone_base(p, tone);
     let fa: f64 = m.mix_d(0.24, 0.16, p.lt);
-    if (tone == th.TONE_NEUTRAL()) { fa = kit.ia(&p, 0.12); }
+    if (tone == th.TONE_NEUTRAL()) { fa = zb.ia(&p, 0.12); }
     draw.fill_box(fb, x, y, w, h, h * 0.5, base, fa);
     let ink: m.V3 = th.tone_ink(p, tone);
     // A 6 pt status dot leads the label.
@@ -95,7 +95,7 @@ pub fn avatar(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, x: f64, y: f64, w
 
 // ── progress ───────────────────────────────────────────────────────────────
 
-pub fn progress(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w: f64, h: f64, v: f64) void {
+pub fn progress(fb: @borrows_mut *hdr.Fb, p: zb.Pal, cp: zb.Pal, x: f64, y: f64, w: f64, h: f64, v: f64) void {
     let thk: f64 = 6.0;
     let ty_: f64 = y + (h - thk) * 0.5;
     draw.fill_box(fb, x, ty_, w, thk, thk * 0.5, cp.ink, (0.16 + 0.06 * p.lt) * cp.ink_a);
@@ -106,7 +106,7 @@ pub fn progress(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f6
 }
 
 // A circular progress ring (v 0..1) or, with spin >= 0, a spinner at phase spin.
-pub fn ring(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn ring(fb: @borrows_mut *hdr.Fb, p: zb.Pal, cp: zb.Pal, x: f64, y: f64, w: f64, h: f64,
             v: f64, spin: f64) void {
     let d: f64 = m.min_d(w, h);
     let cx: f64 = x + w * 0.5;
@@ -121,7 +121,7 @@ pub fn ring(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w
             let t: f64 = (spin + (k as f64) / 8.0) * 2.0 * m.pi();
             let a: f64 = 0.18 + 0.82 * ((k as f64) / 7.0);
             draw.capsule(fb, cx + m.cos_d(t) * r0, cy + m.sin_d(t) * r0, cx + m.cos_d(t) * r1, cy + m.sin_d(t) * r1,
-                         sr, p.text, a * kit.ta(&p, 0.80));
+                         sr, p.text, a * zb.ta(&p, 0.80));
             k = k + 1;
         }
         return;
@@ -143,16 +143,16 @@ pub fn ring(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w
 // ── text fields ────────────────────────────────────────────────────────────
 
 // The field's box: sunken fill, hairline, focus ring. kind 0 field, 1 search.
-pub fn field_box(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64,
+pub fn field_box(fb: @borrows_mut *hdr.Fb, p: zb.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64,
                  kind: i64, focus: f64, hot: f64) void {
     let r: f64 = FIELD_R();
     if (kind >= 1) { r = h * 0.5; }
     let sk: m.V3 = th.sunken(p, on_glass);
     let fa: f64 = m.mix_d(th.PANEL_WASH_A() * 1.2, 0.055, p.lt) + hot * 0.015;
-    if (!on_glass) { fa = kit.ia(&p, 0.07) + hot * 0.015; }
+    if (!on_glass) { fa = zb.ia(&p, 0.07) + hot * 0.015; }
     draw.fill_box(fb, x, y, w, h, r, sk, fa * (1.0 - 0.25 * focus) + 0.0);
     if (p.lt > 0.5) { draw.fill_box(fb, x, y, w, h, r, p.white, 0.55 * focus); }
-    draw.stroke_box(fb, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r - 0.5, 1.0, p.ink, kit.ia(&p, 0.10) * (1.0 - focus));
+    draw.stroke_box(fb, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r - 0.5, 1.0, p.ink, zb.ia(&p, 0.10) * (1.0 - focus));
     if (focus > 0.01) {
         draw.stroke_box(fb, x - 1.5, y - 1.5, w + 3.0, h + 3.0, r + 1.5, 3.0, p.accent, 0.85 * focus);
     }
@@ -162,18 +162,18 @@ pub fn field_box(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y
 }
 
 // The caret: a 2 pt accent bar the height of the body line.
-pub fn caret(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, h: f64) void {
+pub fn caret(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, h: f64) void {
     let ch: f64 = 20.0;
     draw.fill_box(fb, x - CARET_W() * 0.5, y + (h - ch) * 0.5, CARET_W(), ch, 1.0, p.accent, 1.0);
 }
 
-pub fn selection(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x0: f64, x1: f64, y: f64, h: f64) void {
+pub fn selection(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x0: f64, x1: f64, y: f64, h: f64) void {
     let ch: f64 = 20.0;
     draw.fill_box(fb, x0, y + (h - ch) * 0.5, x1 - x0, ch, 3.0, p.accent, m.mix_d(0.42, 0.26, p.lt));
 }
 
 // n password dots from x, centred on the field's line.
-pub fn dots(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, cy: f64, n: i32) void {
+pub fn dots(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, cy: f64, n: i32) void {
     let i: i32 = 0;
     while (i < n) {
         draw.fill_circle(fb, x + 4.0 + 10.0 * (i as f64), cy, 3.5, p.text, 0.92);
@@ -185,10 +185,10 @@ pub fn DOT_W() f64 { return 10.0; }
 
 // ── stepper, checkbox ──────────────────────────────────────────────────────
 
-pub fn stepper(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn stepper(fb: @borrows_mut *hdr.Fb, p: zb.Pal, cp: zb.Pal, x: f64, y: f64, w: f64, h: f64,
                can_dec: bool, can_inc: bool, hot_l: f64, hot_r: f64, prs_l: f64, prs_r: f64) void {
     let r: f64 = h * 0.5;
-    draw.fill_box(fb, x, y, w, h, r, cp.ink, kit.ia(&p, 0.12) * cp.ink_a / p.ink_a);
+    draw.fill_box(fb, x, y, w, h, r, cp.ink, zb.ia(&p, 0.12) * cp.ink_a / p.ink_a);
     let half: f64 = w * 0.5;
     if (hot_l + prs_l > 0.002) {
         draw.fill_box(fb, x + 2.0, y + 2.0, half - 2.0, h - 4.0, r - 2.0, p.ink, (0.04 * hot_l + 0.08 * prs_l) * p.ink_a);
@@ -196,7 +196,7 @@ pub fn stepper(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64
     if (hot_r + prs_r > 0.002) {
         draw.fill_box(fb, x + half, y + 2.0, half - 2.0, h - 4.0, r - 2.0, p.ink, (0.04 * hot_r + 0.08 * prs_r) * p.ink_a);
     }
-    draw.fill_box(fb, x + half - 0.5, y + h * 0.25, 1.0, h * 0.5, 0.0, p.ink, kit.ia(&p, 0.16));
+    draw.fill_box(fb, x + half - 0.5, y + h * 0.25, 1.0, h * 0.5, 0.0, p.ink, zb.ia(&p, 0.16));
     let cl: m.V3 = p.text;
     if (!can_dec) { cl = muted(p, p.text); }
     let cr: m.V3 = p.text;
@@ -205,14 +205,14 @@ pub fn stepper(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64
     gl.draw_glyph(fb, gl.G_PLUS(), x + half * 1.5, y + h * 0.5, 18.0, cr, 1.0);
 }
 
-pub fn checkbox(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, on: f64, hot: f64) void {
+pub fn checkbox(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, on: f64, hot: f64) void {
     let s: f64 = CHECK();
     let bx: f64 = x + (w - s) * 0.5;
     let by: f64 = y + (h - s) * 0.5;
     let r: f64 = 6.0;
     let fill: f64 = m.smoothstep(0.0, 1.0, on);
-    draw.fill_box(fb, bx, by, s, s, r, p.ink, (kit.ia(&p, 0.06) + hot * 0.03) * (1.0 - fill));
-    draw.stroke_box(fb, bx + 0.75, by + 0.75, s - 1.5, s - 1.5, r - 0.75, 1.5, p.ink, kit.ia(&p, 0.42) * (1.0 - fill));
+    draw.fill_box(fb, bx, by, s, s, r, p.ink, (zb.ia(&p, 0.06) + hot * 0.03) * (1.0 - fill));
+    draw.stroke_box(fb, bx + 0.75, by + 0.75, s - 1.5, s - 1.5, r - 0.75, 1.5, p.ink, zb.ia(&p, 0.42) * (1.0 - fill));
     if (fill > 0.01) {
         draw.fill_box(fb, bx, by, s, s, r, th.tone_fill(p, th.TONE_ACCENT()), fill);
         if (fill > 0.5) { gl.draw_glyph(fb, gl.G_CHECK(), bx + s * 0.5, by + s * 0.5, 15.0, p.white, 1.0); }
@@ -221,17 +221,17 @@ pub fn checkbox(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h:
 
 // ── surfaces ───────────────────────────────────────────────────────────────
 
-pub fn scrim(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, t: f64) void {
+pub fn scrim(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, t: f64) void {
     if (t <= 0.002) { return; }
     draw.fill_box(fb, x, y, w, h, 0.0, p.black, m.mix_d(0.36, 0.20, p.lt) * t);
 }
 
-pub fn grabber(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64) void {
-    draw.fill_box(fb, x + w * 0.5 - 18.0, y + 8.0, 36.0, 5.0, 2.5, p.ink, kit.ia(&p, 0.30));
+pub fn grabber(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64) void {
+    draw.fill_box(fb, x + w * 0.5 - 18.0, y + 8.0, 36.0, 5.0, 2.5, p.ink, zb.ia(&p, 0.30));
 }
 
 // A chat bubble's platter. me: the accent, deep enough for white text.
-pub fn bubble(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64, me: bool) void {
+pub fn bubble(fb: @borrows_mut *hdr.Fb, p: zb.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64, me: bool) void {
     let r: f64 = m.min_d(BUBBLE_R(), h * 0.5);
     if (me) {
         draw.vgrad_box(fb, x, y, w, h, r, th.tone_l(p.accent, 0.52, 1.0), th.tone_l(p.accent, 0.47, 1.0), 1.0, 1.0);
@@ -243,13 +243,13 @@ pub fn bubble(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f
     draw.fill_box(fb, x, y, w, h, r, c, a);
 }
 
-pub fn typing(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64, phase: f64) void {
+pub fn typing(fb: @borrows_mut *hdr.Fb, p: zb.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64, phase: f64) void {
     bubble(fb, p, on_glass, x, y, w, h, false);
     let i: i32 = 0;
     while (i < 3) {
         let t: f64 = phase * 2.0 * m.pi() - (i as f64) * 0.9;
         let a: f64 = 0.45 + 0.35 * (0.5 + 0.5 * m.sin_d(t));
-        draw.fill_circle(fb, x + w * 0.5 + ((i - 1) as f64) * 10.0, y + h * 0.5, 3.6, p.text, a * kit.ta(&p, 0.8));
+        draw.fill_circle(fb, x + w * 0.5 + ((i - 1) as f64) * 10.0, y + h * 0.5, 3.6, p.text, a * zb.ta(&p, 0.8));
         i = i + 1;
     }
 }
@@ -260,7 +260,7 @@ pub fn artwork(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
     if (art == 6) {
         // The dusk over water (art/dusk.zag), with the media card's soft lift.
         let s: f64 = m.min_d(w, h);
-        kit.soft_shadow(fb, x, y, s, s, r, m.mix_d(10.0, 8.0, lt), m.mix_d(6.0, 4.0, lt), m.mix_d(0.30, 0.11, lt));
+        zb.soft_shadow(fb, x, y, s, s, r, m.mix_d(10.0, 8.0, lt), m.mix_d(6.0, 4.0, lt), m.mix_d(0.30, 0.11, lt));
         dusk.paint(fb, x, y, s, r);
         return;
     }
@@ -279,7 +279,7 @@ pub fn artwork(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64,
 }
 
 // The selected tab's platter inside the tab bar (a soft light lens).
-pub fn tab_pill(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64) void {
+pub fn tab_pill(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64) void {
     draw.fill_box(fb, x, y, w, h, h * 0.5, p.ink, m.mix_d(0.11, 0.07, p.lt) * p.ink_a / m.max_d(p.ink_a, 0.01));
     if (p.lt > 0.5) { draw.fill_box(fb, x, y, w, h, h * 0.5, p.white, 0.35); }
 }
@@ -305,7 +305,7 @@ pub fn glass_capsule(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64
 
 // ── dock ───────────────────────────────────────────────────────────────────
 //
-// The Control Centre's dock (demo/centre.zag), as a component: a glass shelf
+// The Control Centre's dock (demo/zk_centre.zag), as a component: a glass shelf
 // whose edge is a hairline (thin bevel, faint rim, no milk or tint), icons that
 // stand on one baseline and grow upward out of it, and a dot under each
 // running app.
@@ -343,11 +343,11 @@ pub fn dock_shelf(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64, y
 // One dock icon at size `s` (magnification `k`): a gradient tile in `col`
 // with a white glyph (`code`: atlas id, or 100 + a zk/glyph.zag id), pressed
 // in by `press`.
-pub fn dock_tile(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, s: f64,
+pub fn dock_tile(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64, y: f64, s: f64,
                  k: f64, press: f64, col: m.V3, code: i32) void {
     // Concentric with the shelf: its radius minus its pad, scaled with the icon.
     let r: f64 = (DOCK_R() - DOCK_PAD()) * k;
-    kit.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 3.0 * k, m.mix_d(0.24, 0.15, p.lt));
+    zb.soft_shadow(fb, x, y, s, s, r, 6.0 * k, 3.0 * k, m.mix_d(0.24, 0.15, p.lt));
     draw.vgrad_box(fb, x, y, s, s, r, th.tile_top(col), col, 1.0, 1.0);
     if (code >= 100) {
         gl.draw_glyph(fb, code - 100, x + s * 0.5, y + s * 0.5, s * 0.50, p.white, 1.0);
@@ -358,13 +358,13 @@ pub fn dock_tile(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x:
 }
 
 // A running app's dot under its dock icon.
-pub fn dock_dot(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cx: f64, cy: f64) void {
+pub fn dock_dot(fb: @borrows_mut *hdr.Fb, p: zb.Pal, cx: f64, cy: f64) void {
     draw.fill_circle(fb, cx, cy, 2.0, p.ink, 0.62 * p.ink_a);
 }
 
 // The app's name over a hovered dock icon: a small capsule, centred on `cx`,
 // its bottom at `bottom`.
-pub fn dock_label(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, cx: f64, bottom: f64,
+pub fn dock_label(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, cx: f64, bottom: f64,
                   s: @borrows []u8, vis: f64) void {
     if (vis <= 0.01) { return; }
     let t: i64 = th.T_FOOTNOTE();
@@ -377,7 +377,7 @@ pub fn dock_label(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, c
     let ba: f64 = 0.58;
     let ink: m.V3 = p.white;
     if (p.lt > 0.5) { bg = p.white; ba = 0.86; ink = th.tone_l(p.text, 0.20, 1.0); }
-    kit.soft_shadow(fb, x, y, w, h, h * 0.5, 6.0, 2.0, 0.16 * vis);
+    zb.soft_shadow(fb, x, y, w, h, h * 0.5, 6.0, 2.0, 0.16 * vis);
     draw.fill_box(fb, x, y, w, h, h * 0.5, bg, ba * vis);
     th.draw(fb, ty, t, x + 10.0, th.baseline(t, y, h), s, ink, vis);
 }
@@ -414,7 +414,7 @@ fn art_tint(art: i64, lt: f64) m.V3 {
 // A now-playing card: the artwork's colour bleeds in from the left and fades
 // to the surface, so the card reads as media, not as a grey box. A hairline
 // ring lifts it off the glass. No sheen.
-pub fn media_card(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, r: f64, art: i64) void {
+pub fn media_card(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, r: f64, art: i64) void {
     let k: f64 = p.lt;
     draw.fill_box(fb, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, anim.mix_oklab(p.white, p.black, k),
                   m.mix_d(0.06, 0.05, k));
@@ -427,25 +427,25 @@ pub fn SCRUB_KNOB() f64 { return 9.0; }     // play-head knob diameter
 
 // A scrubber: one thin track across the frame, filled to the play head, with
 // a small knob there so the bar reads as a position, not a meter.
-pub fn scrub(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, v: f64, hot: f64, prs: f64) void {
+pub fn scrub(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, v: f64, hot: f64, prs: f64) void {
     let cy: f64 = y + h * 0.5;
     let t: f64 = SCRUB_THK() + 1.0 * prs;
     let kr: f64 = SCRUB_KNOB() * 0.5 + 1.5 * m.max_d(hot, prs);
     let hx: f64 = x + kr + (w - kr * 2.0) * m.saturate(v);
-    draw.fill_box(fb, x, cy - t * 0.5, w, t, t * 0.5, p.ink, kit.ia(&p, 0.20));
+    draw.fill_box(fb, x, cy - t * 0.5, w, t, t * 0.5, p.ink, zb.ia(&p, 0.20));
     draw.fill_box(fb, x, cy - t * 0.5, hx - x, t, t * 0.5, p.text, 0.88);
-    kit.soft_shadow(fb, hx - kr, cy - kr, kr * 2.0, kr * 2.0, kr, 2.0, 1.0, 0.25);
+    zb.soft_shadow(fb, hx - kr, cy - kr, kr * 2.0, kr * 2.0, kr, 2.0, 1.0, 0.25);
     draw.fill_circle(fb, hx, cy, kr, p.text, 1.0);
 }
 
 // The play / pause disc: a solid disc in the text colour, a glyph in the
 // surface's ink, a soft lift; pressed, it sinks a little.
-pub fn disc(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn disc(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64, y: f64, w: f64, h: f64,
             code: i32, hot: f64, prs: f64) void {
     let d: f64 = m.min_d(w, h) * (1.0 - 0.05 * prs);
     let cx: f64 = x + w * 0.5;
     let cy: f64 = y + h * 0.5;
-    kit.soft_shadow(fb, cx - d * 0.5, cy - d * 0.5, d, d, d * 0.5, 6.0, 3.0, m.mix_d(0.22, 0.12, p.lt));
+    zb.soft_shadow(fb, cx - d * 0.5, cy - d * 0.5, d, d, d * 0.5, 6.0, 3.0, m.mix_d(0.22, 0.12, p.lt));
     draw.fill_circle(fb, cx, cy, d * 0.5, p.text, 1.0);
     if (hot > 0.002) { draw.fill_circle(fb, cx, cy, d * 0.5, p.white, 0.10 * hot); }
     let ink: m.V3 = anim.mix_oklab(th.srgb(0.13, 0.11, 0.20), p.white, p.lt);
@@ -455,7 +455,7 @@ pub fn disc(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64,
 // A bare transport glyph (back, forward) in its hit box, its ink pushed to
 // one edge (side < 0 left, > 0 right, 0 centred) so the outer glyph lines up
 // with the content edge. Hover and press dim it.
-pub fn transport_glyph(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn transport_glyph(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64, y: f64, w: f64, h: f64,
                        code: i32, side: f64, hot: f64, prs: f64) void {
     let a: f64 = (0.86 + 0.14 * hot) * (1.0 - 0.35 * prs);
     let cy: f64 = y + h * 0.5 - icons.ink_cy(&ty.*.icons, code);

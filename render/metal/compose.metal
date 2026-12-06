@@ -231,7 +231,7 @@ kernel void alpha_blend(device const float *a [[buffer(0)]],
 // ── fills ──────────────────────────────────────────────────────────────────
 //
 // One kernel for every primitive render/draw.zag has, plus the three wallpaper
-// patterns demo/centre.zag draws inline. `kind` selects; the grid covers just the
+// patterns the Control Centre wallpaper (art/wallpaper.zag) draws. `kind` selects; the grid covers just the
 // primitive's bounding box, whose origin is (ox, oy).
 //
 // The layout is mirrored by `render/cmds.zag` and `fill_params` in

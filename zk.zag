@@ -41,7 +41,7 @@
 @import("core/math.zag") as m
 @import("ui/stack.zag") as stk
 @import("ui/type.zag") as tp
-@import("ui/kit.zag") as kit
+@import("zk/base.zag") as zb
 @import("ui/icons.zag") as icons
 @import("ui/anim.zag") as anim
 @import("render/hdr.zag") as hdr
@@ -2857,7 +2857,7 @@ fn dock_hit(ui: @borrows_mut *Ui, h: i64, n: i32, cx: f64, x: f64) i32 {
     return 0 - 1;
 }
 
-fn paint_dock(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
+fn paint_dock(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let sl: i32 = rec.slot(&ui.*.rc, i);
     let h: i64 = rec.ph(&ui.*.rc, i);
@@ -3294,7 +3294,7 @@ fn scroll_indicator(ui: @borrows_mut *Ui, id: i32, c: Clip) void {
     let vp: f64 = f.w;
     if (vert) { vp = f.h; }
     if (ext <= vp + 0.5) { return; }
-    let p: kit.Pal = th.screen_pal(ui.*.theme);
+    let p: zb.Pal = th.screen_pal(ui.*.theme);
     let len: f64 = m.max_d(vp * vp / ext, 36.0);
     let span: f64 = vp - 6.0 - len;
     let pos: f64 = 3.0 + span * m.saturate(off / (ext - vp));
@@ -3306,13 +3306,13 @@ fn scroll_indicator(ui: @borrows_mut *Ui, id: i32, c: Clip) void {
     }
 }
 
-fn pt_box(ui: @borrows_mut *Ui, x: f64, y: f64, w: f64, h: f64, p: kit.Pal, vis: f64) void {
+fn pt_box(ui: @borrows_mut *Ui, x: f64, y: f64, w: f64, h: f64, p: zb.Pal, vis: f64) void {
     pt.indicator(&ui.*.hs.fb, p, x, y, w, h, vis);
 }
 
 // Text: lines laid out by wrap_texts, aligned, the last one ellipsized when
 // text remains (truncate / lines).
-fn paint_text(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
+fn paint_text(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let s: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
     let t: i64 = rec.tstyle(&ui.*.rc, i);
@@ -3367,7 +3367,7 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
 }
 
 // An icon (atlas or vector glyph) in its slot; with a tile, white on colour.
-fn paint_icon(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
+fn paint_icon(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let code: i32 = rec.lane(&ui.*.rc, i, 0) as i32;
     if (code < 0) { return; }
@@ -3410,14 +3410,14 @@ fn paint_icon(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
 
 fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
     let t: f64 = ui.*.theme;
-    let gp_: kit.Pal = th.glass_pal(t);
-    let sp_: kit.Pal = th.screen_pal(t);
+    let gp_: zb.Pal = th.glass_pal(t);
+    let sp_: zb.Pal = th.screen_pal(t);
     let k: i64 = rec.kind(&ui.*.rc, i);
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let on_glass: bool = rec.has(&ui.*.rc, i, rec.F_ON_GLASS());
-    let p: kit.Pal = sp_;
+    let p: zb.Pal = sp_;
     if (on_glass) { p = gp_; }
-    let cp: kit.Pal = th.control_pal(p, on_glass);
+    let cp: zb.Pal = th.control_pal(p, on_glass);
     let sa: f64 = 0.0;
     if (on_glass) { sa = pt.SCRIM_A() * (1.0 - p.lt); }
     let sl: i32 = rec.slot(&ui.*.rc, i);
@@ -3634,7 +3634,7 @@ fn shade_band(ui: @borrows_mut *Ui, i: i32, y: f64, h: f64, lv: f64) void {
     pt.row_shade(&ui.*.hs.fb, x0, y, w, h, a);
 }
 
-fn paint_field(ui: @borrows_mut *Ui, i: i32, p: kit.Pal, on_glass: bool) void {
+fn paint_field(ui: @borrows_mut *Ui, i: i32, p: zb.Pal, on_glass: bool) void {
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let sl: i32 = rec.slot(&ui.*.rc, i);
     let kind: i64 = rec.lane(&ui.*.rc, i, 0) as i64;
@@ -3707,7 +3707,7 @@ fn paint_field(ui: @borrows_mut *Ui, i: i32, p: kit.Pal, on_glass: bool) void {
     if (had) { hdr.fb_clip(&ui.*.hs.fb, px0, py0, px1, py1); } else { hdr.fb_unclip(&ui.*.hs.fb); }
 }
 
-fn paint_tabbar(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
+fn paint_tabbar(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let sl: i32 = rec.slot(&ui.*.rc, i);
     let labels: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
@@ -3745,7 +3745,7 @@ fn paint_tabbar(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
     }
 }
 
-fn paint_navbar(ui: @borrows_mut *Ui, i: i32, p: kit.Pal) void {
+fn paint_navbar(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     let f: stk.Frame = stk.frame(&ui.*.st, i);
     let sl: i32 = rec.slot(&ui.*.rc, i);
     let all: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];

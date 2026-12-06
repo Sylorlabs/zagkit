@@ -1,41 +1,55 @@
-// tests/w5_bake.zag — the baked background, GPU against the CPU, pixel for pixel.
+// This fixture bakes a zk Control Centre background both ways and compares the
+// images: art/wallpaper.zag's `field` (the aurora every zk screen is drawn
+// over) plus one zk window surface (zk/paint.zag `glass_surface`, the call
+// zk.window makes, at the Control Centre's size) with its traffic lights and a
+// title. It is the CPU's f64 framebuffer against the GPU's linear f32 one, per
+// channel, over the whole frame. It also proves the bake ran on the GPU rather
+// than falling back (`gp.bakes` must be non-zero) and that the copy every frame
+// starts from carries the same pixels.
 //
-// The wallpaper and the window chrome used to be rasterized on the host once at
-// startup and uploaded. Now the same draws are *recorded* and resolved by the
-// frame executor, and every frame starts from a GPU copy of the result.
-//
-// This fixture bakes the real control-centre background (demo/centre.zag) both
-// ways and compares the images: the CPU's f64 framebuffer against the GPU's
-// linear f32 one, per channel, over the whole frame. It also proves the bake ran
-// on the GPU rather than falling back — `gp.bakes` must be non-zero — and that
-// the copy every frame starts from carries the same pixels.
+// The CPU reference runs the same draw calls with the Gpu handle switched to
+// its CPU backend for the duration, which is exactly the path zk takes when no
+// device is present (glass.shadow, then glass.paint). The staging sizes are
+// zk/host.zag's (800 x 800 backdrop, 680 x 600 panel), the numbers the zk hosts
+// open with.
 //
 // Tolerance is the same as tests/w5_frame.zag's: the CPU uses an approximate
 // sqrt and f64, the GPU exact intrinsics and f32, so the two agree well under one
-// 8-bit code.
-//
-// Expected worst: ~23e-4, on a few antialiased pixels of the artwork's domed
-// hills (the CPU's approximate sqrt on a curved edge); everything else is
-// under 20e-4. It was 92e-4 when the glass window joined the bake because the
-// CPU path drew the window's shadow before snapshotting (so its frost blurred
-// its own shadow into a darker rim); demo/centre.zag now uses
-// glass.paint_shadowed, the GPU's order. `at` and `over_20e-4` locate drift.
+// 8-bit code. `at` and `over_20e-4` locate drift.
 
 @import("std:rt")
 @import("../core/math.zag") as m
 @import("../render/hdr.zag") as hdr
 @import("../render/text.zag") as text
+@import("../render/draw.zag") as draw
 @import("../render/cmds.zag") as cmds
 @import("../render/gpu.zag") as gp
-@import("../ui/kit.zag") as ui
 @import("../ui/type.zag") as tp
-@import("../demo/centre.zag") as appui
+@import("../art/wallpaper.zag") as wp
+@import("../zk/base.zag") as zb
+@import("../zk/paint.zag") as pt
 @import("../core/alloc.zag") as al
 
+fn srgb(r: f64, g: f64, b: f64) m.V3 {
+    return m.v3(wp.lin(r), wp.lin(g), wp.lin(b));
+}
+
+// The static layer: the wallpaper, then the window glass with its chrome.
+fn background(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, p: @borrows *zb.Pal, ty: @borrows *tp.Type) void {
+    wp.field(fb, 0.0);
+    let wx: f64 = 120.0;
+    let wy: f64 = 60.0;
+    pt.glass_surface(gpu, fb, wx, wy, 620.0, 560.0, 28.0, 1, 2, 0.0, 0.0, 0.0, 0.0);
+    draw.fill_circle(fb, wx + 22.0, wy + 22.0, 6.0, srgb(1.00, 0.37, 0.34), 1.0);
+    draw.fill_circle(fb, wx + 42.0, wy + 22.0, 6.0, srgb(1.00, 0.74, 0.18), 1.0);
+    draw.fill_circle(fb, wx + 62.0, wy + 22.0, 6.0, srgb(0.16, 0.78, 0.25), 1.0);
+    let _e: f64 = text.draw(fb, &ty.*.title, wx + 24.0, wy + 84.0, "Control Centre", p.*.text, 1.0);
+}
+
 fn main() i32 {
-    let w: i32 = appui.W();
-    let h: i32 = appui.H();
-    let p: ui.Pal = ui.palette();
+    let w: i32 = wp.W() as i32;
+    let h: i32 = wp.H() as i32;
+    let p: zb.Pal = zb.palette();
     let ty: tp.Type = tp.type_new(1.0);
     if (!tp.type_ok(&ty)) {
         _zag_println("W5-BAKE: SKIP (no font)");
@@ -43,9 +57,10 @@ fn main() i32 {
         return 0;
     }
 
-    // Staging from the app's own sizes (the baked glass window is the largest
-    // surface), the same numbers both hosts open with.
-    let gpu: gp.Gpu = gp.open(gp.backend_metal(), appui.stage_bg_px(1.0), appui.stage_out_px(1.0), w * h, w * h);
+    // Staging from zk/host.zag's sizes (the baked glass window is the largest
+    // surface), the same numbers every zk host opens with.
+    let gpu: gp.Gpu = gp.open(gp.backend_metal(), hdr.fb_px(800, 1.0) * hdr.fb_px(800, 1.0),
+                              hdr.fb_px(680, 1.0) * hdr.fb_px(600, 1.0), w * h, w * h);
     if (!gp.is_gpu(&gpu)) {
         _zag_println("W5-BAKE: SKIP (no GPU)");
         gp.close(&gpu);
@@ -53,11 +68,13 @@ fn main() i32 {
         return 0;
     }
 
-    // ── the CPU reference: the bake the app used to do on the host ──
+    // ── the CPU reference: the same draws, rasterized on the host ──
     let cpu: hdr.Fb = hdr.fb_new(w, h);
     hdr.fb_clear(&cpu, 0.0, 0.0, 0.0);
-    appui.wallpaper(&cpu);
-    appui.window_chrome(&cpu, &p, &ty);
+    let gpu_backend: i32 = gpu.backend;
+    gpu.backend = gp.backend_cpu();
+    background(&cpu, &gpu, &p, &ty);
+    gpu.backend = gpu_backend;
 
     // ── the GPU bake ──
     let fails: i32 = 0;
@@ -74,8 +91,7 @@ fn main() i32 {
     cmds.reset(&rec);
     cmds.glyph_reset(&rec);
     hdr.fb_set_record(&rec, 1);
-    appui.wallpaper(&rec);
-    appui.window_chrome(&rec, &p, &ty);
+    background(&rec, &gpu, &p, &ty);
     hdr.fb_set_record(&rec, 0);
     let ncmd: i32 = cmds.count(&rec);
     if (gp.fbg_bake(&gpu, &rec) == 0) {

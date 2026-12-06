@@ -14,12 +14,14 @@ Branch: `zagkit-unify`. After every finished item, commit and run `git push orig
 - **Cloud:** cloud runners are Linux with no Metal, so the GPU fixtures print SKIP there. The cloud can do design and CPU-path work; GPU checks need the Mac.
 
 ## Build
+The hand-built stack (demo/app.zag, demo/live.zag, demo/centre.zag, ui/kit.zag, tools/build_host.sh, binaries `zagapp` / `zagkit_live`) is retired; the Control Centre is now demo/zk_centre.zag on zk (docs/w7/API.md). One znc at a time, at `nice -n 19`:
 ```bash
-ZNC=$HOME/Documents/zag/zag-poc/znc-macos-arm64; SDK=$(xcrun --show-sdk-path)
-$ZNC demo/app.zag --target macos-arm64 --dynamic -F $SDK/System/Library/Frameworks -framework Metal -framework Foundation -o out/final/zagapp
-out/final/zagapp still out/final/still_2x.png 0 1 1 2     # run from the repo root (font lookup)
-out/final/zagapp frames out/final/fr 0 240 1 2            # step must be 1 to see clicks
-./tools/build_host.sh && out/zagkit_live 0 2              # live window at 2x
+./tools/zkbuild.sh demo/zk_centre.zag                     # offline stills -> out/zk_centre
+out/zk_centre out/still.png dark 2                        # [out.png] [dark|light] [scale]; run from the repo root (font lookup)
+./demo/build_zk_live.sh centre                            # -> out/zk_centre_live (window) + out/zk_centre_replay (offline reference)
+out/zk_centre_replay scratch.png auto 2 --snap-frames 3,40,155 out/fr   # tour frames as PNGs (step 1/30 s, clicks included)
+out/zk_centre_live --script --snap-frames 3,40,155 out/lf  # the same tour in a window (needs a display)
+./demo/build_zk_live.sh centre --run                      # build, then run the window for 8 s
 ```
 
 ## Checklist

@@ -4,15 +4,14 @@
 // roles (zk.Role.text_secondary, zk.Type.footnote); this resolves them per
 // theme (0 dark .. 1 light) and per surface (on glass or on the screen).
 //
-// The glass palette is the Control Centre's panel palette (demo/centre.zag
-// pal_panel): the dark text tiers pulled up so secondary text clears 4.5:1 on
-// clear glass. It is duplicated here until the Control Centre itself moves to
-// zk (phase 2), at which point centre.zag's copy goes.
+// The glass palette is the Control Centre's panel palette (the old hand-built
+// version, pal_panel): the dark text tiers pulled up so secondary text clears 4.5:1 on
+// clear glass.
 
 @import("std:rt")
 @import("../core/math.zag") as m
 @import("../ui/anim.zag") as anim
-@import("../ui/kit.zag") as kit
+@import("base.zag") as zb
 @import("../ui/type.zag") as tp
 @import("../render/hdr.zag") as hdr
 @import("../render/text.zag") as tx
@@ -22,14 +21,14 @@ pub fn srgb(r: f64, g: f64, b: f64) m.V3 { return m.v3(lin(r), lin(g), lin(b)); 
 
 // ── palettes ───────────────────────────────────────────────────────────────
 
-// Text crossing points (demo/centre.zag C_WINDOW / C_PANEL).
+// Text crossing points (the Control Centre window / panel).
 fn C_SCREEN() f64 { return 0.365; }
 fn C_GLASS() f64 { return 0.28; }
 
-pub fn screen_pal(t: f64) kit.Pal { return kit.palette_mix_c(t, C_SCREEN()); }
+pub fn screen_pal(t: f64) zb.Pal { return zb.palette_mix_c(t, C_SCREEN()); }
 
-pub fn glass_pal(t: f64) kit.Pal {
-    let pp: kit.Pal = kit.palette_mix_c(t, C_GLASS());
+pub fn glass_pal(t: f64) zb.Pal {
+    let pp: zb.Pal = zb.palette_mix_c(t, C_GLASS());
     pp.dim = anim.mix_oklab(pp.dim, pp.text, 0.75 * (1.0 - pp.tk));
     return pp;
 }
@@ -42,8 +41,8 @@ pub fn PANEL_WASH_A() f64 { return 0.085; }
 pub fn seg_ink() m.V3 { return srgb(0.13, 0.11, 0.20); }
 
 // Controls' palette: translucent chrome in the frost's colour on dark glass.
-pub fn control_pal(p: kit.Pal, on_glass: bool) kit.Pal {
-    let cp: kit.Pal = p;
+pub fn control_pal(p: zb.Pal, on_glass: bool) zb.Pal {
+    let cp: zb.Pal = p;
     if (on_glass) {
         cp.ink = anim.mix_oklab(panel_wash(), p.ink, p.lt);
         cp.ink_a = m.mix_d(1.15, p.ink_a, p.lt);
@@ -74,7 +73,7 @@ pub fn R_SEPARATOR() i64 { return 8; }
 pub fn R_FILL() i64 { return 9; }
 pub fn R_SUNKEN() i64 { return 10; }
 
-pub fn role_col(p: kit.Pal, r: i64) m.V3 {
+pub fn role_col(p: zb.Pal, r: i64) m.V3 {
     if (r == R_TEXT()) { return p.text; }
     if (r == R_SECONDARY()) { return p.dim; }
     if (r == R_TERTIARY()) { return p.dim; }
@@ -86,13 +85,13 @@ pub fn role_col(p: kit.Pal, r: i64) m.V3 {
     return p.ink;
 }
 
-pub fn role_a(p: kit.Pal, r: i64) f64 {
+pub fn role_a(p: zb.Pal, r: i64) f64 {
     if (r == R_TEXT()) { return 0.96; }
-    if (r == R_SECONDARY()) { return kit.ta(&p, 0.80); }
-    if (r == R_TERTIARY()) { return kit.ta(&p, 0.62); }
-    if (r == R_SEPARATOR()) { return kit.ia(&p, 0.12); }
+    if (r == R_SECONDARY()) { return zb.ta(&p, 0.80); }
+    if (r == R_TERTIARY()) { return zb.ta(&p, 0.62); }
+    if (r == R_SEPARATOR()) { return zb.ia(&p, 0.12); }
     if (r == R_FILL()) { return (0.16 + 0.06 * p.lt) * p.ink_a; }
-    if (r == R_SUNKEN()) { return kit.ia(&p, 0.085); }
+    if (r == R_SUNKEN()) { return zb.ia(&p, 0.085); }
     return 1.0;
 }
 
@@ -186,7 +185,7 @@ pub fn draw_clipped(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: 
 //         (feather 40 pt, never hugging glyphs; see zk/paint.zag row_shade).
 // Fractional levels blend (the live host interpolates cached levels).
 
-pub fn legible_col(p: kit.Pal, c: m.V3, tone: bool, lv: f64) m.V3 {
+pub fn legible_col(p: zb.Pal, c: m.V3, tone: bool, lv: f64) m.V3 {
     if (lv <= 0.0) { return c; }
     let s1: f64 = m.saturate(lv);
     let s2: f64 = m.saturate(lv - 1.0);
@@ -232,7 +231,7 @@ pub fn TONE_WARNING() i64 { return 3; }
 pub fn TONE_DANGER() i64 { return 4; }
 
 // A tone's base hue at full chroma (sRGB system colours).
-pub fn tone_base(p: kit.Pal, tone: i64) m.V3 {
+pub fn tone_base(p: zb.Pal, tone: i64) m.V3 {
     if (tone == TONE_ACCENT()) { return p.accent; }
     if (tone == TONE_SUCCESS()) { return srgb(0.20, 0.78, 0.35); }
     if (tone == TONE_WARNING()) { return srgb(1.00, 0.62, 0.04); }
@@ -242,14 +241,14 @@ pub fn tone_base(p: kit.Pal, tone: i64) m.V3 {
 
 // A tone as text or a glyph on a translucent surface: lightness pinned per
 // theme (light ink on dark glass, deep ink on light) so it keeps 4.5:1.
-pub fn tone_ink(p: kit.Pal, tone: i64) m.V3 {
+pub fn tone_ink(p: zb.Pal, tone: i64) m.V3 {
     if (tone == TONE_NEUTRAL()) { return p.text; }
     return tone_l(tone_base(p, tone), m.mix_d(0.88, 0.42, p.lt), 1.0);
 }
 
 // A tone as a solid fill under white text (buttons, badges): deep enough for
 // 4.5:1 against white in both themes.
-pub fn tone_fill(p: kit.Pal, tone: i64) m.V3 {
+pub fn tone_fill(p: zb.Pal, tone: i64) m.V3 {
     if (tone == TONE_NEUTRAL()) { return tone_l(p.ink, 0.40, 0.0); }
     if (tone == TONE_WARNING()) { return tone_l(tone_base(p, tone), 0.56, 1.0); }
     return tone_l(tone_base(p, tone), 0.53, 1.0);
@@ -302,7 +301,7 @@ pub fn tile_top(c: m.V3) m.V3 {
 }
 
 // A field's / track's sunken fill on this palette.
-pub fn sunken(p: kit.Pal, on_glass: bool) m.V3 {
+pub fn sunken(p: zb.Pal, on_glass: bool) m.V3 {
     if (on_glass) { return anim.mix_oklab(panel_wash(), p.ink, p.lt); }
     return p.ink;
 }

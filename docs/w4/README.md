@@ -1,5 +1,7 @@
 # W4 — the backend, and the two compiler gaps it closed
 
+> Historical (2026-12-06): demo/app.zag, demo/live.zag, demo/centre.zag, ui/kit.zag and tools/build_host.sh named below were retired when the Control Centre moved to zk. Build and run it with `demo/build_zk_live.sh centre` (see docs/w6/TONIGHT.md, Build).
+
 > **Superseded in part by [W5](../w5/README.md)**, which puts the glass material on
 > the GPU and reports the Vulkan situation. This file remains the record of the
 > window and selector work that made it possible.

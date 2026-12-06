@@ -3,7 +3,7 @@
 // Everything here receives a final frame (points) from the layout pass and
 // the animated values zk.zag stepped for it; nothing here chooses a position
 // relative to a sibling. The visual language is the Control Centre's
-// (demo/centre.zag, ui/kit.zag), with the anatomy fixed by construction:
+// (demo/zk_centre.zag), with the anatomy fixed by construction:
 // symmetric glyph slots, one row inset, one separator rule, labels centred on
 // their cap height. Draws go through render/ (recorded for the GPU when the
 // framebuffer is recording, rasterized on the CPU otherwise).
@@ -15,7 +15,7 @@
 @import("../render/glass.zag") as glass
 @import("../render/gpu.zag") as gp
 @import("../ui/anim.zag") as anim
-@import("../ui/kit.zag") as kit
+@import("base.zag") as zb
 @import("../ui/type.zag") as tp
 @import("../ui/icons.zag") as icons
 @import("theme.zag") as th
@@ -146,21 +146,21 @@ pub fn icon_edge(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, id: i32,
 
 // An inset platter: the frost's orchid lifted on dark glass, a white module
 // on light glass.
-pub fn group(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, r: f64) void {
+pub fn group(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, r: f64) void {
     draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(th.panel_wash(), p.white, p.lt),
                   m.mix_d(th.PANEL_WASH_A(), 0.55, p.lt * p.lt));
 }
 
 // A hairline from the text column `x` to the group's trailing edge.
-pub fn separator(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64) void {
-    draw.fill_box(fb, x, y - 0.5, w, 1.0, 0.0, p.ink, kit.ia(&p, 0.09));
+pub fn separator(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64) void {
+    draw.fill_box(fb, x, y - 0.5, w, 1.0, 0.0, p.ink, zb.ia(&p, 0.09));
 }
 
-pub fn divider(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64) void {
-    draw.fill_box(fb, x, y, w, h, 0.0, p.ink, kit.ia(&p, 0.12));
+pub fn divider(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64) void {
+    draw.fill_box(fb, x, y, w, h, 0.0, p.ink, zb.ia(&p, 0.12));
 }
 
-pub fn row_wash(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, r: f64, hot: f64) void {
+pub fn row_wash(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, r: f64, hot: f64) void {
     if (hot <= 0.002) { return; }
     let i: f64 = ROW_WASH_INSET();
     draw.fill_box(fb, x + i, y + i, w - i * 2.0, h - i * 2.0, m.max_d(r - i, 2.0), p.ink, 0.02 * hot * p.ink_a);
@@ -170,7 +170,7 @@ pub fn row_wash(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h:
 
 // A switch in its frame (SWITCH_W x SWITCH_H). sw_on 0..1 (spring), speed is
 // the knob's |velocity| (it stretches along its travel).
-pub fn toggle_switch(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64,
+pub fn toggle_switch(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64,
               sw_on: f64, pressed: f64, speed: f64, hot: f64) void {
     let sw: f64 = SWITCH_W();
     let sh: f64 = SWITCH_H();
@@ -185,7 +185,7 @@ pub fn toggle_switch(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64,
     let gap: f64 = (sh - kd) * 0.5;
     let kx: f64 = m.mix_d(x + gap, x + sw - gap - kw, sw_on);
     let ky: f64 = y + gap + (kd - kh) * 0.5;
-    kit.soft_shadow(fb, kx, ky, kw, kh, kh * 0.5, 3.0, 1.5, 0.18 + 0.10 * p.lt);
+    zb.soft_shadow(fb, kx, ky, kw, kh, kh * 0.5, 3.0, 1.5, 0.18 + 0.10 * p.lt);
     if (p.lt > 0.01) { draw.fill_box(fb, kx - 0.5, ky - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.black, 0.09 * p.lt); }
     draw.fill_box(fb, kx, ky, kw, kh, kh * 0.5, p.white, 1.0);
 }
@@ -197,7 +197,7 @@ pub fn knob_x(x: f64, w: f64, v: f64) f64 {
 }
 
 // A slider track filling its frame's width, centred in its height.
-pub fn track(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+pub fn track(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64,
              v: f64, vel: f64, hot: f64, act: f64) void {
     let thk: f64 = TRACK_H() + act * 2.0;
     let cy: f64 = y + h * 0.5;
@@ -209,7 +209,7 @@ pub fn track(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f6
     let stretch: f64 = m.min_d(m.abs_d(vel) * 9.0, 7.0);
     let kw: f64 = kk * 2.0 + stretch;
     let kh: f64 = kk * 2.0 - stretch * 0.25;
-    kit.soft_shadow(fb, kx - kw * 0.5, cy - kh * 0.5, kw, kh, kh * 0.5, 3.0 + act * 2.0, 1.5 + act * 1.0,
+    zb.soft_shadow(fb, kx - kw * 0.5, cy - kh * 0.5, kw, kh, kh * 0.5, 3.0 + act * 2.0, 1.5 + act * 1.0,
                     0.18 + act * 0.06 + 0.10 * p.lt);
     if (p.lt > 0.01) {
         draw.fill_box(fb, kx - kw * 0.5 - 0.5, cy - kh * 0.5 - 0.5, kw + 1.0, kh + 1.0, kh * 0.5 + 0.5, p.black, 0.09 * p.lt);
@@ -244,12 +244,12 @@ pub fn seg_count(s: @borrows []u8) i32 {
     return n;
 }
 
-// The liquid segmented control (demo/centre.zag segmented_liquid): a glass
+// The liquid segmented control (the Control Centre segmented_liquid): a glass
 // thumb on an under-damped spring that stretches with its velocity, grows a
 // droplet at its destination mid-flight and swells under the finger; labels
 // riding the light chip switch to dark ink, clipped exactly at its edge.
 pub fn segmented(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, ty: @borrows *tp.Type,
-                 p: kit.Pal, x: f64, y: f64, w: f64, h: f64, labels: @borrows []u8,
+                 p: zb.Pal, x: f64, y: f64, w: f64, h: f64, labels: @borrows []u8,
                  cur: f64, vel: f64, sel: i32, hot: f64, prs: f64, mx: f64, my: f64,
                  scrim_a: f64) void {
     let n: i32 = seg_count(labels);
@@ -257,7 +257,7 @@ pub fn segmented(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, ty: @borro
     let r: f64 = h * 0.5;
     scrim(fb, x + SEG_INSET(), y, w - SEG_INSET() * 2.0, h, scrim_a);
     draw.fill_box(fb, x, y, w, h, r, anim.mix_oklab(th.panel_wash(), p.ink, p.lt),
-                  kit.ia(&p, m.mix_d(th.PANEL_WASH_A(), 0.085, p.lt) + hot * 0.01));
+                  zb.ia(&p, m.mix_d(th.PANEL_WASH_A(), 0.085, p.lt) + hot * 0.01));
     let inset: f64 = SEG_INSET();
     let seg: f64 = (w - inset * 2.0) / nf;
     let thh: f64 = h - inset * 2.0;
@@ -307,8 +307,8 @@ pub fn segmented(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, ty: @borro
     let t: i64 = th.T_BODY_STRONG();
     let by: f64 = th.baseline(t, y, h);
     let ink: m.V3 = anim.mix_oklab(p.text, th.seg_ink(), 1.0 - p.tk);
-    let al_on: f64 = kit.ta(&p, 1.0);
-    let al_off: f64 = kit.ta(&p, 0.96);
+    let al_on: f64 = zb.ta(&p, 1.0);
+    let al_off: f64 = zb.ta(&p, 0.96);
     let big: f64 = 100000.0;
     let capt: f64 = by - th.cap_h(t) - 3.0;
     let capb: f64 = by + 5.0;
@@ -339,7 +339,7 @@ pub fn segmented(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, ty: @borro
 
 // The label colour of a button kind. 0 primary, 1 secondary, 2 plain,
 // 3 tinted, 4 destructive, 5 glass.
-pub fn button_ink(p: kit.Pal, kind: i64) m.V3 {
+pub fn button_ink(p: zb.Pal, kind: i64) m.V3 {
     if (kind == 0 || kind == 4) { return p.white; }
     if (kind == 2 || kind == 3) { return th.tone_ink(p, th.TONE_ACCENT()); }
     return p.text;
@@ -347,7 +347,7 @@ pub fn button_ink(p: kit.Pal, kind: i64) m.V3 {
 
 // A capsule button (see button_ink for the kinds). Glass buttons get their
 // lens from zk/look.zag first; this draws the label over it.
-pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
+pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal,
               x: f64, y: f64, w: f64, h: f64, title: @borrows []u8, kind: i64,
               hot: f64, prs: f64) void {
     button_l(fb, ty, p, x, y, w, h, title, kind, hot, prs, 0.0);
@@ -355,7 +355,7 @@ pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
 
 // As button, with the label's legibility level `lv` (zk/theme.zag
 // legible_col): labels on solid fills never need it; the others step up.
-pub fn button_l(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
+pub fn button_l(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal,
                 x: f64, y: f64, w: f64, h: f64, title: @borrows []u8, kind: i64,
                 hot: f64, prs: f64, lv: f64) void {
     let bw: f64 = w * (1.0 + 0.030 * prs);
@@ -367,13 +367,13 @@ pub fn button_l(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
     // every frame, hover and press included.
     let fillc: m.V3 = th.tone_l(p.accent, 0.51, 1.0);
     let fill_a: f64 = 1.0;
-    if (kind == 1) { fillc = p.ink; fill_a = kit.ia(&p, 0.11); }
+    if (kind == 1) { fillc = p.ink; fill_a = zb.ia(&p, 0.11); }
     if (kind == 2 || kind == 5) { fill_a = 0.0; }
     if (kind == 3) { fillc = p.accent; fill_a = m.mix_d(0.14, 0.14, p.lt); }
     if (kind == 4) { fillc = th.tone_fill(p, th.TONE_DANGER()); }
     let ink: m.V3 = button_ink(p, kind);
     if (kind != 0 && kind != 4) { ink = th.legible_col(p, ink, kind == 2 || kind == 3, lv); }
-    if (kind == 0 || kind == 4) { kit.soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12); }
+    if (kind == 0 || kind == 4) { zb.soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12); }
     let k: f64 = 1.0 + hot * 0.08 + prs * 0.06;
     if (fill_a > 0.0) {
         draw.fill_box(fb, bx, by, bw, bh, r, m.v3(fillc.x * k, fillc.y * k, fillc.z * k),
@@ -388,6 +388,6 @@ pub fn button_l(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
 }
 
 // A scroll indicator: a soft capsule over the content.
-pub fn indicator(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, vis: f64) void {
+pub fn indicator(fb: @borrows_mut *hdr.Fb, p: zb.Pal, x: f64, y: f64, w: f64, h: f64, vis: f64) void {
     draw.fill_box(fb, x, y, w, h, m.min_d(w, h) * 0.5, p.ink, m.mix_d(0.42, 0.36, p.lt) * vis * p.ink_a);
 }

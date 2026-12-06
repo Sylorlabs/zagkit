@@ -1,5 +1,7 @@
 # W5 — GPU backends, and the material bug they exposed
 
+> Historical (2026-12-06): demo/app.zag, demo/live.zag, demo/centre.zag, ui/kit.zag and tools/build_host.sh named below were retired when the Control Centre moved to zk. Build and run it with `demo/build_zk_live.sh centre` (see docs/w6/TONIGHT.md, Build).
+
 The glass material now runs on the Metal GPU for every glass surface in the app,
 and it is verified against the CPU material numerically rather than by eye.
 Getting there turned up three bugs — one in the CPU material and two in the GPU
