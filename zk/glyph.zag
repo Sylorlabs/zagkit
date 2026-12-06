@@ -1,0 +1,244 @@
+// zk/glyph.zag — zk's vector glyphs: SF-Symbols-style rounded line icons built
+// from render/ primitives (capsules, rings, discs), so they draw identically on
+// the CPU and the GPU and scale to any slot without a bake.
+//
+// Every glyph is designed on a 24-unit grid centred on (12, 12) with a 2-unit
+// stroke (1.67 pt in a 20 pt slot, SF Symbols' regular weight) and round caps
+// and joins. Strokes are drawn opaque: overlapping capsules at a join would
+// double-cover under a translucent alpha, so a glyph takes its colour, not an
+// alpha (the caller passes the role colour; `a` scales only single-primitive
+// parts). The atlas icons (ui/icons.zag) stay for the Control Centre set.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+
+// Glyph ids (zk.zag maps zk.Icon onto these).
+pub fn G_CHEVRON() i32 { return 1; }
+pub fn G_CHEVRON_LEFT() i32 { return 2; }
+pub fn G_CHEVRON_DOWN() i32 { return 3; }
+pub fn G_UPDOWN() i32 { return 4; }
+pub fn G_PLUS() i32 { return 5; }
+pub fn G_MINUS() i32 { return 6; }
+pub fn G_XMARK() i32 { return 7; }
+pub fn G_SEARCH() i32 { return 8; }
+pub fn G_PERSON() i32 { return 9; }
+pub fn G_GEAR() i32 { return 10; }
+pub fn G_BELL() i32 { return 11; }
+pub fn G_CHAT() i32 { return 12; }
+pub fn G_HOME() i32 { return 13; }
+pub fn G_MAIL() i32 { return 14; }
+pub fn G_LOCK() i32 { return 15; }
+pub fn G_PHOTO() i32 { return 16; }
+pub fn G_HEART() i32 { return 17; }
+pub fn G_ARROW_UP() i32 { return 18; }
+pub fn G_ELLIPSIS() i32 { return 19; }
+pub fn G_WIFI() i32 { return 20; }
+pub fn G_BLUETOOTH() i32 { return 21; }
+pub fn G_CLOCK() i32 { return 22; }
+pub fn G_TRASH() i32 { return 23; }
+pub fn G_CHECK() i32 { return 24; }
+pub fn G_STAR() i32 { return 25; }
+pub fn G_BOLT() i32 { return 26; }
+
+// A glyph pen: origin and unit (points per grid unit).
+struct Pen {
+    ox: f64,
+    oy: f64,
+    u: f64,
+    sw: f64,   // stroke radius (half the stroke width), points
+}
+
+fn pen(cx: f64, cy: f64, size: f64) Pen {
+    let u: f64 = size / 24.0;
+    return Pen{ .ox = cx - 12.0 * u, .oy = cy - 12.0 * u, .u = u, .sw = u };
+}
+
+fn ln(fb: @borrows_mut *hdr.Fb, p: Pen, x0: f64, y0: f64, x1: f64, y1: f64, c: m.V3) void {
+    draw.capsule(fb, p.ox + x0 * p.u, p.oy + y0 * p.u, p.ox + x1 * p.u, p.oy + y1 * p.u, p.sw, c, 1.0);
+}
+
+fn dot(fb: @borrows_mut *hdr.Fb, p: Pen, x: f64, y: f64, r: f64, c: m.V3, a: f64) void {
+    draw.fill_circle(fb, p.ox + x * p.u, p.oy + y * p.u, r * p.u, c, a);
+}
+
+// A stroked rounded box in grid units (outline centred on the box edge).
+fn rbox(fb: @borrows_mut *hdr.Fb, p: Pen, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, c: m.V3, a: f64) void {
+    draw.stroke_box(fb, p.ox + x0 * p.u, p.oy + y0 * p.u, (x1 - x0) * p.u, (y1 - y0) * p.u,
+                    r * p.u, p.sw * 2.0, c, a);
+}
+
+fn ring(fb: @borrows_mut *hdr.Fb, p: Pen, x: f64, y: f64, r: f64, c: m.V3, a: f64) void {
+    rbox(fb, p, x - r, y - r, x + r, y + r, r, c, a);
+}
+
+// An arc of radius r (grid units) from angle a0 to a1 (radians, 0 = +x,
+// clockwise on screen since y grows down), as abutting capsules.
+fn arc(fb: @borrows_mut *hdr.Fb, p: Pen, x: f64, y: f64, r: f64, a0: f64, a1: f64, c: m.V3) void {
+    arc_pt(fb, p.ox + x * p.u, p.oy + y * p.u, r * p.u, a0, a1, p.sw, c);
+}
+
+// The same in points: an arc of radius r around (cx, cy), stroke radius sr.
+pub fn arc_pt(fb: @borrows_mut *hdr.Fb, cx: f64, cy: f64, r: f64, a0: f64, a1: f64, sr: f64, c: m.V3) void {
+    let span: f64 = a1 - a0;
+    if (span < 0.0) { span = 0.0 - span; }
+    let n: i32 = (span * r / 2.0) as i32 + 2;
+    if (n > 96) { n = 96; }
+    let px: f64 = cx + m.cos_d(a0) * r;
+    let py: f64 = cy + m.sin_d(a0) * r;
+    let k: i32 = 1;
+    while (k <= n) {
+        let t: f64 = a0 + (a1 - a0) * (k as f64) / (n as f64);
+        let qx: f64 = cx + m.cos_d(t) * r;
+        let qy: f64 = cy + m.sin_d(t) * r;
+        draw.capsule(fb, px, py, qx, qy, sr, c, 1.0);
+        px = qx;
+        py = qy;
+        k = k + 1;
+    }
+}
+
+fn deg(d: f64) f64 { return d * m.pi() / 180.0; }
+
+// Draw glyph `id` centred on (cx, cy) in a `size` pt slot.
+pub fn draw_glyph(fb: @borrows_mut *hdr.Fb, id: i32, cx: f64, cy: f64, size: f64, c: m.V3, a: f64) void {
+    let p: Pen = pen(cx, cy, size);
+    if (id == G_CHEVRON()) {
+        ln(fb, p, 9.0, 5.0, 16.0, 12.0, c);
+        ln(fb, p, 16.0, 12.0, 9.0, 19.0, c);
+    } else if (id == G_CHEVRON_LEFT()) {
+        ln(fb, p, 15.0, 5.0, 8.0, 12.0, c);
+        ln(fb, p, 8.0, 12.0, 15.0, 19.0, c);
+    } else if (id == G_CHEVRON_DOWN()) {
+        ln(fb, p, 5.0, 9.0, 12.0, 16.0, c);
+        ln(fb, p, 12.0, 16.0, 19.0, 9.0, c);
+    } else if (id == G_UPDOWN()) {
+        ln(fb, p, 7.5, 9.5, 12.0, 5.0, c);
+        ln(fb, p, 12.0, 5.0, 16.5, 9.5, c);
+        ln(fb, p, 7.5, 14.5, 12.0, 19.0, c);
+        ln(fb, p, 12.0, 19.0, 16.5, 14.5, c);
+    } else if (id == G_PLUS()) {
+        ln(fb, p, 12.0, 4.5, 12.0, 19.5, c);
+        ln(fb, p, 4.5, 12.0, 19.5, 12.0, c);
+    } else if (id == G_MINUS()) {
+        draw.capsule(fb, p.ox + 4.5 * p.u, cy, p.ox + 19.5 * p.u, cy, p.sw, c, a);
+    } else if (id == G_XMARK()) {
+        ln(fb, p, 6.0, 6.0, 18.0, 18.0, c);
+        ln(fb, p, 18.0, 6.0, 6.0, 18.0, c);
+    } else if (id == G_SEARCH()) {
+        ring(fb, p, 10.5, 10.5, 6.5, c, 1.0);
+        ln(fb, p, 15.4, 15.4, 20.0, 20.0, c);
+    } else if (id == G_PERSON()) {
+        ring(fb, p, 12.0, 7.5, 4.0, c, 1.0);
+        arc(fb, p, 12.0, 21.5, 7.5, deg(180.0), deg(360.0), c);
+    } else if (id == G_GEAR()) {
+        ring(fb, p, 12.0, 12.0, 3.0, c, 1.0);
+        ring(fb, p, 12.0, 12.0, 7.0, c, 1.0);
+        let k: i32 = 0;
+        while (k < 8) {
+            let t: f64 = deg(22.5 + 45.0 * (k as f64));
+            let x0: f64 = 12.0 + m.cos_d(t) * 8.4;
+            let y0: f64 = 12.0 + m.sin_d(t) * 8.4;
+            let x1: f64 = 12.0 + m.cos_d(t) * 9.9;
+            let y1: f64 = 12.0 + m.sin_d(t) * 9.9;
+            draw.capsule(fb, p.ox + x0 * p.u, p.oy + y0 * p.u, p.ox + x1 * p.u, p.oy + y1 * p.u, p.sw * 1.45, c, 1.0);
+            k = k + 1;
+        }
+    } else if (id == G_BELL()) {
+        arc(fb, p, 12.0, 10.5, 6.0, deg(180.0), deg(360.0), c);
+        ln(fb, p, 6.0, 10.5, 6.0, 15.5, c);
+        ln(fb, p, 18.0, 10.5, 18.0, 15.5, c);
+        ln(fb, p, 6.0, 15.5, 4.0, 17.5, c);
+        ln(fb, p, 18.0, 15.5, 20.0, 17.5, c);
+        ln(fb, p, 4.0, 17.5, 20.0, 17.5, c);
+        arc(fb, p, 12.0, 19.0, 2.2, deg(20.0), deg(160.0), c);
+        dot(fb, p, 12.0, 3.6, 1.1, c, 1.0);
+    } else if (id == G_CHAT()) {
+        rbox(fb, p, 3.0, 4.0, 21.0, 17.0, 6.0, c, 1.0);
+        ln(fb, p, 7.5, 17.0, 5.5, 21.0, c);
+        ln(fb, p, 5.5, 21.0, 11.0, 17.0, c);
+    } else if (id == G_HOME()) {
+        ln(fb, p, 3.0, 11.5, 12.0, 3.5, c);
+        ln(fb, p, 12.0, 3.5, 21.0, 11.5, c);
+        ln(fb, p, 5.5, 9.5, 5.5, 20.0, c);
+        ln(fb, p, 18.5, 9.5, 18.5, 20.0, c);
+        ln(fb, p, 5.5, 20.0, 18.5, 20.0, c);
+        ln(fb, p, 10.0, 20.0, 10.0, 14.5, c);
+        ln(fb, p, 10.0, 14.5, 14.0, 14.5, c);
+        ln(fb, p, 14.0, 14.5, 14.0, 20.0, c);
+    } else if (id == G_MAIL()) {
+        rbox(fb, p, 2.5, 5.0, 21.5, 19.0, 3.0, c, 1.0);
+        ln(fb, p, 3.5, 6.5, 12.0, 13.0, c);
+        ln(fb, p, 12.0, 13.0, 20.5, 6.5, c);
+    } else if (id == G_LOCK()) {
+        rbox(fb, p, 5.0, 10.5, 19.0, 21.0, 2.5, c, 1.0);
+        arc(fb, p, 12.0, 8.0, 4.0, deg(180.0), deg(360.0), c);
+        ln(fb, p, 8.0, 8.0, 8.0, 10.5, c);
+        ln(fb, p, 16.0, 8.0, 16.0, 10.5, c);
+        dot(fb, p, 12.0, 15.6, 1.4, c, 1.0);
+    } else if (id == G_PHOTO()) {
+        rbox(fb, p, 2.5, 4.5, 21.5, 19.5, 3.5, c, 1.0);
+        ln(fb, p, 5.5, 16.5, 10.0, 11.5, c);
+        ln(fb, p, 10.0, 11.5, 14.0, 15.5, c);
+        ln(fb, p, 14.0, 15.5, 16.0, 13.5, c);
+        ln(fb, p, 16.0, 13.5, 18.5, 16.0, c);
+        dot(fb, p, 16.0, 8.8, 1.7, c, 1.0);
+    } else if (id == G_HEART()) {
+        // A filled heart: two lobes and a tapered body.
+        dot(fb, p, 8.2, 9.2, 4.6, c, 1.0);
+        dot(fb, p, 15.8, 9.2, 4.6, c, 1.0);
+        dot(fb, p, 12.0, 12.6, 4.2, c, 1.0);
+        draw.capsule(fb, p.ox + 7.0 * p.u, p.oy + 13.0 * p.u, p.ox + 12.0 * p.u, p.oy + 18.6 * p.u, 2.6 * p.u, c, 1.0);
+        draw.capsule(fb, p.ox + 17.0 * p.u, p.oy + 13.0 * p.u, p.ox + 12.0 * p.u, p.oy + 18.6 * p.u, 2.6 * p.u, c, 1.0);
+    } else if (id == G_ARROW_UP()) {
+        ln(fb, p, 12.0, 19.0, 12.0, 5.5, c);
+        ln(fb, p, 6.0, 11.0, 12.0, 5.0, c);
+        ln(fb, p, 12.0, 5.0, 18.0, 11.0, c);
+    } else if (id == G_ELLIPSIS()) {
+        dot(fb, p, 6.0, 12.0, 1.7, c, a);
+        dot(fb, p, 12.0, 12.0, 1.7, c, a);
+        dot(fb, p, 18.0, 12.0, 1.7, c, a);
+    } else if (id == G_WIFI()) {
+        arc(fb, p, 12.0, 19.0, 4.5, deg(225.0), deg(315.0), c);
+        arc(fb, p, 12.0, 19.0, 9.0, deg(225.0), deg(315.0), c);
+        arc(fb, p, 12.0, 19.5, 13.5, deg(228.0), deg(312.0), c);
+        dot(fb, p, 12.0, 19.0, 1.6, c, 1.0);
+    } else if (id == G_BLUETOOTH()) {
+        ln(fb, p, 12.0, 3.0, 12.0, 21.0, c);
+        ln(fb, p, 12.0, 3.0, 17.0, 7.5, c);
+        ln(fb, p, 17.0, 7.5, 7.0, 16.5, c);
+        ln(fb, p, 7.0, 7.5, 17.0, 16.5, c);
+        ln(fb, p, 17.0, 16.5, 12.0, 21.0, c);
+    } else if (id == G_CLOCK()) {
+        ring(fb, p, 12.0, 12.0, 9.0, c, 1.0);
+        ln(fb, p, 12.0, 6.5, 12.0, 12.0, c);
+        ln(fb, p, 12.0, 12.0, 15.5, 14.0, c);
+    } else if (id == G_TRASH()) {
+        ln(fb, p, 4.0, 6.5, 20.0, 6.5, c);
+        ln(fb, p, 9.5, 3.5, 14.5, 3.5, c);
+        ln(fb, p, 6.0, 6.5, 7.0, 20.0, c);
+        ln(fb, p, 18.0, 6.5, 17.0, 20.0, c);
+        ln(fb, p, 7.0, 20.0, 17.0, 20.0, c);
+        ln(fb, p, 10.0, 10.0, 10.3, 16.5, c);
+        ln(fb, p, 14.0, 10.0, 13.7, 16.5, c);
+    } else if (id == G_CHECK()) {
+        ln(fb, p, 5.0, 12.5, 9.8, 17.5, c);
+        ln(fb, p, 9.8, 17.5, 19.0, 6.5, c);
+    } else if (id == G_STAR()) {
+        // Five spokes from the centre, filled by a disc: a soft star.
+        dot(fb, p, 12.0, 12.6, 4.6, c, 1.0);
+        let k: i32 = 0;
+        while (k < 5) {
+            let t: f64 = deg(270.0 + 72.0 * (k as f64));
+            draw.capsule(fb, p.ox + 12.0 * p.u, p.oy + 12.6 * p.u,
+                         p.ox + (12.0 + m.cos_d(t) * 8.4) * p.u, p.oy + (12.6 + m.sin_d(t) * 8.4) * p.u,
+                         1.7 * p.u, c, 1.0);
+            k = k + 1;
+        }
+    } else if (id == G_BOLT()) {
+        ln(fb, p, 13.5, 2.5, 6.5, 13.5, c);
+        ln(fb, p, 6.5, 13.5, 17.5, 10.5, c);
+        ln(fb, p, 17.5, 10.5, 10.5, 21.5, c);
+    }
+}

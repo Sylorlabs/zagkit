@@ -1,0 +1,291 @@
+// zk/look.zag — how the phase 2 components look, given their laid-out frames.
+//
+// Same contract as zk/paint.zag: every function receives a final frame
+// (points) and the animated values zk.zag stepped for it; nothing here picks a
+// position relative to a sibling. Colours come from zk/theme.zag roles and
+// tones; the only numbers are each component's own anatomy.
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../render/hdr.zag") as hdr
+@import("../render/draw.zag") as draw
+@import("../render/gpu.zag") as gp
+@import("../render/glass.zag") as glass
+@import("../ui/anim.zag") as anim
+@import("../ui/kit.zag") as kit
+@import("../ui/type.zag") as tp
+@import("theme.zag") as th
+@import("glyph.zag") as gl
+
+// ── anatomy ────────────────────────────────────────────────────────────────
+
+pub fn TILE() f64 { return 30.0; }          // list-row leading tile
+pub fn TILE_R() f64 { return 8.0; }
+pub fn CHECK() f64 { return 20.0; }         // checkbox square
+pub fn FIELD_R() f64 { return 10.0; }       // text field corner (Radius.md)
+pub fn FIELD_PAD() f64 { return 12.0; }     // text inset inside a field (Space.sp3)
+pub fn SEARCH_LEAD() f64 { return 34.0; }   // text column after the magnifier
+pub fn BUBBLE_R() f64 { return 18.0; }
+pub fn CARET_W() f64 { return 2.0; }
+
+// ── small helpers ──────────────────────────────────────────────────────────
+
+fn text_w(ty: @borrows *tp.Type, t: i64, s: @borrows []u8) f64 { return th.width(ty, t, s); }
+
+// Text centred in a box on its cap height.
+pub fn text_centred(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: f64, y: f64, w: f64, h: f64,
+                    s: @borrows []u8, c: m.V3, a: f64) void {
+    let tw: f64 = text_w(ty, t, s);
+    th.draw(fb, ty, t, x + (w - tw) * 0.5, th.baseline(t, y, h), s, c, a);
+}
+
+// A glyph's colour for a disabled control: the ink pulled toward the surface
+// (glyphs draw opaque, see zk/glyph.zag).
+pub fn muted(p: kit.Pal, c: m.V3) m.V3 {
+    let bg: m.V3 = p.black;
+    if (p.lt > 0.5) { bg = p.white; }
+    return anim.mix_oklab(c, bg, 0.62);
+}
+
+// ── list rows, tiles ──────────────────────────────────────────────────────
+
+// A coloured rounded tile with a white glyph (Settings-style leading icon).
+pub fn tile(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, col: m.V3) void {
+    let s: f64 = m.min_d(w, h);
+    let tx: f64 = x + (w - s) * 0.5;
+    let ty_: f64 = y + (h - s) * 0.5;
+    draw.vgrad_box(fb, tx, ty_, s, s, TILE_R() * s / TILE(), th.tile_top(col), col, 1.0, 1.0);
+}
+
+// Pressed / hovered wash over a row (inside the group's platter).
+pub fn row_press(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, hot: f64, prs: f64) void {
+    let a: f64 = (0.03 * hot + 0.07 * prs) * p.ink_a;
+    if (a <= 0.002) { return; }
+    draw.fill_box(fb, x + 4.0, y + 4.0, w - 8.0, h - 8.0, 10.0, p.ink, a);
+}
+
+// ── badges, pills, avatars ────────────────────────────────────────────────
+
+pub fn badge(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+             s: @borrows []u8) void {
+    draw.fill_box(fb, x, y, w, h, h * 0.5, th.tone_fill(p, th.TONE_DANGER()), 1.0);
+    text_centred(fb, ty, th.T_LABEL(), x, y, w, h, s, p.white, 1.0);
+}
+
+pub fn pill(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+            s: @borrows []u8, tone: i64) void {
+    let base: m.V3 = th.tone_base(p, tone);
+    let fa: f64 = m.mix_d(0.24, 0.16, p.lt);
+    if (tone == th.TONE_NEUTRAL()) { fa = kit.ia(&p, 0.12); }
+    draw.fill_box(fb, x, y, w, h, h * 0.5, base, fa);
+    let ink: m.V3 = th.tone_ink(p, tone);
+    // A 6 pt status dot leads the label.
+    draw.fill_circle(fb, x + 10.0 + 3.0, y + h * 0.5, 3.0, ink, 1.0);
+    th.draw(fb, ty, th.T_LABEL(), x + 10.0 + 6.0 + 6.0, th.baseline(th.T_LABEL(), y, h), s, ink, 1.0);
+}
+
+pub fn avatar(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, x: f64, y: f64, w: f64, h: f64,
+              s: @borrows []u8, hue: i64, t: i64) void {
+    let col: m.V3 = th.tile_col(hue);
+    draw.vgrad_box(fb, x, y, w, h, w * 0.5, th.tile_top(col), col, 1.0, 1.0);
+    text_centred(fb, ty, t, x, y, w, h, s, m.v3(1.0, 1.0, 1.0), 1.0);
+}
+
+// ── progress ───────────────────────────────────────────────────────────────
+
+pub fn progress(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w: f64, h: f64, v: f64) void {
+    let thk: f64 = 6.0;
+    let ty_: f64 = y + (h - thk) * 0.5;
+    draw.fill_box(fb, x, ty_, w, thk, thk * 0.5, cp.ink, (0.16 + 0.06 * p.lt) * cp.ink_a);
+    let fw: f64 = m.max_d(thk, w * m.saturate(v));
+    if (v > 0.001) {
+        draw.hgrad_box(fb, x, ty_, fw, thk, thk * 0.5, th.tone_l(p.accent, 0.70, 0.9), p.accent, 1.0);
+    }
+}
+
+// A circular progress ring (v 0..1) or, with spin >= 0, a spinner at phase spin.
+pub fn ring(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+            v: f64, spin: f64) void {
+    let d: f64 = m.min_d(w, h);
+    let cx: f64 = x + w * 0.5;
+    let cy: f64 = y + h * 0.5;
+    if (spin >= 0.0) {
+        // Eight spokes, the lead one strongest (the classic activity indicator).
+        let k: i32 = 0;
+        let r0: f64 = d * 0.24;
+        let r1: f64 = d * 0.44;
+        let sr: f64 = m.max_d(d * 0.045, 1.0);
+        while (k < 8) {
+            let t: f64 = (spin + (k as f64) / 8.0) * 2.0 * m.pi();
+            let a: f64 = 0.18 + 0.82 * ((k as f64) / 7.0);
+            draw.capsule(fb, cx + m.cos_d(t) * r0, cy + m.sin_d(t) * r0, cx + m.cos_d(t) * r1, cy + m.sin_d(t) * r1,
+                         sr, p.text, a * kit.ta(&p, 0.80));
+            k = k + 1;
+        }
+        return;
+    }
+    let sw: f64 = m.clamp_d(d * 0.11, 3.0, 6.0);
+    let r: f64 = d * 0.5 - sw * 0.5;
+    draw.stroke_box(fb, cx - r, cy - r, r * 2.0, r * 2.0, r, sw, cp.ink, (0.16 + 0.06 * p.lt) * cp.ink_a);
+    let vv: f64 = m.saturate(v);
+    if (vv > 0.002) {
+        let a0: f64 = 0.0 - m.half_pi();
+        gl.arc_pt(fb, cx, cy, r, a0, a0 + vv * 2.0 * m.pi(), sw * 0.5, p.accent);
+    }
+}
+
+// ── text fields ────────────────────────────────────────────────────────────
+
+// The field's box: sunken fill, hairline, focus ring. kind 0 field, 1 search.
+pub fn field_box(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64,
+                 kind: i64, focus: f64, hot: f64) void {
+    let r: f64 = FIELD_R();
+    if (kind >= 1) { r = h * 0.5; }
+    let sk: m.V3 = th.sunken(p, on_glass);
+    let fa: f64 = m.mix_d(th.PANEL_WASH_A() * 1.2, 0.055, p.lt) + hot * 0.015;
+    if (!on_glass) { fa = kit.ia(&p, 0.07) + hot * 0.015; }
+    draw.fill_box(fb, x, y, w, h, r, sk, fa * (1.0 - 0.25 * focus) + 0.0);
+    if (p.lt > 0.5) { draw.fill_box(fb, x, y, w, h, r, p.white, 0.55 * focus); }
+    draw.stroke_box(fb, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r - 0.5, 1.0, p.ink, kit.ia(&p, 0.10) * (1.0 - focus));
+    if (focus > 0.01) {
+        draw.stroke_box(fb, x - 1.5, y - 1.5, w + 3.0, h + 3.0, r + 1.5, 3.0, p.accent, 0.85 * focus);
+    }
+    if (kind == 1) {
+        gl.draw_glyph(fb, gl.G_SEARCH(), x + 18.0, y + h * 0.5, 17.0, p.dim, 1.0);
+    }
+}
+
+// The caret: a 2 pt accent bar the height of the body line.
+pub fn caret(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, h: f64) void {
+    let ch: f64 = 20.0;
+    draw.fill_box(fb, x - CARET_W() * 0.5, y + (h - ch) * 0.5, CARET_W(), ch, 1.0, p.accent, 1.0);
+}
+
+pub fn selection(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x0: f64, x1: f64, y: f64, h: f64) void {
+    let ch: f64 = 20.0;
+    draw.fill_box(fb, x0, y + (h - ch) * 0.5, x1 - x0, ch, 3.0, p.accent, m.mix_d(0.42, 0.26, p.lt));
+}
+
+// n password dots from x, centred on the field's line.
+pub fn dots(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, cy: f64, n: i32) void {
+    let i: i32 = 0;
+    while (i < n) {
+        draw.fill_circle(fb, x + 4.0 + 10.0 * (i as f64), cy, 3.5, p.text, 0.92);
+        i = i + 1;
+    }
+}
+
+pub fn DOT_W() f64 { return 10.0; }
+
+// ── stepper, checkbox ──────────────────────────────────────────────────────
+
+pub fn stepper(fb: @borrows_mut *hdr.Fb, p: kit.Pal, cp: kit.Pal, x: f64, y: f64, w: f64, h: f64,
+               can_dec: bool, can_inc: bool, hot_l: f64, hot_r: f64, prs_l: f64, prs_r: f64) void {
+    let r: f64 = h * 0.5;
+    draw.fill_box(fb, x, y, w, h, r, cp.ink, kit.ia(&p, 0.12) * cp.ink_a / p.ink_a);
+    let half: f64 = w * 0.5;
+    if (hot_l + prs_l > 0.002) {
+        draw.fill_box(fb, x + 2.0, y + 2.0, half - 2.0, h - 4.0, r - 2.0, p.ink, (0.04 * hot_l + 0.08 * prs_l) * p.ink_a);
+    }
+    if (hot_r + prs_r > 0.002) {
+        draw.fill_box(fb, x + half, y + 2.0, half - 2.0, h - 4.0, r - 2.0, p.ink, (0.04 * hot_r + 0.08 * prs_r) * p.ink_a);
+    }
+    draw.fill_box(fb, x + half - 0.5, y + h * 0.25, 1.0, h * 0.5, 0.0, p.ink, kit.ia(&p, 0.16));
+    let cl: m.V3 = p.text;
+    if (!can_dec) { cl = muted(p, p.text); }
+    let cr: m.V3 = p.text;
+    if (!can_inc) { cr = muted(p, p.text); }
+    gl.draw_glyph(fb, gl.G_MINUS(), x + half * 0.5, y + h * 0.5, 18.0, cl, 1.0);
+    gl.draw_glyph(fb, gl.G_PLUS(), x + half * 1.5, y + h * 0.5, 18.0, cr, 1.0);
+}
+
+pub fn checkbox(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, on: f64, hot: f64) void {
+    let s: f64 = CHECK();
+    let bx: f64 = x + (w - s) * 0.5;
+    let by: f64 = y + (h - s) * 0.5;
+    let r: f64 = 6.0;
+    let fill: f64 = m.smoothstep(0.0, 1.0, on);
+    draw.fill_box(fb, bx, by, s, s, r, p.ink, (kit.ia(&p, 0.06) + hot * 0.03) * (1.0 - fill));
+    draw.stroke_box(fb, bx + 0.75, by + 0.75, s - 1.5, s - 1.5, r - 0.75, 1.5, p.ink, kit.ia(&p, 0.42) * (1.0 - fill));
+    if (fill > 0.01) {
+        draw.fill_box(fb, bx, by, s, s, r, th.tone_fill(p, th.TONE_ACCENT()), fill);
+        if (fill > 0.5) { gl.draw_glyph(fb, gl.G_CHECK(), bx + s * 0.5, by + s * 0.5, 15.0, p.white, 1.0); }
+    }
+}
+
+// ── surfaces ───────────────────────────────────────────────────────────────
+
+pub fn scrim(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, t: f64) void {
+    if (t <= 0.002) { return; }
+    draw.fill_box(fb, x, y, w, h, 0.0, p.black, m.mix_d(0.36, 0.20, p.lt) * t);
+}
+
+pub fn grabber(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64) void {
+    draw.fill_box(fb, x + w * 0.5 - 18.0, y + 8.0, 36.0, 5.0, 2.5, p.ink, kit.ia(&p, 0.30));
+}
+
+// A chat bubble's platter. me: the accent, deep enough for white text.
+pub fn bubble(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64, me: bool) void {
+    let r: f64 = m.min_d(BUBBLE_R(), h * 0.5);
+    if (me) {
+        draw.vgrad_box(fb, x, y, w, h, r, th.tone_l(p.accent, 0.52, 1.0), th.tone_l(p.accent, 0.47, 1.0), 1.0, 1.0);
+        return;
+    }
+    let c: m.V3 = th.sunken(p, on_glass);
+    let a: f64 = m.mix_d(0.13, 0.62, p.lt);
+    if (p.lt > 0.5) { c = p.white; }
+    draw.fill_box(fb, x, y, w, h, r, c, a);
+}
+
+pub fn typing(fb: @borrows_mut *hdr.Fb, p: kit.Pal, on_glass: bool, x: f64, y: f64, w: f64, h: f64, phase: f64) void {
+    bubble(fb, p, on_glass, x, y, w, h, false);
+    let i: i32 = 0;
+    while (i < 3) {
+        let t: f64 = phase * 2.0 * m.pi() - (i as f64) * 0.9;
+        let a: f64 = 0.45 + 0.35 * (0.5 + 0.5 * m.sin_d(t));
+        draw.fill_circle(fb, x + w * 0.5 + ((i - 1) as f64) * 10.0, y + h * 0.5, 3.6, p.text, a * kit.ta(&p, 0.8));
+        i = i + 1;
+    }
+}
+
+// Procedural artwork: a three-stop gradient tile with a soft light (album art,
+// photo placeholders). art: 0 sunset 1 ocean 2 forest 3 grape 4 ember 5 mono.
+pub fn artwork(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, r: f64, art: i64) void {
+    let a: m.V3 = th.srgb(1.00, 0.55, 0.36);
+    let b: m.V3 = th.srgb(0.85, 0.22, 0.48);
+    let c: m.V3 = th.srgb(0.30, 0.12, 0.45);
+    if (art == 1) { a = th.srgb(0.36, 0.86, 0.95); b = th.srgb(0.12, 0.45, 0.90); c = th.srgb(0.08, 0.14, 0.42); }
+    if (art == 2) { a = th.srgb(0.78, 0.92, 0.48); b = th.srgb(0.18, 0.62, 0.42); c = th.srgb(0.05, 0.25, 0.22); }
+    if (art == 3) { a = th.srgb(0.98, 0.70, 0.95); b = th.srgb(0.58, 0.36, 0.92); c = th.srgb(0.22, 0.13, 0.50); }
+    if (art == 4) { a = th.srgb(1.00, 0.86, 0.40); b = th.srgb(0.98, 0.42, 0.14); c = th.srgb(0.50, 0.08, 0.10); }
+    if (art == 5) { a = th.srgb(0.86, 0.87, 0.90); b = th.srgb(0.46, 0.48, 0.54); c = th.srgb(0.13, 0.14, 0.17); }
+    draw.vgrad_box(fb, x, y, w, h, r, a, c, 1.0, 1.0);
+    draw.hgrad_box(fb, x, y, w, h, r, b, c, 0.55);
+    draw.glow(fb, x + w * 0.30, y + h * 0.28, m.max_d(w, h) * 0.55, a, 0.55, 2.2);
+    draw.stroke_box(fb, x + 0.5, y + 0.5, w - 1.0, h - 1.0, m.max_d(r - 0.5, 0.0), 1.0, m.v3(1.0, 1.0, 1.0), 0.10);
+}
+
+// The selected tab's platter inside the tab bar (a soft light lens).
+pub fn tab_pill(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64) void {
+    draw.fill_box(fb, x, y, w, h, h * 0.5, p.ink, m.mix_d(0.11, 0.07, p.lt) * p.ink_a / m.max_d(p.ink_a, 0.01));
+    if (p.lt > 0.5) { draw.fill_box(fb, x, y, w, h, h * 0.5, p.white, 0.35); }
+}
+
+// A capsule glass control (icon buttons, picker, Btn.glass): the clear lens.
+pub fn glass_capsule(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64,
+                     lt: f64, hot: f64, prs: f64, mx: f64, my: f64) void {
+    let g: glass.Glass = glass.glass_clear(x, y, w, h);
+    g.radius = h * 0.5;
+    g.expn = 4.5;
+    g.bevel = m.min_d(14.0, h * 0.4);
+    g.thickness = 22.0;
+    g.blur = 0.5;
+    g.rim = m.mix_d(0.30, 0.50, lt);
+    g.rim_w = 0.6;
+    g.glow = 0.05;
+    g.tint = m.v3(1.0, 1.0, 1.0);
+    g.absorb = 0.0;
+    g = glass.glass_press(g, prs * 0.9);
+    if (hot > 0.002) { g = glass.glass_pointer(g, mx, my, hot * 0.5); }
+    let _u: i32 = gp.panel_fx(gpu, fb, g, 0.0, 2.0, 8.0, m.mix_d(0.22, 0.06, lt), 2.0, m.mix_d(0.12, 0.03, lt));
+}

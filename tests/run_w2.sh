@@ -6,11 +6,11 @@ ZNC="${ZNC:-$HOME/Documents/zag/zag-poc/znc-macos-arm64}"
 OUT="${OUT:-$(pwd)/out/w2}"
 mkdir -p "$OUT"
 FAIL=0
-for t in w2_color w2_geom w2_layout w2_loop_headless w2_render_iface w2_tokens w2_widget_tree x11_cpu_smoke w7_stack w7_zk; do
+for t in w2_color w2_geom w2_layout w2_loop_headless w2_render_iface w2_tokens w2_widget_tree x11_cpu_smoke w7_stack w7_zk w7_zk_components w7_icons_ink; do
     rm -f "$OUT/$t"
     # w7_zk imports zk.zag, which links the renderer (Metal); it runs headless.
     FLAGS=""
-    if [ "$t" = "w7_zk" ]; then FLAGS="--target macos-arm64 --dynamic -F $(xcrun --show-sdk-path)/System/Library/Frameworks -framework Metal -framework Foundation"; fi
+    if [ "$t" = "w7_zk" ] || [ "$t" = "w7_zk_components" ] || [ "$t" = "w7_icons_ink" ]; then FLAGS="--target macos-arm64 --dynamic -F $(xcrun --show-sdk-path)/System/Library/Frameworks -framework Metal -framework Foundation"; fi
     # shellcheck disable=SC2086
     if ! "$ZNC" "tests/$t.zag" $FLAGS -o "$OUT/$t" > "$OUT/$t.build.log" 2>&1; then
         echo "$t: BUILD FAIL"; grep error "$OUT/$t.build.log" | head -3; FAIL=1; continue

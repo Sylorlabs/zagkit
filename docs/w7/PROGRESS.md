@@ -9,3 +9,37 @@ One line per passing step, newest last.
 - 2026-12-05 tests/w7_zk.zag PASS (frames, value in/out, audit classes).
 - 2026-12-05 gates: run_w2 PASS (incl. w7_zk), kit/tests/run.sh PASS.
 - 2026-12-05 bare zk.slider line = device min target (audit caught it in the cheatsheet skeleton, which now compiles and audits clean); W4 GPU + W3 glass gates PASS.
+
+## tooling
+
+- 2026-12-05 `tools/zagkit_lint.zag` (pure Zag, `tools/build_lint.sh` -> `out/zagkit_lint`): Z001-Z004 ported, plus Z005 (open/close balance per function), Z006 (UI call in a loop before `zk.key`; the `zk.frame` loop is exempt), Z007 (0xRRGGBBAA, "#rrggbb", rgb/hsl/oklch), Z008 (app imports of render/ ui/ kit/ gfx/ core/ zk/ host/). `// lint:allow Z00x` suppresses one line; `art/` files get Z005/Z006 only. Output `file:line:col Z00x message — fix: ...`, exit 1 on findings. Fixtures `tests/lint_cases/` (neg_clean, pos_z001_z004, pos_z005, pos_z006, pos_z007_z008, art/art_exempt) run by `tests/run_lint.sh`, which also checks the Python oracle (Z001-Z004) on the fixtures and on every demo/ui/kit/test file (unique line+code agree). `tests/run_tools.sh` = lint gate + icon ink test. The Python version stays as the oracle only (it reports one Z003 per line; the Zag one every occurrence).
+- 2026-12-05 `ui/icons.zag`: per-icon optical ink box measured at bake time (coverage > 2%, edge refined by the edge pixel's coverage), stored in metric lanes 20..23 (phase 3, unused). `icons.ink(&atlas, id)` -> `Ink{x0,y0,x1,y1}` in points relative to the draw centre; `ink_w/ink_h/ink_cx/ink_cy`, `centre_for_left/right/top/bottom`, `draw_ink_centred`, `box_pt(id)`. `draw()` unchanged. Test `tests/w7_icons_ink.zag` PASS.
+- 2026-12-05 build-time study (znc 100 s on zk_display). The regression is NOT the new compiler: old (`znc-macos-arm64.bak-w7`) and new take the same time. Whole time is the front end (`znc check` alone = full build time); no flag shortens it. Full builds, wall seconds, machine under load from other agents:
+
+  | file | compiler | default | --no-analyze | + --no-zagd --no-zagd-profile |
+  |---|---|---|---|---|
+  | demo/zk_display.zag | old (.bak-w7) | 97 | 99 | 103 |
+  | demo/zk_display.zag | new | 106 | 114 | 110 |
+  | demo/app.zag | old | 45 | 49 | 47 |
+  | demo/app.zag | new | 42 | 42 | 45 |
+  | tests/w5_bake.zag (`check`) | old / new | 35 / 34 | | 34 |
+  | tests/w5_frame.zag | new | 14 | 14 (`--no-foreground-cache` too) | `--vectorize=off --cpu=generic` 14; `--debug` fails |
+
+  Where it goes (`znc check` of a file that imports one module and has an empty main, seconds): core/math, gfx/font, ui/stack, zk/state, zk/rec 0; render/hdr/png/ttf/glass/png_gpu 1; render/text 3; ui/icons 5; ui/kit 5; render/gpu 7; ui/type 15 (icons + gpu); zk/theme 28; zk/paint 36; zk/host 44; zk/audit 100 (it imports host+theme+type; stubbing its two big functions `structural`/`contrast` changes nothing). Cost is roughly additive in reachable code volume (about 1 s per 200 lines), so zk imports what it needs once and the total is what it is. Safe wins: skip rebuilds when nothing changed, and build targets in parallel (front end is single-threaded). `tools/zkbuild.sh` does both.
+
+## live host
+
+- 2026-12-05 host/macos.zag: real event pump (`pump`: pointer, button, scroll, keys, content size, close/cmd-W/Q) + `set_resizable`; float returns through a new `zk_msg_ret` trampoline (host/trampolines.s). FOUND: the old `poll` mouse read returns (0,0) (an NSPoint comes back in d0/d1, not x0), so the old live app's real pointer never worked; scripted frames were unaffected.
+- 2026-12-05 render/present.zag `present_resize`; zk/live.zag (`live.ui_new/open/frame/close`, same `view` as offline), zk/morph.zag (OKLab theme morph = centre.zag's theme_step as a value), zk/script.zag (pointer tour), demo/zk_live.zag, demo/zk_replay.zag (offline reference), demo/build_zk_live.sh. Needs the small zk.zag/zk/host.zag/zk/state.zag hooks in docs/w7/live-hooks.patch.
+- 2026-12-05 `zk_live --script --exact --snap-frames` vs `zk_replay` (offline host): 14 frames incl. the morph, a slider drag and a toggle are bit-identical (max diff 0, mean 0).
+
+## phase 2 (components)
+
+- 2026-12-05 render: fb clip (CPU fb_blend/fb_add; lanes 44-47 on every recorded command; GPU fill dispatch, glyph clip, glass composite and shadow blend honour it), stroke_box fill kind 10 (CPU+Metal), rec lanes 48. ui/stack.zag: per-axis passes (layout_w / set_leaf_h / layout_h), shrink to min-content, fit-content in columns, scroll viewports (soff/stick/cext), grid axis, overlay roots (detach/set_ret), translate. w7_stack PASS.
+- 2026-12-05 zk.zag phase 2 written (text wrap/truncate/lines/align, scroll physics, ~30 components, overlays, fields, host hooks ui_new_live/input/hs.measure/host_resize); zk/glyph.zag vector icons, zk/look.zag; zk_display still renders identically, audit clean.
+- 2026-12-06 zk's own live hooks (ui_new_live, host_resize, measure, input) landed; rebuilt against them. ONE remaining hook, docs/w7/live-hooks.patch (2 lines in zk.zag settle): a repaint pass must not step the springs again (io.dt = 0). With it all 14 snapshot frames (morph, drag, toggle) are bit-identical live vs offline (max 0, mean 0); without it frames in motion differ because the offline measure passes advance springs several times.
+- 2026-12-06 fps 111 @2x / 94 @1x (vsync-bound, cached scrims); idle: 0 presented frames, CPU delta ~0 over 6 s; exact (offline-equivalent) mode ~4 fps.
+- 2026-12-06 contrast audit: the backdrop is the median of the pixels on the far side of the ink/backdrop midpoint, with the ink polarity known (theme ink; white on primary/destructive), so bold labels no longer read as low contrast. Adaptive scrims now apply to any short run in dark themes and never in light (a scrim only darkens). Light tone ink L 0.46 -> 0.42 (tinted/plain buttons 4.5:1 on light glass).
+- 2026-12-06 zk/art.zag: a canvas larger than the 1100x720 wallpaper (phone 390x844) is first filled with the wallpaper's bottom colour (the light phone renders had a dark band below 720 pt). tab_bar points zk.last at the bar; sliders fill the width they are given.
+- 2026-12-06 tests/w7_zk_components.zag PASS (46 checks: frames as token sums on desktop and phone, wheel/clamp/rubber band, checkbox/stepper/button/picker menu/tab bar/field editing/sheet). Gallery p0-p3 x desktop/phone x dark/light and examples p0-p9 (phone, dark+light, dashboard on desktop) all audit=0; lint clean on zk_gallery/zk_examples/zk_display.
+- 2026-12-06 applied docs/w7/live-hooks.patch (io.dt = 0 before contrast repaints and the measured window record). zk_live/zk_replay build against phase 2. Gates: W2 PASS (incl. w7_zk_components, w7_icons_ink), W4/W5 GPU PASS, W3 glass PASS, kit PASS.

@@ -1,0 +1,332 @@
+// tests/w7_zk_components.zag — zk phase 2: every component's frame (token
+// sums, desktop and phone densities), text wrapping, scroll, overlays and
+// value in / value out, headless.
+//
+// Every expected number is a sum of tokens or of a component's anatomy
+// (control 36 desktop / 44 touch; rows 44 / 52; card pad 16 gap 12 ...).
+
+@import("std:rt")
+@import("../zk.zag") as zk
+
+struct S {
+    on: bool,
+    check: bool,
+    n: i32,
+    size: i32,
+    tab: i32,
+    sheet: bool,
+    taps: i32,
+}
+
+struct Ids {
+    btn: i32,
+    ibtn: i32,
+    row1: i32,
+    row2: i32,
+    row3: i32,
+    check: i32,
+    stepper: i32,
+    field: i32,
+    search: i32,
+    prog: i32,
+    card: i32,
+    g1: i32,
+    g2: i32,
+    nav: i32,
+    wrap: i32,
+    trunc: i32,
+    two: i32,
+    picker: i32,
+    tab: i32,
+    scroll: i32,
+    first: i32,
+    panel: i32,
+    fld: i32,
+}
+
+fn feq(a: f64, b: f64) bool {
+    let d: f64 = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d < 0.001;
+}
+
+fn num(v: f64, sep: @borrows []u8) void {
+    let t: []u8 = _zag_i64_to_str((v * 100.0) as i64);
+    _zag_print(t);
+    _zag_print(sep);
+    _zag_str_free(t);
+}
+
+fn check(ui: @borrows *zk.Ui, id: i32, x: f64, y: f64, w: f64, h: f64,
+         name: @borrows []u8, fails: @borrows_mut *i32) void {
+    let f: zk.Rect = zk.frame_of(ui, id);
+    let ok: bool = (x < 0.0 || feq(f.x, x)) && (y < 0.0 || feq(f.y, y)) && (w < 0.0 || feq(f.w, w)) && (h < 0.0 || feq(f.h, h));
+    if (!ok) {
+        _zag_print("  FAIL ");
+        _zag_print(name);
+        _zag_print(" got (x100) ");
+        num(f.x, ",");
+        num(f.y, " ");
+        num(f.w, "x");
+        num(f.h, "\n");
+        fails.* = fails.* + 1;
+    }
+}
+
+fn expect(cond: bool, name: @borrows []u8, fails: @borrows_mut *i32) void {
+    if (!cond) {
+        _zag_print("  FAIL ");
+        _zag_println(name);
+        fails.* = fails.* + 1;
+    }
+}
+
+fn new_ids() Ids {
+    return Ids{ .btn = 0, .ibtn = 0, .row1 = 0, .row2 = 0, .row3 = 0, .check = 0, .stepper = 0,
+                .field = 0, .search = 0, .prog = 0, .card = 0, .g1 = 0, .g2 = 0, .nav = 0,
+                .wrap = 0, .trunc = 0, .two = 0, .picker = 0, .tab = 0, .scroll = 0, .first = 0,
+                .panel = 0, .fld = 0 };
+}
+
+// One screen with every component; ids captured for the assertions.
+fn page(ui: @borrows_mut *zk.Ui, s: S, ids: @borrows_mut *Ids) S {
+    let n: S = s;
+    zk.screen(ui);
+        zk.nav_bar(ui, "Components");
+        ids.*.nav = zk.last(ui);
+        zk.scroll(ui, zk.Axis.vertical);
+        ids.*.scroll = zk.last(ui);
+            zk.vstack(ui, zk.Space.sp4, zk.Space.sp4);
+            ids.*.first = zk.last(ui);
+                zk.hstack(ui, zk.Space.sp2, zk.Space.none);
+                    if (zk.button(ui, "Go", zk.Btn.primary)) { n.taps = n.taps + 1; }
+                    ids.*.btn = zk.last(ui);
+                    let _i: bool = zk.icon_button(ui, zk.Icon.plus, "Add", zk.Btn.glass);
+                    ids.*.ibtn = zk.last(ui);
+                    n.size = zk.picker(ui, "Small|Default|Large", n.size);
+                    ids.*.picker = zk.last(ui);
+                zk.close(ui);
+                zk.group(ui);
+                    let _a: bool = zk.nav_row(ui, zk.Icon.wifi, "Wi-Fi", "Home");
+                    ids.*.row1 = zk.last(ui);
+                    let _b: bool = zk.list_row(ui, zk.Icon.bell, "Alerts", "Banners", "");
+                    ids.*.row2 = zk.last(ui);
+                    let _c: bool = zk.person_row(ui, "Ada Lovelace", "Hello", "9:41");
+                    ids.*.row3 = zk.last(ui);
+                zk.close(ui);
+                n.check = zk.checkbox(ui, "Remember me", n.check);
+                ids.*.check = zk.last(ui);
+                n.n = zk.stepper(ui, n.n, 0, 3);
+                ids.*.stepper = zk.last(ui);
+                let fe: zk.Field = zk.text_field(ui, "Email", "you@example.com");
+                ids.*.field = zk.last(ui);
+                ids.*.fld = fe.id;
+                let _q: zk.Field = zk.search_field(ui, "Search");
+                ids.*.search = zk.last(ui);
+                zk.progress(ui, 0.5);
+                ids.*.prog = zk.last(ui);
+                zk.grid(ui, zk.Cols.c2, zk.Space.sp3);
+                    zk.card(ui);
+                    ids.*.g1 = zk.last(ui);
+                        zk.text(ui, "One", zk.Type.headline);
+                    zk.close(ui);
+                    zk.card(ui);
+                    ids.*.g2 = zk.last(ui);
+                        zk.text(ui, "Two", zk.Type.headline);
+                        zk.text(ui, "Taller", zk.Type.body);
+                    zk.close(ui);
+                zk.close(ui);
+                zk.vstack(ui, zk.Space.sp2, zk.Space.none);
+                zk.fixed(ui, zk.Dim.d120, zk.Dim.auto);
+                    zk.text(ui, "A sentence that needs three lines here", zk.Type.body);
+                    ids.*.wrap = zk.last(ui);
+                    zk.text(ui, "A sentence that would need three lines", zk.Type.body);
+                    zk.truncate(ui);
+                    ids.*.trunc = zk.last(ui);
+                    zk.text(ui, "A sentence that would need three lines", zk.Type.body);
+                    zk.lines(ui, zk.Lines.l2);
+                    ids.*.two = zk.last(ui);
+                zk.close(ui);
+                zk.card(ui);
+                ids.*.card = zk.last(ui);
+                    zk.text(ui, "Card", zk.Type.headline);
+                    zk.text(ui, "Body", zk.Type.body);
+                zk.close(ui);
+                let k: i32 = 0;
+                while (k < 12) {
+                    zk.key(ui, k);
+                    n.on = zk.toggle(ui, "Row", n.on);
+                    k = k + 1;
+                }
+            zk.close(ui);
+        zk.close(ui);
+        n.tab = zk.tab_bar(ui, "Home|Search|Profile", n.tab);
+        ids.*.tab = zk.last(ui);
+        n.sheet = zk.sheet(ui, n.sheet);
+        ids.*.panel = zk.last(ui);
+            zk.text(ui, "Sheet", zk.Type.title);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}
+
+fn step(ui: @borrows_mut *zk.Ui, s: @borrows_mut *S, ids: @borrows_mut *Ids) void {
+    let _b: bool = zk.frame(ui);
+    let n: S = page(ui, s.*, ids);
+    zk.settle(ui);
+    s.* = n;
+}
+
+fn click(ui: @borrows_mut *zk.Ui, x: f64, y: f64, s: @borrows_mut *S, ids: @borrows_mut *Ids) void {
+    zk.test_pointer(ui, x, y, true);
+    step(ui, s, ids);
+    zk.test_pointer(ui, x, y, false);
+    step(ui, s, ids);
+    zk.test_pointer(ui, 0.0 - 100.0, 0.0 - 100.0, false);
+    step(ui, s, ids);
+}
+
+fn is_hae(t: @borrows []u8) bool { return t.len == 3 && t[0] == 104 && t[1] == 97 && t[2] == 101; }
+
+fn cx(r: zk.Rect) f64 { return r.x + r.w * 0.5; }
+fn cy(r: zk.Rect) f64 { return r.y + r.h * 0.5; }
+
+fn init() S { return S{ .on = false, .check = false, .n = 1, .size = 0, .tab = 0, .sheet = false, .taps = 0 }; }
+
+fn main() i32 {
+    let fails: i32 = 0;
+    let ids: Ids = new_ids();
+
+    // ── desktop ──
+    let ui: zk.Ui = zk.ui_new_headless(zk.Device.desktop);
+    let s: S = init();
+    step(&ui, &s, &ids);
+    step(&ui, &s, &ids);
+    let au1: i32 = zk.audit_count(&ui);
+    expect(au1 == 0, "desktop: audit clean", &fails);
+    check(&ui, ids.nav, 0.0, 0.0, 1100.0, 52.0, "nav bar (full width, 52)", &fails);
+    check(&ui, ids.scroll, 0.0, 52.0, 1100.0, 668.0, "scroll fills the rest", &fails);
+    check(&ui, ids.btn, 16.0, 68.0, 0.0 - 1.0, 36.0, "button (pad sp4, control 36)", &fails);
+    check(&ui, ids.ibtn, 0.0 - 1.0, 68.0, 36.0, 36.0, "icon button 36 square", &fails);
+    check(&ui, ids.row1, 16.0, 120.0, 1068.0, 44.0, "nav row 44 (16 below the buttons)", &fails);
+    check(&ui, ids.row2, 16.0, 164.0, 1068.0, 56.0, "list row with subtitle 56", &fails);
+    check(&ui, ids.row3, 16.0, 220.0, 1068.0, 60.0, "person row 60", &fails);
+    check(&ui, ids.check, 16.0, 296.0, 0.0 - 1.0, 28.0, "checkbox row 28 (desktop target)", &fails);
+    check(&ui, ids.stepper, 16.0, 340.0, 96.0, 36.0, "stepper 2x36+24", &fails);
+    check(&ui, ids.field, 16.0, 392.0, 1068.0, 60.0, "field: label 16 + 8 + 36", &fails);
+    check(&ui, ids.search, 16.0, 468.0, 1068.0, 36.0, "search field 36", &fails);
+    check(&ui, ids.prog, 16.0, 520.0, 1068.0, 6.0, "progress 6, full column", &fails);
+    check(&ui, ids.g1, 16.0, 542.0, 528.0, 88.0, "grid cell 1: (1068-12)/2, row height of the taller", &fails);
+    check(&ui, ids.g2, 556.0, 542.0, 528.0, 88.0, "grid cell 2: pad 16 + headline 24 + gap 12 + body 20 + pad 16", &fails);
+    check(&ui, ids.wrap, 16.0, 646.0, 0.0 - 1.0, 60.0, "wrapped text: three lines of 20", &fails);
+    check(&ui, ids.trunc, 16.0, 714.0, 120.0, 20.0, "truncated: one line, the column wide", &fails);
+    check(&ui, ids.two, 16.0, 742.0, 0.0 - 1.0, 40.0, "lines(l2): two lines", &fails);
+    let tb: zk.Rect = zk.frame_of(&ui, ids.tab);
+    check(&ui, ids.tab, 402.0, 648.0, 296.0, 56.0, "tab bar: 3x96+8 wide, 16 above the bottom, centred", &fails);
+    expect(feq(tb.x + tb.w * 0.5, 550.0), "tab bar centred", &fails);
+
+    // Scroll: the wheel moves the content; the offset clamps at the ends.
+    let sc: zk.Rect = zk.frame_of(&ui, ids.scroll);
+    let f0: zk.Rect = zk.frame_of(&ui, ids.first);
+    let fy0: f64 = f0.y;
+    zk.test_pointer(&ui, cx(sc), cy(sc), false);
+    zk.test_wheel(&ui, 0.0, 0.0 - 120.0);
+    step(&ui, &s, &ids);
+    let w1: zk.Rect = zk.frame_of(&ui, ids.first);
+    expect(feq(w1.y, fy0 - 120.0), "wheel scrolls 120 pt", &fails);
+    zk.test_wheel(&ui, 0.0, 100000.0);
+    step(&ui, &s, &ids);
+    let w2: zk.Rect = zk.frame_of(&ui, ids.first);
+    expect(feq(w2.y, fy0), "scroll clamps at the top", &fails);
+    // Drag past the top: the rubber band gives less than the finger moved.
+    zk.test_pointer(&ui, cx(sc), sc.y + 100.0, true);
+    step(&ui, &s, &ids);
+    zk.test_pointer(&ui, cx(sc), sc.y + 110.0, true);
+    step(&ui, &s, &ids);
+    zk.test_pointer(&ui, cx(sc), sc.y + 210.0, true);
+    step(&ui, &s, &ids);
+    let pf: zk.Rect = zk.frame_of(&ui, ids.first);
+    let pulled: f64 = pf.y - fy0;
+    expect(pulled > 10.0 && pulled < 100.0, "rubber band: pulled less than dragged", &fails);
+    zk.test_pointer(&ui, cx(sc), sc.y + 210.0, false);
+    let w: i32 = 0;
+    while (w < 90) { step(&ui, &s, &ids); w = w + 1; }
+    let w3: zk.Rect = zk.frame_of(&ui, ids.first);
+    expect(feq(w3.y, fy0), "rubber band springs back", &fails);
+    expect(s.taps == 0, "a drag is not a click", &fails);
+
+    // Value in, value out.
+    let ck: zk.Rect = zk.frame_of(&ui, ids.check);
+    click(&ui, cx(ck), cy(ck), &s, &ids);
+    expect(s.check, "checkbox toggles", &fails);
+    let st: zk.Rect = zk.frame_of(&ui, ids.stepper);
+    click(&ui, st.x + st.w * 0.75, cy(st), &s, &ids);
+    expect(s.n == 2, "stepper + increments", &fails);
+    click(&ui, st.x + st.w * 0.75, cy(st), &s, &ids);
+    click(&ui, st.x + st.w * 0.75, cy(st), &s, &ids);
+    expect(s.n == 3, "stepper clamps at hi", &fails);
+    let bt: zk.Rect = zk.frame_of(&ui, ids.btn);
+    click(&ui, cx(bt), cy(bt), &s, &ids);
+    expect(s.taps == 1, "button click", &fails);
+    // Picker: click opens the menu, click the third option.
+    let pk: zk.Rect = zk.frame_of(&ui, ids.picker);
+    click(&ui, cx(pk), cy(pk), &s, &ids);
+    // Menu: 6 below the anchor, pad 6, items of 36.
+    click(&ui, pk.x + 40.0, pk.y + pk.h + 6.0 + 6.0 + 36.0 * 2.0 + 18.0, &s, &ids);
+    expect(s.size == 2, "picker menu selects Large", &fails);
+    // Tab bar.
+    click(&ui, tb.x + tb.w * 0.8, cy(tb), &s, &ids);
+    expect(s.tab == 2, "tab bar selects Profile", &fails);
+    // Text field: focus, type, edit, submit.
+    let fd: zk.Rect = zk.frame_of(&ui, ids.field);
+    click(&ui, fd.x + 40.0, fd.y + fd.h - 10.0, &s, &ids);
+    zk.input_text(&ui, "hey");
+    step(&ui, &s, &ids);
+    zk.input_key(&ui, zk.Key.backspace);
+    step(&ui, &s, &ids);
+    zk.input_key(&ui, zk.Key.left);
+    zk.input_text(&ui, "a");
+    step(&ui, &s, &ids);
+    let fh: zk.Field = zk.Field{ .id = ids.fld };
+    let fl: i32 = zk.field_len(&ui, fh);
+    expect(fl == 3, "field: typed 3, deleted 1, inserted 1", &fails);
+    let hae: bool = is_hae(zk.field_text(&ui, fh));
+    expect(hae, "field text is hae", &fails);
+    // Sheet: hidden when closed; open, its panel sits at the bottom, 540 wide.
+    s.sheet = true;
+    let ws: i32 = 0;
+    while (ws < 90) { step(&ui, &s, &ids); ws = ws + 1; }
+    let pn: zk.Rect = zk.frame_of(&ui, ids.panel);
+    expect(feq(pn.w, 540.0) && feq(pn.x, 280.0), "sheet panel: Dim.sheet, centred", &fails);
+    expect(feq(pn.y + pn.h, 712.0), "sheet panel: 8 above the bottom", &fails);
+    let au2: i32 = zk.audit_count(&ui);
+    expect(au2 == 0, "sheet open: audit clean", &fails);
+    click(&ui, 40.0, 40.0, &s, &ids);
+    expect(!s.sheet, "tap outside dismisses the sheet", &fails);
+    zk.ui_free(&ui);
+
+    // ── phone ──
+    let ids2: Ids = new_ids();
+    let ph: zk.Ui = zk.ui_new_headless(zk.Device.phone);
+    let s2: S = init();
+    step(&ph, &s2, &ids2);
+    step(&ph, &s2, &ids2);
+    let au3: i32 = zk.audit_count(&ph);
+    expect(au3 == 0, "phone: audit clean", &fails);
+    check(&ph, ids2.btn, 16.0, 68.0, 0.0 - 1.0, 44.0, "phone button 44", &fails);
+    check(&ph, ids2.ibtn, 0.0 - 1.0, 68.0, 44.0, 44.0, "phone icon button 44", &fails);
+    check(&ph, ids2.row1, 16.0, 128.0, 358.0, 52.0, "phone nav row 52", &fails);
+    check(&ph, ids2.row2, 16.0, 180.0, 358.0, 64.0, "phone list row with subtitle 64", &fails);
+    check(&ph, ids2.row3, 16.0, 244.0, 358.0, 68.0, "phone person row 68", &fails);
+    check(&ph, ids2.check, 16.0, 328.0, 0.0 - 1.0, 44.0, "phone checkbox row 44", &fails);
+    check(&ph, ids2.stepper, 16.0, 388.0, 112.0, 44.0, "phone stepper 2x44+24", &fails);
+    check(&ph, ids2.tab, 16.0, 768.0, 358.0, 60.0, "phone tab bar: full width less 16 each side, 60", &fails);
+    zk.ui_free(&ph);
+
+    if (fails == 0) {
+        _zag_println("w7_zk_components: PASS (46 checks)");
+        return 0;
+    }
+    _zag_println("w7_zk_components: FAIL");
+    return 1;
+}

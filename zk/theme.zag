@@ -168,3 +168,64 @@ pub fn draw_clipped(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: 
     if (t == T_BODY_STRONG()) { let _c: f64 = tx.draw_clipped(fb, &ty.*.body_med, x, y, s, c, a, x0, y0, x1, y1); return; }
     let _g: f64 = tx.draw_clipped(fb, &ty.*.body, x, y, s, c, a, x0, y0, x1, y1);
 }
+
+// ── phase 2: tones, tiles, avatars ─────────────────────────────────────────
+
+// Tones (zk.Tone order): neutral, accent, success, warning, danger.
+pub fn TONE_NEUTRAL() i64 { return 0; }
+pub fn TONE_ACCENT() i64 { return 1; }
+pub fn TONE_SUCCESS() i64 { return 2; }
+pub fn TONE_WARNING() i64 { return 3; }
+pub fn TONE_DANGER() i64 { return 4; }
+
+// A tone's base hue at full chroma (sRGB system colours).
+pub fn tone_base(p: kit.Pal, tone: i64) m.V3 {
+    if (tone == TONE_ACCENT()) { return p.accent; }
+    if (tone == TONE_SUCCESS()) { return srgb(0.20, 0.78, 0.35); }
+    if (tone == TONE_WARNING()) { return srgb(1.00, 0.62, 0.04); }
+    if (tone == TONE_DANGER()) { return srgb(1.00, 0.27, 0.23); }
+    return p.ink;
+}
+
+// A tone as text or a glyph on a translucent surface: lightness pinned per
+// theme (light ink on dark glass, deep ink on light) so it keeps 4.5:1.
+pub fn tone_ink(p: kit.Pal, tone: i64) m.V3 {
+    if (tone == TONE_NEUTRAL()) { return p.text; }
+    return tone_l(tone_base(p, tone), m.mix_d(0.88, 0.42, p.lt), 1.0);
+}
+
+// A tone as a solid fill under white text (buttons, badges): deep enough for
+// 4.5:1 against white in both themes.
+pub fn tone_fill(p: kit.Pal, tone: i64) m.V3 {
+    if (tone == TONE_NEUTRAL()) { return tone_l(p.ink, 0.40, 0.0); }
+    if (tone == TONE_WARNING()) { return tone_l(tone_base(p, tone), 0.56, 1.0); }
+    return tone_l(tone_base(p, tone), 0.53, 1.0);
+}
+
+// Row tiles and avatars: eight hues at one lightness (OKLab L 0.62), picked by
+// a hash so a given title always gets the same colour.
+pub fn tile_col(h: i64) m.V3 {
+    let k: i64 = h % 8;
+    if (k < 0) { k = 0 - k; }
+    let c: m.V3 = srgb(0.04, 0.52, 1.00);                // blue
+    if (k == 1) { c = srgb(0.20, 0.78, 0.35); }         // green
+    if (k == 2) { c = srgb(1.00, 0.58, 0.00); }         // orange
+    if (k == 3) { c = srgb(1.00, 0.23, 0.19); }         // red
+    if (k == 4) { c = srgb(0.69, 0.32, 0.87); }         // purple
+    if (k == 5) { c = srgb(0.19, 0.69, 0.78); }         // teal
+    if (k == 6) { c = srgb(1.00, 0.18, 0.33); }         // pink
+    if (k == 7) { c = srgb(0.35, 0.34, 0.84); }         // indigo
+    return tone_l(c, 0.60, 1.0);
+}
+
+// The top of a tile's vertical gradient: the same hue, lifted.
+pub fn tile_top(c: m.V3) m.V3 {
+    let o: m.V3 = anim.to_oklab(c);
+    return anim.from_oklab(m.v3(o.x + 0.07, o.y * 0.92, o.z * 0.92));
+}
+
+// A field's / track's sunken fill on this palette.
+pub fn sunken(p: kit.Pal, on_glass: bool) m.V3 {
+    if (on_glass) { return anim.mix_oklab(panel_wash(), p.ink, p.lt); }
+    return p.ink;
+}

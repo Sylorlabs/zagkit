@@ -9,8 +9,23 @@
 @import("../render/hdr.zag") as hdr
 @import("../render/draw.zag") as draw
 @import("../demo/centre.zag") as cc
+@import("../ui/anim.zag") as anim
 
-pub fn aurora(fb: @borrows_mut *hdr.Fb, t: f64) void { cc.wallpaper_t(fb, t); }
+pub fn aurora(fb: @borrows_mut *hdr.Fb, t: f64) void {
+    // The wallpaper is drawn for the 1100 x 720 window; a taller or wider
+    // canvas (a phone) first gets the wallpaper's bottom colour everywhere, so
+    // its gradient runs on without a seam and the glows spill over it.
+    let w: f64 = hdr.fb_w_pt(fb);
+    let h: f64 = hdr.fb_h_pt(fb);
+    if (w > (cc.W() as f64) || h > (cc.H() as f64)) {
+        let k: f64 = m.saturate(t);
+        let c: m.V3 = anim.mix_oklab(srgb(0.035, 0.030, 0.080), srgb(0.900, 0.860, 0.925), k);
+        draw.fill_box(fb, 0.0, 0.0, w, h, 0.0, c, 1.0);
+    }
+    cc.wallpaper_t(fb, t);
+}
+
+fn srgb(r: f64, g: f64, b: f64) m.V3 { return m.v3(cc.lin(r), cc.lin(g), cc.lin(b)); }
 
 // A quiet backdrop: the aurora's base gradient alone.
 pub fn flat(fb: @borrows_mut *hdr.Fb, t: f64) void {

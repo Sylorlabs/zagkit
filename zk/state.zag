@@ -14,7 +14,7 @@
 @import("../core/math.zag") as m
 @import("../ui/anim.zag") as anim
 
-pub fn cap() i32 { return 256; }
+pub fn cap() i32 { return 1024; }
 
 @resource
 pub struct State {
@@ -182,6 +182,17 @@ pub fn slot_for(s: @borrows_mut *State, key: i64) i32 {
     return 0 - 1;
 }
 
+// Before registering this frame's rects: forget last frame's, so a widget
+// declared but not registered (scrolled out of view, hidden) cannot be hit.
+pub fn unregister_all(s: @borrows_mut *State) void {
+    let i: i32 = 0;
+    while (i < cap()) {
+        s.*.order[i] = 0 - 1;
+        i = i + 1;
+    }
+    s.*.nreg = 0;
+}
+
 // After layout: this frame's hit rect for slot `i` (drawn later = on top).
 pub fn register(s: @borrows_mut *State, i: i32, x: f64, y: f64, w: f64, h: f64) void {
     if (i < 0 || i >= cap()) { return; }
@@ -207,6 +218,36 @@ pub fn aux_x(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return
 pub fn aux_w(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.aux[i * 4 + 2]; }
 pub fn rect_x(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.rects[i * 4]; }
 pub fn rect_w(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.rects[i * 4 + 2]; }
+
+pub fn aux_y(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.aux[i * 4 + 1]; }
+pub fn aux_h(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.aux[i * 4 + 3]; }
+pub fn rect_y(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.rects[i * 4 + 1]; }
+pub fn rect_h(s: @borrows *State, i: i32) f64 { if (i < 0) { return 0.0; } return s.*.rects[i * 4 + 3]; }
+
+// Whether slot `i` was registered last frame and its rect holds (x, y).
+pub fn inside(s: @borrows *State, i: i32, x: f64, y: f64) bool {
+    if (i < 0 || i >= cap()) { return false; }
+    if (s.*.seen[i] < s.*.frame - 1 || s.*.order[i] < 0) { return false; }
+    let b: i32 = i * 4;
+    return x >= s.*.rects[b] && x < s.*.rects[b] + s.*.rects[b + 2]
+        && y >= s.*.rects[b + 1] && y < s.*.rects[b + 1] + s.*.rects[b + 3];
+}
+
+// A scroll took the gesture over: the pressed widget will not click.
+pub fn cancel_press(s: @borrows_mut *State) void { s.*.active = 0 - 1; }
+
+// Raw lane access (scroll physics, text fields): value and velocity.
+pub fn lane_set(s: @borrows_mut *State, i: i32, lane: i32, v: f64, vel: f64) void {
+    if (i < 0 || i >= cap()) { return; }
+    s.*.sv[i * 4 + lane] = v;
+    s.*.svel[i * 4 + lane] = vel;
+}
+
+// Whether slot `i` was created this frame (springs snap, fresh state).
+pub fn fresh(s: @borrows *State, i: i32) bool {
+    if (i < 0 || i >= cap()) { return true; }
+    return s.*.born[i] >= s.*.frame;
+}
 
 pub fn hovered(s: @borrows *State, i: i32) bool { return i >= 0 && s.*.hover == i; }
 pub fn held(s: @borrows *State, i: i32) bool { return i >= 0 && s.*.active == i; }

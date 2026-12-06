@@ -60,6 +60,29 @@ fn kind_name(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, id: i32) void {
     if (k == rec.K_BUTTON()) { _zag_print("button"); return; }
     if (k == rec.K_DIVIDER()) { _zag_print("divider"); return; }
     if (k == rec.K_SPACER()) { _zag_print("spacer"); return; }
+    if (k == rec.K_SCROLL()) { _zag_print("scroll"); return; }
+    if (k == rec.K_LROW()) { _zag_print("list_row"); return; }
+    if (k == rec.K_BADGE()) { _zag_print("badge"); return; }
+    if (k == rec.K_PILL()) { _zag_print("pill"); return; }
+    if (k == rec.K_AVATAR()) { _zag_print("avatar"); return; }
+    if (k == rec.K_PROGRESS()) { _zag_print("progress"); return; }
+    if (k == rec.K_RING()) { _zag_print("progress_ring"); return; }
+    if (k == rec.K_FIELD()) { _zag_print("text_field"); return; }
+    if (k == rec.K_STEPPER()) { _zag_print("stepper"); return; }
+    if (k == rec.K_CHECKROW()) { _zag_print("checkbox"); return; }
+    if (k == rec.K_SHEET()) { _zag_print("sheet"); return; }
+    if (k == rec.K_TABBAR()) { _zag_print("tab_bar"); return; }
+    if (k == rec.K_NAVBAR()) { _zag_print("nav_bar"); return; }
+    if (k == rec.K_BUBBLE()) { _zag_print("bubble"); return; }
+    if (k == rec.K_MENU()) { _zag_print("menu"); return; }
+    if (k == rec.K_MITEM()) { _zag_print("menu_item"); return; }
+    if (k == rec.K_PICKER()) { _zag_print("picker"); return; }
+    if (k == rec.K_ICONBTN()) { _zag_print("icon_button"); return; }
+    if (k == rec.K_ART()) { _zag_print("artwork"); return; }
+    if (k == rec.K_OVERLAY()) { _zag_print("overlay"); return; }
+    if (k == rec.K_GRID()) { _zag_print("grid"); return; }
+    if (k == rec.K_TOOLBAR()) { _zag_print("toolbar"); return; }
+    if (k == rec.K_GLASS()) { _zag_print("glass"); return; }
     let n: stk.Node = stk.node_at(st, id);
     if (stk.is_hrow(n)) { _zag_print("hstack"); return; }
     if (stk.is_layers(n)) { _zag_print("zstack"); return; }
@@ -85,7 +108,8 @@ fn child_index(st: @borrows *stk.Stack, id: i32) i64 {
 // sliders, sections), or -1.
 fn label_node(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, id: i32) i32 {
     let k: i64 = rec.kind(rc, id);
-    if (k == rec.K_TEXT() || k == rec.K_BUTTON() || k == rec.K_SEGMENTED()) { return id; }
+    if (k == rec.K_TEXT() || k == rec.K_BUTTON() || k == rec.K_SEGMENTED() || k == rec.K_ICONBTN()
+        || k == rec.K_TABBAR() || k == rec.K_NAVBAR() || k == rec.K_PICKER() || k == rec.K_MITEM()) { return id; }
     let n: stk.Node = stk.node_at(st, id);
     if (!stk.is_container(n)) { return 0 - 1; }
     let c: i32 = n.first as i32;
@@ -155,7 +179,9 @@ fn head(code: @borrows []u8) void {
 // ── structural checks ─────────────────────────────────────────────────────
 
 fn interactive(k: i64) bool {
-    return k == rec.K_ROW() || k == rec.K_SLIDER() || k == rec.K_SEGMENTED() || k == rec.K_BUTTON();
+    return k == rec.K_ROW() || k == rec.K_SLIDER() || k == rec.K_SEGMENTED() || k == rec.K_BUTTON()
+        || k == rec.K_LROW() || k == rec.K_FIELD() || k == rec.K_STEPPER() || k == rec.K_CHECKROW()
+        || k == rec.K_TABBAR() || k == rec.K_PICKER() || k == rec.K_ICONBTN() || k == rec.K_MITEM();
 }
 
 fn off_grid(v: f64, scale: f64) bool {
@@ -192,7 +218,7 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
         if (once(printed, np, cap, 13)) {
             head("capacity  ");
             print_i(stk.lost(st) as i64);
-            _zag_println(" node(s) dropped (over 512 per frame) -> split the screen; zk.scroll is coming");
+            _zag_println(" node(s) dropped (over 2048 per frame) -> split the screen into pages");
         }
     }
     let n: i32 = stk.count(st);
@@ -201,6 +227,20 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
         let nd: stk.Node = stk.node_at(st, i);
         let f: stk.Frame = stk.frame(st, i);
         let k: i64 = rec.kind(rc, i);
+        let hidden: bool = rec.has(rc, i, rec.F_HIDDEN());
+        if (hidden) {
+            i = i + 1;
+            continue;
+        }
+        // Accessibility: an icon button needs its name.
+        if (k == rec.K_ICONBTN() && rec.slen(rc, i) == 0) {
+            found = found + 1;
+            if (once(printed, np, cap, state.mix(28, i as i64))) {
+                head("a11y      ");
+                print_path(st, rc, i);
+                _zag_println(": icon_button with an empty label -> pass a name: zk.icon_button(ui, zk.Icon.xmark, \"Close\", ...)");
+            }
+        }
         // Overflow: a stack's children do not fit its main axis.
         if (stk.is_container(nd) && nd.over > 0.5) {
             found = found + 1;
@@ -213,8 +253,9 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
             }
         }
         // Overflow: a text run wider than its frame.
-        if (k == rec.K_TEXT()) {
-            let want: f64 = rec.lane(rc, i, 0);
+        if (k == rec.K_TEXT() && rec.lane(rc, i, 2) < 0.5) {
+            // Wrapping text overflows only when a single word does not fit.
+            let want: f64 = rec.lane(rc, i, 6);
             if (f.w + 0.5 < want) {
                 found = found + 1;
                 if (once(printed, np, cap, state.mix(22, i as i64))) {
@@ -222,18 +263,18 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
                     print_path(st, rc, i);
                     _zag_print(": text overflows by ");
                     print_f1(want - f.w);
-                    _zag_println("pt -> give it room (a zk.spacer beside it, not zk.fixed); zk.truncate is coming");
+                    _zag_println("pt (a word longer than its column) -> add zk.truncate(ui) after it, or give it room (drop a zk.fixed beside it)");
                 }
             }
         }
         // Overflow: a child outside its parent's cross extent.
-        if (nd.parent >= 0) {
+        if (nd.parent >= 0 && !stk.is_scroll(stk.node_at(st, nd.parent as i32))) {
             let pn: stk.Node = stk.node_at(st, nd.parent as i32);
             let pf: stk.Frame = stk.frame(st, nd.parent as i32);
             let out: f64 = 0.0;
             if (stk.is_hrow(pn)) {
                 out = m.max_d(pf.y - f.y, f.y + f.h - pf.y - pf.h);
-            } else if (!stk.is_layers(pn)) {
+            } else if (!stk.is_layers(pn) && !stk.is_grid(pn)) {
                 out = m.max_d(pf.x - f.x, f.x + f.w - pf.x - pf.w);
             }
             if (out > 0.5) {
@@ -247,7 +288,7 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
                 }
             }
             // Overlap with the next sibling along the main axis.
-            if (nd.next >= 0 && !stk.is_layers(pn)) {
+            if (nd.next >= 0 && !stk.is_layers(pn) && !stk.is_grid(pn)) {
                 let nf: stk.Frame = stk.frame(st, nd.next as i32);
                 let ov: f64 = f.y + f.h - nf.y;
                 if (stk.is_hrow(pn)) { ov = f.x + f.w - nf.x; }
@@ -308,7 +349,12 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
 // Contrast of the ink in a box against its backdrop: the box's median
 // luminance is the backdrop (text covers well under half its cap band); the
 // ink is the 1.5% tail on the side that strays further from it.
-fn box_contrast(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale: f64) f64 {
+// Contrast of the ink in a box against its backdrop. `pol` is the ink's
+// polarity when known (1 light ink, -1 dark ink, 0 guess). The backdrop is
+// the median of the pixels on the far side of the midpoint between the ink
+// and the opposite extreme, so bold labels (ink over half the box) measure
+// the same as thin ones.
+fn box_contrast_p(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale: f64, pol: i32) f64 {
     let x0: i32 = (x * scale) as i32;
     let y0: i32 = (y * scale) as i32;
     let x1: i32 = ((x + w) * scale) as i32;
@@ -333,10 +379,43 @@ fn box_contrast(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale: f
     let lo: f64 = pct(hist, bins, total, 0.015);
     let md: f64 = pct(hist, bins, total, 0.50);
     let hi: f64 = pct(hist, bins, total, 0.985);
+    let light: bool = hi - md >= md - lo;
+    if (pol > 0) { light = true; }
+    if (pol < 0) { light = false; }
+    // The split between ink and backdrop, in the histogram's sqrt space.
+    let mid: f64 = (m.sqrt_d(lo) + m.sqrt_d(hi)) * 0.5;
+    let mb: i32 = (mid * ((bins - 1) as f64)) as i32;
+    let bg: f64 = md;
+    if (pol != 0) { bg = side_median(hist, bins, mb, light); }
     _zag_free(hist as *i8);
     if (total == 0) { return 21.0; }
-    if (hi - md >= md - lo) { return (hi + 0.05) / (md + 0.05); }
-    return (md + 0.05) / (lo + 0.05);
+    if (light) { return (hi + 0.05) / (bg + 0.05); }
+    return (bg + 0.05) / (lo + 0.05);
+}
+
+// The median luminance of the bins below `mb` (`below`) or above it.
+fn side_median(hist: @borrows *i64, bins: i32, mb: i32, below: bool) f64 {
+    let a: i32 = 0;
+    let e: i32 = mb;
+    if (!below) {
+        a = mb + 1;
+        e = bins - 1;
+    }
+    let n: i64 = 0;
+    let i: i32 = a;
+    while (i <= e) { n = n + hist[i]; i = i + 1; }
+    if (n == 0) { return 0.0; }
+    let acc: i64 = 0;
+    i = a;
+    while (i <= e) {
+        acc = acc + hist[i];
+        if (acc * 2 > n) {
+            let s: f64 = (i as f64) / ((bins - 1) as f64);
+            return s * s;
+        }
+        i = i + 1;
+    }
+    return 0.0;
 }
 
 fn pct(hist: @borrows *i64, bins: i32, total: i64, q: f64) f64 {
@@ -362,13 +441,22 @@ fn pct(hist: @borrows *i64, bins: i32, total: i64, q: f64) f64 {
 pub fn contrast(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borrows *hst.Host,
                 printed: @borrows_mut *i64, np: @borrows_mut *i32, cap: i32, verbose: bool,
                 report: bool) i32 {
+    return contrast_t(st, rc, hs, printed, np, cap, verbose, report, true);
+}
+
+// As contrast; `shade` is true in a dark theme (light ink). A light theme
+// never adds a scrim, which darkens and would only lower dark ink's contrast.
+pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borrows *hst.Host,
+                  printed: @borrows_mut *i64, np: @borrows_mut *i32, cap: i32, verbose: bool,
+                  report: bool, shade: bool) i32 {
     let found: i32 = 0;
     let scale: f64 = hs.*.scale;
     let n: i32 = stk.count(st);
     let i: i32 = 0;
     while (i < n) {
         let k: i64 = rec.kind(rc, i);
-        if (k == rec.K_TEXT() || k == rec.K_BUTTON()) {
+        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
+        if (shown && (k == rec.K_TEXT() || k == rec.K_BUTTON())) {
             let f: stk.Frame = stk.frame(st, i);
             let ts: i64 = rec.tstyle(rc, i);
             let w: f64 = rec.lane(rc, i, 0);
@@ -380,14 +468,21 @@ pub fn contrast(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borrow
             }
             let base: f64 = th.baseline(ts, f.y, f.h);
             let cap_h: f64 = th.cap_h(ts);
-            let c: f64 = box_contrast(hs, x, base - cap_h, m.min_d(w, f.w), cap_h, scale);
+            // Ink polarity: white on solid buttons; otherwise the theme's.
+            let pol: i32 = 0 - 1;
+            if (shade) { pol = 1; }
+            if (k == rec.K_BUTTON()) {
+                let bk: i32 = rec.lane(rc, i, 0) as i32;
+                if (bk == 0 || bk == 4) { pol = 1; }
+            }
+            let c: f64 = box_contrast_p(hs, x, base - cap_h, m.min_d(w, f.w), cap_h, scale, pol);
             let need: f64 = th.needs_contrast(ts);
             if (!report) {
                 // Adapt with a small margin above the bar (antialiasing moves
                 // the measurement by ~0.1 between passes).
-                if (k == rec.K_TEXT() && c < need + 0.2 && rec.has(rc, i, rec.F_ON_GLASS())) {
+                if (shade && c < need + 0.2) {
                     let a: f64 = rec.lane(rc, i, 1);
-                    rec.set_lane(rc, i, 1, m.min_d(a + 0.10 + 0.20 * (need + 0.2 - c), 0.55));
+                    rec.set_lane(rc, i, 1, m.min_d(a + 0.15 + 0.30 * (need + 0.2 - c), 0.6));
                     found = found + 1;
                 }
             }

@@ -1,15 +1,15 @@
-# zk cheatsheet (phase 1)
+# zk cheatsheet (phase 2)
 
-One import. No numbers. Every `open` gets a `zk.close(ui)`. Run it and fix every `AUDIT` line.
+One import. No numbers. Every opener gets a `zk.close(ui)`. Run it and fix every `AUDIT` line.
 
 ## Rules
-1. `@import("zagkit/zk.zag") as zk` (inside this repo: `@import("../zk.zag") as zk`). Never import `render/`, `ui/`, `kit/`, `gfx/`.
-2. Every `zk.screen / vstack / hstack / zstack / glass / section / group` is closed by `zk.close(ui)`.
-3. Never type a number for layout or colour: `zk.Space.*`, `zk.Dim.*`, `zk.Radius.*`, `zk.Type.*`, `zk.Role.*`.
-4. Controls are value in, value out: `n.x = zk.toggle(ui, "X", n.x);`. Buttons return `true` once per click.
-5. In a loop, call `zk.key(ui, i)` first.
-6. Modifiers (`fill_w`, `fixed`, `align`, `justify`, `pad_xy`, `color`, `radius`, `elevation`) act on the node just opened, added or closed.
-7. Check: `python3 tools/zagkit_lint.py app.zag` must say `0 finding(s)`; the run must print `audit=0 (clean)`.
+1. `@import("zagkit/zk.zag") as zk` (inside this repo: `@import("../zk.zag") as zk`). Never import `render/`, `ui/`, `kit/`, `gfx/`, `core/`, `zk/`, `host/` (lint Z008).
+2. Openers, each closed by `zk.close(ui)`: `screen vstack hstack zstack grid scroll glass card toolbar section group sheet` (lint Z005).
+3. Never type a number for layout or colour: `zk.Space.*`, `zk.Dim.*`, `zk.Radius.*`, `zk.Type.*`, `zk.Role.*`, `zk.Tone.*`.
+4. Controls are value in, value out: `n.x = zk.toggle(ui, "X", n.x);`. Buttons and rows return `true` once per tap.
+5. In a loop, call `zk.key(ui, i)` first (lint Z006).
+6. Modifiers act on the node just opened, added or closed: `fill_w fill_h fill fixed align justify pad_xy color radius elevation truncate lines text_align secure stick_to_bottom tab_icons nav_subtitle`.
+7. Check: `./tools/build_lint.sh && out/zagkit_lint app.zag` must print `0 finding(s)`; the run must print `audit=0 (clean)`. `// lint:allow Z00x` at the end of a line silences that one finding.
 
 ## Skeleton (copy this)
 ```zag
@@ -38,7 +38,7 @@ fn main() i32 {
     return 0;
 }
 ```
-Run: `./app out.png [dark|light] [scale] [verbose]` writes one PNG and prints the audit.
+Run: `./app out.png [dark|light] [1-4] [verbose] [phone|tablet|desktop] [p0-p9]` writes one PNG and prints the audit (keywords in any order; a device keyword overrides the app's; `zk.page(ui)` reads p0-p9).
 
 ## Layout
 | zk | CSS / Tailwind | SwiftUI |
@@ -46,6 +46,9 @@ Run: `./app out.png [dark|light] [scale] [verbose]` writes one PNG and prints th
 | `zk.vstack(ui, gap, pad)` … `zk.close(ui)` | `flex flex-col gap-* p-*` | `VStack` |
 | `zk.hstack(ui, gap, pad)` | `flex gap-* p-*` | `HStack` |
 | `zk.zstack(ui, pad)` | `relative` + `absolute inset-0` | `ZStack` |
+| `zk.grid(ui, zk.Cols.c2, gap)` | `grid grid-cols-2 gap-*` (cells stretch to the row) | `LazyVGrid` |
+| `zk.scroll(ui, zk.Axis.vertical)` / `.horizontal` | `overflow-y-auto` (clips; momentum; rubber band) | `ScrollView` |
+| `zk.stick_to_bottom(ui)` (right after `scroll`) | chat pinning | `defaultScrollAnchor(.bottom)` |
 | `zk.screen(ui)` | `min-h-screen` | root |
 | `zk.spacer(ui)` | `flex-1` (empty) | `Spacer()` |
 | `zk.fill_w(ui)` / `fill_h` / `fill` | `flex-1` / `w-full` | `.frame(maxWidth: .infinity)` |
@@ -55,105 +58,393 @@ Run: `./app out.png [dark|light] [scale] [verbose]` writes one PNG and prints th
 | `zk.pad_xy(ui, zk.Space.sp4, zk.Space.sp2)` | `px-4 py-2` | `.padding(.horizontal)` |
 | `zk.key(ui, i)` | `key=` | `ForEach(id:)` |
 
-Sizing: nodes hug their content; `fill` shares free space; stacks stretch across by default, components keep their size. Frames snap to device pixels.
+Sizing: nodes hug their content; `fill` shares free space; stacks stretch across by default, components keep their size. Text wraps to its column (it shrinks to its longest word before a row overflows). Frames snap to device pixels.
 
 ## Tokens
 | Family | Values |
 |---|---|
 | `Space` | `none 0, sp1 4, sp2 8, sp3 12, sp4 16, sp5 20, sp6 24, sp8 32, sp10 40, sp12 48, sp16 64` |
-| `Dim` | `auto, d16 … d320, panel 352, sidebar 280, sheet 540, readable 680` |
+| `Dim` | `auto, d16 d20 d24 d28 d32 d36 d40 d44 d48 d56 d64 d88 d120 d240 d320, panel 352, sidebar 280, sheet 540, readable 680` |
 | `Radius` | `auto` (component's own), `none, sm 6, md 10, lg 14, xl 20, xxl 28, full` |
 | `Type` | `title 26/32, headline 17/24, body 15/20, body_strong 15/20, label 13/16, footnote 13/16, caption 12/16` |
 | `Role` | `text, text_secondary, text_tertiary, text_on_accent, accent, success, warning, danger, separator, fill, surface_sunken` |
-| `Elev` | `flat, raised, floating, overlay` |
-| `Motion` | `snappy, smooth, bouncy, gentle` (`zk.animate(ui, target, zk.Motion.smooth)`) |
-| `Glass` | `regular, clear, thick` |
-| `Device` | `desktop` (36 pt controls, 28 pt min target), `tablet`, `phone` (44 / 44) |
+| `Tone` | `neutral, accent, success, warning, danger` (pills) |
+| `Btn` | `primary, secondary, tinted, plain, destructive, glass` |
+| `Lines` | `l1 … l6`; `TextAlign`: `start, center, end`; `Axis`: `vertical, horizontal`; `Side`: `me, them`; `Cols`: `c1 … c6` |
+| `Art` | `sunset, ocean, forest, grape, ember, mono` (procedural artwork) |
+| `Elev` / `Motion` / `Glass` | `flat raised floating overlay` / `snappy smooth bouncy gentle` / `regular clear thick` |
+| `Device` | `desktop` (36 pt controls, 28 pt min target, rows 44), `tablet`, `phone` (44 / 44, rows 52) |
 
-## Components (phase 1)
+## Components
 | Call | Returns |
 |---|---|
 | `zk.text(ui, "Hi", zk.Type.body)` + `zk.color(ui, zk.Role.text_secondary)` | — |
-| `zk.text_pct(ui, 0.62, zk.Type.body)` → "62%" | — |
+| `zk.truncate(ui)` (one line, ellipsis) · `zk.lines(ui, zk.Lines.l2)` · `zk.text_align(ui, zk.TextAlign.center)` | — |
+| `zk.text_pct(ui, 0.62, t)` "62%" · `zk.text_int(ui, 12408, t)` "12,408" · `zk.text_time(ui, 187, t)` "3:07" | — |
 | `zk.icon(ui, zk.Icon.moon, zk.Dim.d24)` | — |
-| `zk.glass(ui, zk.Glass.regular)` … `close` (pad 24, gap 24, radius 28, floating) | — |
-| `zk.section(ui, "Appearance")` … `close` (label, 12 to content) | — |
-| `zk.group(ui)` … `close` (platter; hairlines from the text column) | — |
-| `n.on = zk.toggle_row(ui, zk.Icon.moon, "Night Shift", n.on)` / `zk.toggle(ui, "Title", v)` | new bool |
-| `n.v = zk.slider_row(ui, "Brightness", zk.Icon.sun_lo, zk.Icon.sun_hi, n.v)` / `zk.slider(ui, v)` | new 0..1 |
-| `n.i = zk.segmented(ui, "Light\|Dark\|Auto", n.i)` | new index |
-| `if (zk.button(ui, "Apply", zk.Btn.primary)) { … }` (primary, secondary, plain) | clicked |
-| `zk.divider(ui)` | — |
-| `zk.theme(ui, zk.appearance_at(n.i))` / `zk.theme(ui, zk.Appearance.light)` | — |
+| `if (zk.button(ui, "Apply", zk.Btn.primary)) { … }` | clicked |
+| `if (zk.icon_button(ui, zk.Icon.plus, "Add", zk.Btn.glass)) { … }` (label = accessible name, required) | clicked |
+| `n.on = zk.toggle(ui, "Title", n.on)` · `zk.toggle_row(ui, zk.Icon.moon, "Night Shift", n.on)` | new bool |
+| `n.ok = zk.checkbox(ui, "Remember me", n.ok)` | new bool |
+| `n.v = zk.slider(ui, n.v)` · `zk.slider_row(ui, "Volume", zk.Icon.speaker, zk.Icon.speaker_hi, n.v)` | new 0..1 |
+| `n.i = zk.segmented(ui, "Day\|Week\|Month", n.i)` | new index |
+| `n.i = zk.picker(ui, "Small\|Default\|Large", n.i)` (glass menu) · `zk.picker_row(ui, icon, "Text Size", labels, n.i)` | new index |
+| `n.k = zk.stepper(ui, n.k, 1, 8)` · `zk.stepper_row(ui, "Guests", n.k, 1, 8)` | new int |
+| `let f: zk.Field = zk.text_field(ui, "Email", "you@example.com")` + `zk.secure(ui)` for passwords | handle |
+| `zk.search_field(ui, "Search")` · `zk.composer(ui, "Message")` | handle |
+| `zk.field_text(ui, f)` (pass it straight to a call) · `zk.field_len` · `zk.submitted(ui, f)` · `zk.field_clear` · `zk.field_set(ui, f, "x")` · `zk.focus(ui, f)` | — |
+| `if (zk.list_row(ui, zk.Icon.bell, "Alerts", "Banners", "On")) { … }` (Icon.none / "" to omit) | tapped |
+| `zk.nav_row(ui, zk.Icon.wifi, "Wi-Fi", "Home")` · `zk.person_row(ui, "Ada Lovelace", "Hello", "9:41")` | tapped |
+| `zk.card(ui)` … `close` (glass, pad 16, gap 12, radius 20) · `zk.glass(ui, zk.Glass.regular)` … `close` (pad 24) | — |
+| `zk.section(ui, "Appearance")` … `close` · `zk.group(ui)` … `close` (platter; rows get hairlines) | — |
+| `zk.toolbar(ui)` … `close` (glass capsule for icon buttons) | — |
+| `n.open = zk.sheet(ui, n.open)` … `close` (modal glass sheet; tap outside dismisses) | still open |
+| `zk.nav_bar(ui, "Settings")` · `if (zk.nav_back(ui, "Ada", "Chats")) {…}` · `zk.nav_subtitle(ui, "Active now")` | back tapped |
+| `n.tab = zk.tab_bar(ui, "Home\|Search\|Profile", n.tab)` + `zk.tab_icons(ui, a, b, c, d)` (floating glass, pinned to the bottom; scrolls leave room) | new index |
+| `zk.badge(ui, 3)` · `zk.pill(ui, "Live", zk.Tone.success)` · `zk.avatar(ui, "Ada Lovelace", zk.Dim.d40)` | — |
+| `zk.progress(ui, s.upload)` · `zk.progress_ring(ui, s.battery, zk.Dim.d40)` · `zk.spinner(ui)` | — |
+| `zk.artwork(ui, zk.Art.grape, zk.Dim.d240, zk.Radius.xl)` | — |
+| `zk.bubble(ui, "text", zk.Side.me)` · `zk.typing_dots(ui)` | — |
+| `zk.divider(ui)` · `zk.theme(ui, zk.appearance_at(n.i))` | — |
 
-Icons: `sun_lo sun_hi speaker speaker_hi moon tone check play pause back forward display headphones keyboard trackpad`.
+Icons: `sun_lo sun_hi speaker speaker_hi moon tone check play pause back forward display headphones keyboard trackpad chevron chevron_left chevron_down updown plus minus xmark search person gear bell chat home mail lock photo heart arrow_up ellipsis wifi bluetooth clock trash star bolt` (`none` = no icon).
 
-**Coming (phase 2):** `grid, scroll, card, list_row, nav_row, picker, stepper, checkbox, text_field, progress, spinner, badge, pill, avatar, image, sheet, nav_bar, tab_bar, toolbar, bubble, composer, markdown, canvas, truncate, lines, live window host, theme morph, Type large_title/title2/callout/mono`.
+## Ten screens (compiled and audited in demo/zk_examples.zag)
+Each is a view function; `main` is the skeleton's. `zk_examples out.png dark 2 phone p0..p9` renders them.
 
-## Example: a settings panel (the Display panel, 34 lines)
+State used by all ten:
 ```zag
-fn display_panel(ui: @borrows_mut *zk.Ui, s: Settings) Settings {
-    let n: Settings = s;
-    zk.theme(ui, zk.appearance_at(n.appearance));
+struct App {
+    wifi: bool,
+    bluetooth: bool,
+    text_size: i32,
+    bold: bool,
+    signed_in: bool,
+    page: i32,
+    remember: bool,
+    playing: bool,
+    position: f64,
+    volume: f64,
+    liked: bool,
+    step: i32,
+    tab: i32,
+    filter: i32,
+    sheet: bool,
+    guests: i32,
+    notify: bool,
+    storage: f64,   // data values live in state: a raw 0.72 in a view is Z001
+}
+```
+
+### 1. Settings (p0)
+```zag
+fn settings(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
     zk.screen(ui);
-        zk.hstack(ui, zk.Space.none, zk.Space.sp10);
-        zk.fill(ui);
-        zk.align(ui, zk.Align.start);
-            zk.spacer(ui);
-            zk.glass(ui, zk.Glass.regular);
-            zk.fixed(ui, zk.Dim.panel, zk.Dim.auto);
-                zk.text(ui, "Display", zk.Type.title);
-                zk.section(ui, "Appearance");
-                    n.appearance = zk.segmented(ui, "Light|Dark|Auto", n.appearance);
-                zk.close(ui);
-                zk.vstack(ui, zk.Space.sp3, zk.Space.none);
-                    n.brightness = zk.slider_row(ui, "Brightness", zk.Icon.sun_lo, zk.Icon.sun_hi, n.brightness);
-                    n.volume = zk.slider_row(ui, "Sound", zk.Icon.speaker, zk.Icon.speaker_hi, n.volume);
-                zk.close(ui);
-                zk.group(ui);
-                    n.night = zk.toggle_row(ui, zk.Icon.moon, "Night Shift", n.night);
-                    n.true_tone = zk.toggle_row(ui, zk.Icon.tone, "True Tone", n.true_tone);
-                zk.close(ui);
-                zk.divider(ui);
-                zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+        zk.nav_bar(ui, "Settings");
+        zk.scroll(ui, zk.Axis.vertical);
+            zk.vstack(ui, zk.Space.sp6, zk.Space.sp4);
+                zk.hstack(ui, zk.Space.sp4, zk.Space.none);
                 zk.align(ui, zk.Align.center);
-                    zk.text(ui, "Applies to 2 displays", zk.Type.footnote);
-                    zk.spacer(ui);
-                    if (zk.button(ui, "Apply", zk.Btn.primary)) { n.applied = n.applied + 1; }
+                    zk.avatar(ui, "Micah Cooley", zk.Dim.d64);
+                    zk.vstack(ui, zk.Space.sp1, zk.Space.none);
+                        zk.text(ui, "Micah Cooley", zk.Type.headline);
+                        zk.text(ui, "Account, iCloud and more", zk.Type.footnote);
+                    zk.close(ui);
+                zk.close(ui);
+                zk.section(ui, "Connectivity");
+                    zk.group(ui);
+                        n.wifi = zk.toggle_row(ui, zk.Icon.wifi, "Wi-Fi", n.wifi);
+                        n.bluetooth = zk.toggle_row(ui, zk.Icon.bluetooth, "Bluetooth", n.bluetooth);
+                        if (zk.nav_row(ui, zk.Icon.bell, "Notifications", "On")) { n.page = 1; }
+                    zk.close(ui);
+                zk.close(ui);
+                zk.section(ui, "Display");
+                    zk.group(ui);
+                        n.text_size = zk.picker_row(ui, zk.Icon.gear, "Text Size", "Small|Default|Large", n.text_size);
+                        n.bold = zk.toggle_row(ui, zk.Icon.bolt, "Bold Text", n.bold);
+                    zk.close(ui);
+                zk.close(ui);
+                if (zk.button(ui, "Sign Out", zk.Btn.destructive)) { n.signed_in = false; }
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
+
+### 2. List -> detail (p1)
+```zag
+fn list(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.nav_bar(ui, "Inbox");
+        zk.scroll(ui, zk.Axis.vertical);
+            zk.vstack(ui, zk.Space.sp4, zk.Space.sp4);
+                zk.group(ui);
+                    if (zk.person_row(ui, "Ada Lovelace", "Notes on the analytical engine", "9:41")) { n.page = 1; }
+                    if (zk.person_row(ui, "Grace Hopper", "Found the bug. It was a moth.", "8:15")) { n.page = 2; }
+                    if (zk.person_row(ui, "Alan Turing", "Can machines think? A proposal", "Mon")) { n.page = 3; }
+                    if (zk.person_row(ui, "Katherine Johnson", "Trajectory numbers attached", "Sun")) { n.page = 4; }
                 zk.close(ui);
             zk.close(ui);
         zk.close(ui);
     zk.close(ui);
     return n;
-}
-```
+}```
 
-## Example: widgets in a loop (same label -> needs zk.key)
+### 3. Login (p2)
 ```zag
-zk.group(ui);
-    let i: i32 = 0;
-    while (i < 3) {
-        zk.key(ui, i);                                  // first line of the body
-        if (zk.button(ui, "Remove", zk.Btn.plain)) { n.removed = i; }
-        i = i + 1;
-    }
-zk.close(ui);
-```
+fn login(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.vstack(ui, zk.Space.sp6, zk.Space.sp6);
+        zk.fill(ui);
+        zk.justify(ui, zk.Justify.center);
+            zk.vstack(ui, zk.Space.sp2, zk.Space.none);
+                zk.text(ui, "Welcome back", zk.Type.title);
+                zk.text(ui, "Sign in to continue to your library.", zk.Type.body);
+                zk.color(ui, zk.Role.text_secondary);
+            zk.close(ui);
+            zk.card(ui);
+                let _email: zk.Field = zk.text_field(ui, "Email", "you@example.com");
+                let pw: zk.Field = zk.text_field(ui, "Password", "Required");
+                zk.secure(ui);
+                n.remember = zk.checkbox(ui, "Remember me", n.remember);
+                if (zk.button(ui, "Sign In", zk.Btn.primary) || zk.submitted(ui, pw)) { n.signed_in = true; }
+                zk.fill_w(ui);
+            zk.close(ui);
+            if (zk.button(ui, "Forgot password?", zk.Btn.plain)) { n.page = 1; }
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
 
-Text on glass needs nothing: zk measures every run on the composited frame and, only where the backdrop drops it under 4.5:1, lays a tight scrim under that run.
+### 4. Chat (p3)
+```zag
+fn chat(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        let _back: bool = zk.nav_back(ui, "Ada Lovelace", "Chats");
+        zk.nav_subtitle(ui, "Active now");
+        zk.scroll(ui, zk.Axis.vertical);
+        zk.stick_to_bottom(ui);
+            zk.vstack(ui, zk.Space.sp2, zk.Space.sp4);
+                zk.bubble(ui, "Are we still on for Thursday?", zk.Side.them);
+                zk.bubble(ui, "Yes! I booked the table for seven.", zk.Side.me);
+                zk.bubble(ui, "Perfect. I will bring the notes on the engine.", zk.Side.them);
+                zk.typing_dots(ui);
+            zk.close(ui);
+        zk.close(ui);
+        zk.vstack(ui, zk.Space.none, zk.Space.sp4);
+            let box: zk.Field = zk.composer(ui, "Message");
+            if (zk.submitted(ui, box)) { zk.field_clear(ui, box); }
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
+
+### 5. Dashboard card grid (p4)
+```zag
+fn stat(ui: @borrows_mut *zk.Ui, label: @borrows []u8, value: i64, trend: @borrows []u8, t: zk.Tone) void {
+    zk.card(ui);
+        zk.text(ui, label, zk.Type.footnote);
+        zk.text_int(ui, value, zk.Type.title);
+        zk.pill(ui, trend, t);
+    zk.close(ui);
+}
+fn dashboard(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.nav_bar(ui, "Overview");
+        zk.scroll(ui, zk.Axis.vertical);
+            zk.vstack(ui, zk.Space.sp4, zk.Space.sp4);
+                n.filter = zk.segmented(ui, "Day|Week|Month", n.filter);
+                zk.grid(ui, zk.Cols.c2, zk.Space.sp4);
+                    stat(ui, "Visitors", 12408, "+12%", zk.Tone.success);
+                    stat(ui, "Orders", 1204, "+3%", zk.Tone.success);
+                    stat(ui, "Refunds", 18, "+2", zk.Tone.warning);
+                    stat(ui, "Errors", 3, "-40%", zk.Tone.accent);
+                zk.close(ui);
+                zk.card(ui);
+                    zk.text(ui, "Storage", zk.Type.headline);
+                    zk.progress(ui, n.storage);
+                    zk.text(ui, "72% of 2 TB used", zk.Type.footnote);
+                zk.close(ui);
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
+
+### 6. Media player (p5)
+```zag
+fn player(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.vstack(ui, zk.Space.sp6, zk.Space.sp6);
+        zk.fill(ui);
+        zk.align(ui, zk.Align.center);
+        zk.justify(ui, zk.Justify.center);
+            zk.artwork(ui, zk.Art.grape, zk.Dim.d240, zk.Radius.xl);
+            zk.vstack(ui, zk.Space.sp1, zk.Space.none);
+            zk.align(ui, zk.Align.center);
+                zk.text(ui, "Midnight City", zk.Type.title);
+                zk.text(ui, "M83 - Hurry Up, We're Dreaming", zk.Type.body);
+                zk.color(ui, zk.Role.text_secondary);
+            zk.close(ui);
+            zk.vstack(ui, zk.Space.sp1, zk.Space.none);
+            zk.fill_w(ui);
+                n.position = zk.slider(ui, n.position);
+                zk.hstack(ui, zk.Space.none, zk.Space.none);
+                    zk.text_time(ui, 74, zk.Type.caption);
+                    zk.spacer(ui);
+                    zk.text_time(ui, 243, zk.Type.caption);
+                zk.close(ui);
+            zk.close(ui);
+            zk.hstack(ui, zk.Space.sp6, zk.Space.none);
+            zk.align(ui, zk.Align.center);
+                let _p: bool = zk.icon_button(ui, zk.Icon.back, "Previous", zk.Btn.plain);
+                if (zk.icon_button(ui, zk.Icon.pause, "Pause", zk.Btn.glass)) { n.playing = !n.playing; }
+                let _f: bool = zk.icon_button(ui, zk.Icon.forward, "Next", zk.Btn.plain);
+            zk.close(ui);
+            n.volume = zk.slider_row(ui, "Volume", zk.Icon.speaker, zk.Icon.speaker_hi, n.volume);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
+
+### 7. Onboarding (p6)
+```zag
+fn onboarding(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.vstack(ui, zk.Space.sp6, zk.Space.sp8);
+        zk.fill(ui);
+        zk.align(ui, zk.Align.center);
+            zk.spacer(ui);
+            zk.artwork(ui, zk.Art.ocean, zk.Dim.d120, zk.Radius.xxl);
+            zk.text(ui, "Your music, everywhere", zk.Type.title);
+            zk.text_align(ui, zk.TextAlign.center);
+            zk.text(ui, "Pick up where you left off on every device. Downloads stay in sync and play offline.", zk.Type.body);
+            zk.text_align(ui, zk.TextAlign.center);
+            zk.color(ui, zk.Role.text_secondary);
+            zk.spacer(ui);
+            zk.progress(ui, ((n.step + 1) as f64) / (3 as f64));
+            if (zk.button(ui, "Continue", zk.Btn.primary)) { n.step = n.step + 1; }
+            zk.fill_w(ui);
+            if (zk.button(ui, "Skip", zk.Btn.plain)) { n.step = 3; }
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
+
+### 8. Profile (p7)
+```zag
+fn profile(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.nav_bar(ui, "Profile");
+        zk.scroll(ui, zk.Axis.vertical);
+            zk.vstack(ui, zk.Space.sp6, zk.Space.sp4);
+                zk.vstack(ui, zk.Space.sp2, zk.Space.none);
+                zk.align(ui, zk.Align.center);
+                    zk.avatar(ui, "Grace Hopper", zk.Dim.d88);
+                    zk.text(ui, "Grace Hopper", zk.Type.title);
+                    zk.pill(ui, "Rear Admiral", zk.Tone.accent);
+                zk.close(ui);
+                zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+                    if (zk.button(ui, "Message", zk.Btn.primary)) { n.page = 3; }
+                    zk.fill_w(ui);
+                    if (zk.button(ui, "Follow", zk.Btn.tinted)) { n.liked = !n.liked; }
+                    zk.fill_w(ui);
+                zk.close(ui);
+                zk.card(ui);
+                    zk.text(ui, "About", zk.Type.headline);
+                    zk.text(ui, "Computer scientist and pioneer of programming languages. Wrote the first compiler and popularised the word bug.", zk.Type.body);
+                zk.close(ui);
+                zk.group(ui);
+                    let _a: bool = zk.nav_row(ui, zk.Icon.photo, "Photos", "128");
+                    let _b: bool = zk.nav_row(ui, zk.Icon.star, "Favourites", "12");
+                zk.close(ui);
+            zk.close(ui);
+        zk.close(ui);
+        n.tab = zk.tab_bar(ui, "Home|Search|Profile", n.tab);
+        zk.tab_icons(ui, zk.Icon.home, zk.Icon.search, zk.Icon.person, zk.Icon.none);
+    zk.close(ui);
+    return n;
+}```
+
+### 9. Search with results (p8)
+```zag
+fn search(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.vstack(ui, zk.Space.sp3, zk.Space.sp4);
+            zk.text(ui, "Search", zk.Type.title);
+            let q: zk.Field = zk.search_field(ui, "Artists, songs, podcasts");
+            if (zk.submitted(ui, q)) { n.page = 1; }
+            n.filter = zk.segmented(ui, "All|Songs|Artists", n.filter);
+        zk.close(ui);
+        zk.scroll(ui, zk.Axis.vertical);
+            zk.vstack(ui, zk.Space.sp4, zk.Space.sp4);
+                zk.section(ui, "Top results");
+                    zk.group(ui);
+                        let _a: bool = zk.list_row(ui, zk.Icon.star, "Midnight City", "Song - M83", "4:03");
+                        let _b: bool = zk.list_row(ui, zk.Icon.person, "M83", "Artist", "");
+                        let _c: bool = zk.list_row(ui, zk.Icon.photo, "Hurry Up, We're Dreaming", "Album - 2011", "");
+                    zk.close(ui);
+                zk.close(ui);
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
+
+### 10. Modal sheet (p9)
+```zag
+fn modal(ui: @borrows_mut *zk.Ui, s: App) App {
+    let n: App = s;
+    zk.screen(ui);
+        zk.nav_bar(ui, "Trips");
+        zk.vstack(ui, zk.Space.sp4, zk.Space.sp4);
+            zk.card(ui);
+                zk.text(ui, "Lisbon", zk.Type.headline);
+                zk.text(ui, "12 - 16 May, 2 guests", zk.Type.footnote);
+                if (zk.button(ui, "Edit booking", zk.Btn.tinted)) { n.sheet = true; }
+            zk.close(ui);
+        zk.close(ui);
+        n.sheet = zk.sheet(ui, n.sheet);
+            zk.text(ui, "Edit booking", zk.Type.title);
+            zk.group(ui);
+                n.guests = zk.stepper_row(ui, "Guests", n.guests, 1, 6);
+                n.notify = zk.toggle_row(ui, zk.Icon.bell, "Price alerts", n.notify);
+            zk.close(ui);
+            zk.hstack(ui, zk.Space.sp3, zk.Space.none);
+                if (zk.button(ui, "Cancel", zk.Btn.secondary)) { n.sheet = false; }
+                zk.fill_w(ui);
+                if (zk.button(ui, "Save", zk.Btn.primary)) { n.sheet = false; }
+                zk.fill_w(ui);
+            zk.close(ui);
+        zk.close(ui);
+    zk.close(ui);
+    return n;
+}```
 
 ## Audit messages (fix from the message)
 ```
 AUDIT unclosed  screen>vstack: 1 stack(s) never closed -> add zk.close(ui) after its last child
-AUDIT overflow  screen>hstack>text "Thunderbolt, 5K at 60 Hz": text overflows by 52.4pt -> give it room ...
-AUDIT target    screen>button "Go": 48.0x20.0pt < 28.0pt target for this Device -> remove zk.fixed on it ...
+AUDIT overflow  screen>hstack: children overflow by 52.4pt -> remove a zk.fixed inside it, use a smaller Space step, or let it hug
+AUDIT overflow  ...>text "Supercalifragilistic": text overflows by 12.0pt (a word longer than its column) -> add zk.truncate(ui) after it, or give it room
+AUDIT target    screen>button "Go": 48.0x20.0pt < 28.0pt target for this Device -> remove zk.fixed on it, or give it a larger Dim
 AUDIT key       screen>toggle_row[1] "Item": shares its id with an earlier widget -> call zk.key(ui, i) first in the loop body
+AUDIT a11y      ...>icon_button: icon_button with an empty label -> pass a name: zk.icon_button(ui, zk.Icon.xmark, "Close", ...)
 AUDIT contrast  ...>text "...": 3.9:1 on its backdrop < 4.5:1 -> use Role.text ..., or put it on a zk.glass surface
 ```
+Text on glass needs nothing: zk measures every run on the composited frame and, only where the backdrop drops it under 4.5:1, lays a tight scrim under that run. Text under a tab bar, a menu or a modal sheet is not audited.
 
 ## Compiler gotchas (znc, today)
-1. Struct literals ignore field defaults: set every field (`State{ .a = 0, .b = false }`).
-2. Enum arguments are not type-checked yet: `zk.vstack(ui, 3, …)` compiles as variant 3. Always write `zk.Space.sp3`; the lint (Z002) catches it.
+1. Struct literals: set every field (`State{ .a = 0, .b = false }`).
+2. Write tokens (`zk.Space.sp3`), never numbers; the lint catches the rest.
 3. No closures, no generics: views are plain functions `fn view(ui, s) S`; loops are `while`.
 4. An empty `{ }` function body is dropped; `as` and `switch` are reserved words; never re-declare a parameter's name.
-5. Negative literals are written `0 - 1` / `0.0 - x`; every typed pointer element is 8 bytes (apps never need pointers with zk).
+5. Negative literals are written `0 - 1`; never keep `zk.field_text(...)` in a `let` (pass it straight into a call).

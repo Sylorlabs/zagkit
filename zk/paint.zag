@@ -90,7 +90,8 @@ pub fn text_run(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64,
 
 pub fn icon(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, id: i32,
             x: f64, y: f64, w: f64, h: f64, c: m.V3, a: f64) void {
-    icons.draw(fb, &ty.*.icons, id, x + w * 0.5, y + h * 0.5, c, a);
+    // The ink, not the design box, is centred in the slot (optical bounds).
+    icons.draw_ink_centred(fb, &ty.*.icons, id, x + w * 0.5, y + h * 0.5, c, a);
 }
 
 // ── containers ─────────────────────────────────────────────────────────────
@@ -288,7 +289,16 @@ pub fn segmented(fb: @borrows_mut *hdr.Fb, gpu: @borrows_mut *gp.Gpu, ty: @borro
     }
 }
 
-// A capsule button. kind: 0 primary, 1 secondary, 2 plain.
+// The label colour of a button kind. 0 primary, 1 secondary, 2 plain,
+// 3 tinted, 4 destructive, 5 glass.
+pub fn button_ink(p: kit.Pal, kind: i64) m.V3 {
+    if (kind == 0 || kind == 4) { return p.white; }
+    if (kind == 2 || kind == 3) { return th.tone_ink(p, th.TONE_ACCENT()); }
+    return p.text;
+}
+
+// A capsule button (see button_ink for the kinds). Glass buttons get their
+// lens from zk/look.zag first; this draws the label over it.
 pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
               x: f64, y: f64, w: f64, h: f64, title: @borrows []u8, kind: i64,
               hot: f64, prs: f64) void {
@@ -297,20 +307,30 @@ pub fn button(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: kit.Pal,
     let bx: f64 = x + (w - bw) * 0.5;
     let by: f64 = y + (h - bh) * 0.5;
     let r: f64 = bh * 0.5;
-    // The primary is the accent deepened to a fixed OKLab lightness so white
-    // text keeps 4.5:1 on every frame, hover and press included.
+    // Solid fills sit at a fixed OKLab lightness so white text keeps 4.5:1 on
+    // every frame, hover and press included.
     let fillc: m.V3 = th.tone_l(p.accent, 0.51, 1.0);
     let fill_a: f64 = 1.0;
-    let ink: m.V3 = p.white;
-    if (kind == 1) { fillc = p.ink; fill_a = kit.ia(&p, 0.14); ink = p.text; }
-    if (kind == 2) { fill_a = 0.0; ink = p.accent; }
-    if (fill_a > 0.5) { kit.soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12); }
+    if (kind == 1) { fillc = p.ink; fill_a = kit.ia(&p, 0.11); }
+    if (kind == 2 || kind == 5) { fill_a = 0.0; }
+    if (kind == 3) { fillc = p.accent; fill_a = m.mix_d(0.14, 0.14, p.lt); }
+    if (kind == 4) { fillc = th.tone_fill(p, th.TONE_DANGER()); }
+    let ink: m.V3 = button_ink(p, kind);
+    if (kind == 0 || kind == 4) { kit.soft_shadow(fb, bx, by, bw, bh, r, 4.0, 2.0 - prs, 0.12); }
     let k: f64 = 1.0 + hot * 0.08 + prs * 0.06;
     if (fill_a > 0.0) {
         draw.fill_box(fb, bx, by, bw, bh, r, m.v3(fillc.x * k, fillc.y * k, fillc.z * k),
                       m.saturate(fill_a * (1.0 + hot * 0.35)));
+    } else if (kind == 2 && hot + prs > 0.002) {
+        draw.fill_box(fb, bx, by, bw, bh, r, p.ink, (0.05 * hot + 0.08 * prs) * p.ink_a);
     }
+    if (title.len == 0) { return; }
     let t: i64 = th.T_BODY_STRONG();
     let tw: f64 = th.width(ty, t, title);
     th.draw(fb, ty, t, x + (w - tw) * 0.5, th.baseline(t, y, h), title, ink, 1.0);
+}
+
+// A scroll indicator: a soft capsule over the content.
+pub fn indicator(fb: @borrows_mut *hdr.Fb, p: kit.Pal, x: f64, y: f64, w: f64, h: f64, vis: f64) void {
+    draw.fill_box(fb, x, y, w, h, m.min_d(w, h) * 0.5, p.ink, m.mix_d(0.42, 0.36, p.lt) * vis * p.ink_a);
 }

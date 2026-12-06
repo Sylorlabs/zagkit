@@ -10,8 +10,8 @@
 @import("std:rt")
 @import("../core/alloc.zag") as al
 
-pub fn lanes() i32 { return 4; }
-pub fn arena_cap() i32 { return 16384; }
+pub fn lanes() i32 { return 8; }
+pub fn arena_cap() i32 { return 49152; }
 
 // Node kinds.
 pub fn K_NONE() i64 { return 0; }        // plain stack / spacer
@@ -30,10 +30,43 @@ pub fn K_BUTTON() i64 { return 12; }
 pub fn K_DIVIDER() i64 { return 13; }
 pub fn K_SPACER() i64 { return 14; }
 pub fn K_STACK() i64 { return 15; }
+// Phase 2.
+pub fn K_SCROLL() i64 { return 16; }     // scroll viewport (container)
+pub fn K_CARD() i64 { return 17; }       // card surface (container)
+pub fn K_LROW() i64 { return 18; }       // list / nav / person row (interactive container)
+pub fn K_GLYPH() i64 { return 19; }      // zk vector glyph (lane 0 = glyph id)
+pub fn K_BADGE() i64 { return 20; }
+pub fn K_PILL() i64 { return 21; }
+pub fn K_AVATAR() i64 { return 22; }
+pub fn K_PROGRESS() i64 { return 23; }
+pub fn K_RING() i64 { return 24; }       // circular progress / spinner
+pub fn K_FIELD() i64 { return 25; }      // text field box (interactive leaf)
+pub fn K_STEPPER() i64 { return 26; }
+pub fn K_CHECKROW() i64 { return 27; }   // checkbox row (interactive container)
+pub fn K_CHECKBOX() i64 { return 28; }
+pub fn K_SHEET() i64 { return 29; }      // sheet panel (container)
+pub fn K_TABBAR() i64 { return 30; }
+pub fn K_NAVBAR() i64 { return 31; }
+pub fn K_BUBBLE() i64 { return 32; }     // chat bubble (container)
+pub fn K_TYPING() i64 { return 33; }
+pub fn K_SCRIM() i64 { return 34; }      // modal scrim (tap outside to dismiss)
+pub fn K_MENU() i64 { return 35; }       // popover menu (container)
+pub fn K_MITEM() i64 { return 36; }      // menu item
+pub fn K_PICKER() i64 { return 37; }     // picker button
+pub fn K_ICONBTN() i64 { return 38; }
+pub fn K_ART() i64 { return 39; }        // artwork tile
+pub fn K_OVERLAY() i64 { return 40; }    // overlay root (tab bar, sheet, menu)
+pub fn K_GRID() i64 { return 41; }
+pub fn K_TOOLBAR() i64 { return 42; }
 
 // Flags.
 pub fn F_ON_GLASS() i64 { return 1; }
 pub fn F_KEYED() i64 { return 2; }
+// 4 is audit.F_DUP.
+pub fn F_OVERLAY() i64 { return 8; }     // root of an overlay subtree (painted last, on top)
+pub fn F_HIDDEN() i64 { return 16; }     // subtree not shown (closed sheet)
+pub fn F_CULLED() i64 { return 32; }     // set by the paint pass: clipped away
+pub fn F_PARTIAL() i64 { return 64; }    // set by the paint pass: partly clipped
 
 @resource
 pub struct Recs {
@@ -43,6 +76,8 @@ pub struct Recs {
     slot: @owned(_zag_free) *i64,
     sb: @owned(_zag_free) *i64,
     sl: @owned(_zag_free) *i64,
+    sb2: @owned(_zag_free) *i64,     // a second string (nav subtitle)
+    sl2: @owned(_zag_free) *i64,
     flags: @owned(_zag_free) *i64,
     ph: @owned(_zag_free) *i64,      // path hash (identity of a container)
     kidx: @owned(_zag_free) *i64,    // children declared so far (for path hashes)
@@ -61,13 +96,15 @@ pub fn recs_new(cap: i32) Recs {
     let slot: *i64 = _zag_malloc(c * 8) as *i64;
     let sb: *i64 = _zag_malloc(c * 8) as *i64;
     let sl: *i64 = _zag_malloc(c * 8) as *i64;
+    let sb2: *i64 = _zag_malloc(c * 8) as *i64;
+    let sl2: *i64 = _zag_malloc(c * 8) as *i64;
     let flags: *i64 = _zag_malloc(c * 8) as *i64;
     let ph: *i64 = _zag_malloc(c * 8) as *i64;
     let kidx: *i64 = _zag_malloc(c * 8) as *i64;
     let v: *f64 = _zag_malloc(c * lanes() * 8) as *f64;
     let arena: *u8 = _zag_malloc(al.round8(arena_cap())) as *u8;
     return Recs{
-        .kind = kind, .role = role, .tstyle = tstyle, .slot = slot, .sb = sb, .sl = sl,
+        .kind = kind, .role = role, .tstyle = tstyle, .slot = slot, .sb = sb, .sl = sl, .sb2 = sb2, .sl2 = sl2,
         .flags = flags, .ph = ph, .kidx = kidx, .v = v, .arena = arena,
         .cap = c, .used = 0, .lost = 0,
     };
@@ -80,6 +117,8 @@ pub fn recs_free(r: @consumes *Recs) void {
     _zag_free(r.*.slot as *i8);
     _zag_free(r.*.sb as *i8);
     _zag_free(r.*.sl as *i8);
+    _zag_free(r.*.sb2 as *i8);
+    _zag_free(r.*.sl2 as *i8);
     _zag_free(r.*.flags as *i8);
     _zag_free(r.*.ph as *i8);
     _zag_free(r.*.kidx as *i8);
@@ -101,6 +140,8 @@ pub fn init(r: @borrows_mut *Recs, id: i32, kind: i64, flags: i64) void {
     r.*.slot[id] = 0 - 1;
     r.*.sb[id] = 0;
     r.*.sl[id] = 0;
+    r.*.sb2[id] = 0;
+    r.*.sl2[id] = 0;
     r.*.flags[id] = flags;
     r.*.ph[id] = 0;
     r.*.kidx[id] = 0;
@@ -109,7 +150,34 @@ pub fn init(r: @borrows_mut *Recs, id: i32, kind: i64, flags: i64) void {
     r.*.v[b + 1] = 0.0;
     r.*.v[b + 2] = 0.0;
     r.*.v[b + 3] = 0.0;
+    r.*.v[b + 4] = 0.0;
+    r.*.v[b + 5] = 0.0;
+    r.*.v[b + 6] = 0.0;
+    r.*.v[b + 7] = 0.0;
 }
+
+// Copy `s` into the arena as node `id`'s second string.
+pub fn set_str2(r: @borrows_mut *Recs, id: i32, s: @borrows []u8) void {
+    if (id < 0 || id >= r.*.cap) { return; }
+    if (r.*.used + s.len > arena_cap()) {
+        r.*.lost = r.*.lost + 1;
+        return;
+    }
+    let o: i32 = r.*.used;
+    let i: i32 = 0;
+    while (i < s.len) {
+        r.*.arena[o + i] = s[i];
+        i = i + 1;
+    }
+    r.*.sb2[id] = o as i64;
+    r.*.sl2[id] = s.len as i64;
+    r.*.used = o + s.len;
+}
+
+pub fn sbeg2(r: @borrows *Recs, id: i32) i32 { return r.*.sb2[id] as i32; }
+pub fn send2(r: @borrows *Recs, id: i32) i32 { return (r.*.sb2[id] + r.*.sl2[id]) as i32; }
+pub fn slen(r: @borrows *Recs, id: i32) i32 { return r.*.sl[id] as i32; }
+pub fn clear_flag(r: @borrows_mut *Recs, id: i32, f: i64) void { if (id >= 0 && id < r.*.cap) { r.*.flags[id] = r.*.flags[id] & (0 - 1 - f); } }
 
 // Copy `s` into the arena as node `id`'s string.
 pub fn set_str(r: @borrows_mut *Recs, id: i32, s: @borrows []u8) void {
