@@ -1,0 +1,75 @@
+// zk/script.zag — a deterministic pointer tour for the Display panel.
+//
+// The same input for the live host's --script and the offline replay
+// (demo/zk_replay.zag), declaration by declaration, so their pixels can be
+// compared. Time is a fixed 1/30 s per frame. Points, top-down, for the desktop
+// canvas (1100 x 720) the Display panel opens in; the targets are its widgets
+// as laid out there (zk_live --dump-rects prints them):
+//
+//   Light | Dark | Auto  segmented   x 732..1036, y 148..184
+//   Brightness track                 x 764..1004, y 232..256
+//   Night Shift switch               x 978..1020, y 349..375
+//   Apply                            x 955..1036, y 477..513
+//
+// The tour: rest off the panel; hover Light and click it (the appearance morphs
+// to light); click Dark (morphs back); press the Brightness track and drag it;
+// click the Night Shift switch; click Apply; rest.
+//
+//   frames   0..9    rest at (400, 300)
+//           10..24   move to Light
+//           25,26    press  (release at 27: a click)       -> morph to light
+//           27..50   rest (the morph runs ~15 frames)
+//           51..60   move to Dark
+//           61,62    press                                  -> morph to dark
+//           64..79   move to the Brightness track
+//           80..95   press and drag right (value 0.40 -> 0.82)
+//          101..110  move to the Night Shift switch
+//          111,112   press                                  -> switch toggles
+//          115..125  move to Apply
+//          126,127   press                                  -> Apply clicked
+//          128..     rest
+
+@import("std:rt")
+
+pub fn dt() f64 { return 0.0333; }
+
+fn lerp(f: i32, f0: i32, f1: i32, a: f64, b: f64) f64 {
+    let u: f64 = ((f - f0) as f64) / ((f1 - f0) as f64);
+    return a + (b - a) * u;
+}
+
+pub fn x_at(f: i32) f64 {
+    if (f < 10) { return 400.0; }
+    if (f < 25) { return lerp(f, 10, 25, 400.0, 783.0); }
+    if (f < 51) { return 783.0; }
+    if (f < 61) { return lerp(f, 51, 61, 783.0, 884.0); }
+    if (f < 64) { return 884.0; }
+    if (f < 80) { return lerp(f, 64, 80, 884.0, 860.0); }
+    if (f < 96) { return lerp(f, 80, 96, 860.0, 960.0); }
+    if (f < 101) { return 960.0; }
+    if (f < 111) { return lerp(f, 101, 111, 960.0, 999.0); }
+    if (f < 115) { return 999.0; }
+    if (f < 126) { return lerp(f, 115, 126, 999.0, 995.0); }
+    return 995.0;
+}
+
+pub fn y_at(f: i32) f64 {
+    if (f < 10) { return 300.0; }
+    if (f < 25) { return lerp(f, 10, 25, 300.0, 166.0); }
+    if (f < 64) { return 166.0; }
+    if (f < 80) { return lerp(f, 64, 80, 166.0, 244.0); }
+    if (f < 101) { return 244.0; }
+    if (f < 111) { return lerp(f, 101, 111, 244.0, 362.0); }
+    if (f < 115) { return 362.0; }
+    if (f < 126) { return lerp(f, 115, 126, 362.0, 495.0); }
+    return 495.0;
+}
+
+pub fn down_at(f: i32) i32 {
+    if (f == 25 || f == 26) { return 1; }
+    if (f == 61 || f == 62) { return 1; }
+    if (f >= 80 && f <= 95) { return 1; }
+    if (f == 111 || f == 112) { return 1; }
+    if (f == 126 || f == 127) { return 1; }
+    return 0;
+}

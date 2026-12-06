@@ -1,0 +1,657 @@
+// zk/live.zag — the zk host for a real window.
+//
+// The offline host (zk/host.zag) renders one PNG. This one runs the SAME app
+// shape in a macOS window:
+//
+//     let ui: zk.Ui = live.ui_new(zk.Device.desktop);    // zk.ui_new(...) offline
+//     let lv: live.Live = live.open(&ui);
+//     let s: State = ...;
+//     while (live.frame(&ui, &lv)) { s = view(&ui, s); } // zk.frame(&ui) offline
+//     live.close(&lv);
+//     zk.ui_free(&ui);
+//
+// `view` is the very function the offline build runs. Build line (the
+// differences from the offline build are the two entry-point lines and the
+// link flags: trampolines.o + AppKit/QuartzCore, see demo/build_zk_live.sh):
+//
+//     znc demo/zk_live.zag host/trampolines.o --target macos-arm64 --dynamic ...
+//
+// What a frame is here. `live.frame` finishes the declaration the app just made
+// (layout, audit, record, the appearance morph), presents it through the
+// CAMetalLayer path (one command buffer, no readback; `nextDrawable` is the
+// vsync pacing, so the loop runs at the display's rate), then waits for a reason
+// to draw again, and begins the next declaration with the window's input.
+//
+// IDLE. Nothing is drawn, and the CPU sleeps, unless: the pointer moved or a
+// button changed; scroll or a key arrived; the window was resized; the
+// appearance is morphing; or a spring is still in flight. "Settled" is derived
+// here from zk's own spring table (no flag needed in zk): a frame is live while
+// any declared slot's spring value changed by more than 2e-4 or still has a
+// velocity above 2e-3, so a hover or toggle keeps drawing exactly as long as it
+// moves and an idle window costs ~nothing.
+//
+// SCRIMS. The offline host measures every text run on the composited frame and
+// repaints with a tight scrim where contrast falls short (up to three passes
+// and a readback). A live frame cannot afford that, so the measured scrim
+// strengths are cached per node (one cache per theme end) and replayed while
+// the declaration keeps its structure (node kinds, string lengths, window size);
+// a structural change, or `--exact`, re-measures that frame. During the
+// appearance morph the two caches are blended by the shown theme.
+//
+// INPUT. Pointer, button, scroll and keys come from the real event queue
+// (host/macos.zag `pump`). A click that begins and ends inside one frame is
+// delivered as two (down, then up) so zk's edge detection sees it.
+//
+// DEBUG / VERIFICATION FLAGS (all optional):
+//   --frames N          present N frames, then exit
+//   --run-ms N          exit after N ms of wall clock (a kill timer)
+//   --script            replay zk/script.zag's pointer tour at a fixed 1/30 s
+//   --snap-frames a,b,c DIR   --script, and read the presented drawable back at
+//                       declarations a,b,c into DIR/f<N>.png
+//   --snap FILE.png     on exit, write the last presented frame (interactive checks)
+//   --trace             print presses, releases, scroll and keys as they arrive
+//   --exact             re-measure scrims every frame (what the offline host does)
+//   --always            never skip an idle frame (benchmark)
+//   --scale N           pixels per point (default: the display's)
+//   --size WxH          opening size in points
+//   --dump-rects        print every node's frame once (to author a script)
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../core/alloc.zag") as al
+@import("../zk.zag") as zk
+@import("../ui/stack.zag") as stk
+@import("../render/gpu.zag") as gp
+@import("../render/present.zag") as pres
+@import("../render/png.zag") as png
+@import("../host/macos.zag") as host
+@import("rec.zag") as rec
+@import("state.zag") as state
+@import("host.zag") as hst
+@import("morph.zag") as morph
+@import("script.zag") as script
+
+fn CAP() i32 { return 512; }
+
+@resource
+pub struct Live {
+    win: host.Window,
+    pr: pres.Present,
+    cache: @owned(_zag_free) *f64,   // scrim strength per node, one cache per theme end
+    csig: @owned(_zag_free) *i64,    // the structure each cache was measured for
+    svp: @owned(_zag_free) *f64,     // last frame's spring values
+    rgba: @owned(_zag_free) *u8,     // snapshot scratch
+    rgb: @owned(_zag_free) *u8,
+    pathbuf: @owned(_zag_free) *u8,
+    snaps: @owned(_zag_free) *i64,
+    mo: morph.Morph,
+    ok: i32,
+    attached: i32,          // the Metal layer and present kernel are set up (first frame)
+    keep_snap: i32,
+    started: i32,
+    script: i32,
+    exact: i32,
+    always: i32,
+    dump: i32,
+    nsnap: i32,
+    snap_dir: i32,          // argv index of the snapshot directory
+    limit: i32,             // frames to present (0 = unlimited)
+    run_ms: i64,
+    t0: i64,
+    t_prev: i64,
+    dt: f64,
+    dt_ema: f64,
+    nf: i32,                // declarations begun
+    presented: i32,
+    measured: i32,
+    skipped: i32,
+    resizes: i32,
+    hot: i32,               // a spring was moving after the last frame
+    measure_now: i32,
+    end_now: i32,
+    pending_up: i32,
+    lpx: f64,
+    lpy: f64,
+    ldown: i32,
+    px: f64,
+    py: f64,
+    pdown: i32,
+    sx: f64,
+    sy: f64,
+    key: i64,
+    cap_w: i32,
+    cap_h: i32,
+    closed: i32,
+    snap_end: i32,          // argv index of --snap's path (0 none)
+    trace: i32,
+}
+
+// ── arguments ──────────────────────────────────────────────────────────────
+
+fn arg_index(name: @borrows []u8) i32 {
+    let i: i32 = 1;
+    while (i < _zag_argc()) {
+        if (_zag_strcmp(_zag_arg(i), name)) { return i; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn arg_int(name: @borrows []u8, dflt: i32) i32 {
+    let i: i32 = arg_index(name);
+    if (i > 0 && i + 1 < _zag_argc()) { return _zag_str_to_i64(_zag_arg(i + 1)) as i32; }
+    return dflt;
+}
+
+// "<dir>/f<number>.png" into `buf` (cap 1024); the length, or 0 if too long.
+fn frame_path(dir: []u8, f: i32, buf: @borrows_mut *u8) i32 {
+    if (dir.len + 17 > 1024) { return 0; }
+    let i: i32 = 0;
+    while (i < dir.len) { buf[i] = dir[i]; i = i + 1; }
+    buf[i] = 47; i = i + 1;
+    buf[i] = 102; i = i + 1;
+    let digits: i32 = 0;
+    let t: i32 = f;
+    if (t == 0) { digits = 1; }
+    while (t > 0) { digits = digits + 1; t = t / 10; }
+    let end: i32 = i + digits;
+    let n: i32 = f;
+    let k: i32 = 0;
+    while (k < digits) {
+        buf[end - 1 - k] = (48 + n - (n / 10) * 10) as u8;
+        n = n / 10;
+        k = k + 1;
+    }
+    i = end;
+    buf[i] = 46; i = i + 1;
+    buf[i] = 112; i = i + 1;
+    buf[i] = 110; i = i + 1;
+    buf[i] = 103; i = i + 1;
+    return i;
+}
+
+// "a,b,c" into `out` (8-byte slots); the count.
+fn parse_list(s: []u8, out: @borrows_mut *i64, cap: i32) i32 {
+    let n: i32 = 0;
+    let cur: i64 = 0;
+    let have: i32 = 0;
+    let i: i32 = 0;
+    while (i < s.len) {
+        let c: i32 = s[i] as i32;
+        if (c >= 48 && c <= 57) {
+            cur = cur * 10 + ((c - 48) as i64);
+            have = 1;
+        } else {
+            if (have == 1 && n < cap) { out[n] = cur; n = n + 1; }
+            cur = 0;
+            have = 0;
+        }
+        i = i + 1;
+    }
+    if (have == 1 && n < cap) { out[n] = cur; n = n + 1; }
+    return n;
+}
+
+fn pi(x: f64) void { print_i32(x as i32); }
+
+// ── opening ────────────────────────────────────────────────────────────────
+
+fn canvas_w(d: zk.Device) i32 {
+    if (d == zk.Device.phone) { return 390; }
+    if (d == zk.Device.tablet) { return 820; }
+    return 1100;
+}
+
+fn canvas_h(d: zk.Device) i32 {
+    if (d == zk.Device.phone) { return 844; }
+    if (d == zk.Device.tablet) { return 1180; }
+    return 720;
+}
+
+// A Ui for a window: the device's canvas size (or --size WxH), at the display's
+// backing scale (or --scale N), with GPU buffers for a window up to 1.5x that
+// in each direction.
+pub fn ui_new(d: zk.Device) zk.Ui {
+    let sc: f64 = host.display_scale();
+    let si: i32 = arg_index("--scale");
+    if (si > 0 && si + 1 < _zag_argc()) { sc = _zag_str_to_i64(_zag_arg(si + 1)) as f64; }
+    if (sc < 1.0) { sc = 1.0; }
+    sc = ((sc + 0.5) as i32) as f64;
+    let w: i32 = canvas_w(d);
+    let h: i32 = canvas_h(d);
+    let zi: i32 = arg_index("--size");
+    if (zi > 0 && zi + 1 < _zag_argc()) {
+        let sz: []u8 = _zag_arg(zi + 1);
+        let a: i32 = 0;
+        let b: i32 = 0;
+        let seen_x: i32 = 0;
+        let q: i32 = 0;
+        while (q < sz.len) {
+            let c: i32 = sz[q] as i32;
+            if (c == 120) { seen_x = 1; }
+            if (c >= 48 && c <= 57) {
+                if (seen_x == 0) { a = a * 10 + (c - 48); } else { b = b * 10 + (c - 48); }
+            }
+            q = q + 1;
+        }
+        if (a >= 200 && b >= 200) { w = a; h = b; }
+    }
+    return zk.ui_new_live(d, w, h, (w * 3) / 2, (h * 3) / 2, sc);
+}
+
+// Open the window for `ui` and attach the Metal layer. `ok` is 0 in the result
+// if there is no window or no GPU path (frame() then returns false at once).
+pub fn open(ui: @borrows_mut *zk.Ui) Live {
+    let w: i32 = ui.*.w_pt as i32;
+    let h: i32 = ui.*.h_pt as i32;
+    let cw: i32 = (w * 3) / 2;
+    let ch: i32 = (h * 3) / 2;
+    let sc: f64 = ui.*.scale;
+    let win: host.Window = host.open_scaled("zk", w, h, 60.0, 60.0, sc);
+    let okv: i32 = 1;
+    if (host.status(&win) != 0) {
+        _zag_println("zk live: could not open a window");
+        okv = 0;
+    } else if (ui.*.hs.atlases == 0 || ui.*.hs.gpu_frame == 0) {
+        _zag_println("zk live: no GPU frame path");
+        okv = 0;
+    } else {
+        host.set_resizable(&win, 360, 300, cw, ch);
+    }
+    let script_on: i32 = 0;
+    let sf: i32 = arg_index("--snap-frames");
+    let snaps: *i64 = _zag_malloc(64 * 8) as *i64;
+    let keep_snap: i32 = 0;
+    let nsnap: i32 = 0;
+    let sdir: i32 = 0;
+    let limit: i32 = arg_int("--frames", 0);
+    let snap_end: i32 = 0;
+    let se: i32 = arg_index("--snap");
+    if (se > 0 && se + 1 < _zag_argc()) { snap_end = se + 1; keep_snap = 1; }
+    if (arg_index("--script") > 0) { script_on = 1; }
+    if (sf > 0 && sf + 2 < _zag_argc()) {
+        script_on = 1;
+        nsnap = parse_list(_zag_arg(sf + 1), snaps, 64);
+        sdir = sf + 2;
+        let q: i32 = 0;
+        let mx: i32 = 0;
+        while (q < nsnap) { if (snaps[q] as i32 > mx) { mx = snaps[q] as i32; } q = q + 1; }
+        if (limit < mx + 1) { limit = mx + 1; }
+        keep_snap = 1;
+    }
+    if (script_on == 1 && limit < 1) { limit = 300; }
+    let cache: *f64 = _zag_malloc(2 * CAP() * 8) as *f64;
+    let csig: *i64 = _zag_malloc(2 * 8) as *i64;
+    csig[0] = 0 - 1;
+    csig[1] = 0 - 1;
+    let svp: *f64 = _zag_malloc(state.cap() * 4 * 8) as *f64;
+    let z: i32 = 0;
+    while (z < state.cap() * 4) { svp[z] = 0.0; z = z + 1; }
+    z = 0;
+    while (z < 2 * CAP()) { cache[z] = 0.0; z = z + 1; }
+    let pxn: i32 = hdr_px(cw, sc) * hdr_px(ch, sc);
+    let now: i64 = _zag_clock_monotonic_ms();
+    _zag_print("zk live: ");
+    print_i32(w); _zag_print("x"); print_i32(h);
+    _zag_print(" pt @"); print_i32(sc as i32);
+    _zag_print("x ok="); print_i32(okv);
+    _zag_println("");
+    return Live{
+        .win = win, .pr = pres.nil_present(), .keep_snap = keep_snap, .attached = 0, .cache = cache, .csig = csig, .svp = svp,
+        .rgba = _zag_malloc(al.round8(pxn * 4)) as *u8,
+        .rgb = _zag_malloc(al.round8(pxn * 3)) as *u8,
+        .pathbuf = _zag_malloc(1024) as *u8,
+        .snaps = snaps,
+        .mo = morph.morph_new(), .ok = okv, .started = 0, .script = script_on,
+        .exact = arg_index("--exact"), .always = arg_index("--always"), .dump = arg_index("--dump-rects"),
+        .nsnap = nsnap, .snap_dir = sdir, .limit = limit,
+        .run_ms = arg_int("--run-ms", 0) as i64,
+        .t0 = now, .t_prev = now, .dt = 0.0166667, .dt_ema = 0.0166667,
+        .nf = 0, .presented = 0, .measured = 0, .skipped = 0, .resizes = 0, .hot = 1,
+        .measure_now = 1, .end_now = 0, .pending_up = 0,
+        .lpx = 0.0 - 1000.0, .lpy = 0.0 - 1000.0, .ldown = 0,
+        .px = 0.0 - 1000.0, .py = 0.0 - 1000.0, .pdown = 0, .sx = 0.0, .sy = 0.0, .key = 0 - 1,
+        .cap_w = cw, .cap_h = ch, .closed = 0, .snap_end = snap_end, .trace = arg_index("--trace"),
+    };
+}
+
+fn hdr_px(pts: i32, scale: f64) i32 {
+    let v: f64 = (pts as f64) * scale;
+    let i: i32 = v as i32;
+    if ((i as f64) < v) { i = i + 1; }
+    return i;
+}
+
+pub fn close(lv: @consumes *Live) void {
+    if (lv.*.snap_end > 0 && lv.*.attached != 0) {
+        let pw: i32 = host.pixel_w(&lv.*.win);
+        let ph: i32 = host.pixel_h(&lv.*.win);
+        if (pres.present_snapshot_rgb(&lv.*.pr, lv.*.rgba, lv.*.rgb, pw, ph) == 0) {
+            let wr: i32 = png.write_rgb8(_zag_arg(lv.*.snap_end), pw, ph, lv.*.rgb);
+            _zag_print("snap: wrote rc="); print_i32(wr); _zag_println("");
+        } else {
+            _zag_println("snap: drawable readback failed");
+        }
+    }
+    pres.present_free(&lv.*.pr);
+    let span: i32 = (_zag_clock_monotonic_ms() - lv.*.t0) as i32;
+    _zag_print("zk live: presented="); print_i32(lv.*.presented);
+    _zag_print(" measured="); print_i32(lv.*.measured);
+    _zag_print(" idle_polls="); print_i32(lv.*.skipped);
+    _zag_print(" resizes="); print_i32(lv.*.resizes);
+    _zag_print(" ms="); print_i32(span);
+    if (span > 0) { _zag_print(" fps="); print_i32((lv.*.presented * 1000) / span); }
+    _zag_println("");
+    host.close(&lv.*.win);
+    _zag_free(lv.*.cache as *i8);
+    _zag_free(lv.*.csig as *i8);
+    _zag_free(lv.*.svp as *i8);
+    _zag_free(lv.*.rgba as *i8);
+    _zag_free(lv.*.rgb as *i8);
+    _zag_free(lv.*.pathbuf as *i8);
+    _zag_free(lv.*.snaps as *i8);
+}
+
+// ── the declaration's structure, and the scrim cache ───────────────────────
+
+// A hash of what the scrims depend on: node kinds and string lengths (not the
+// strings: a dragged slider's "62%" must not re-measure) and the size.
+fn signature(ui: @borrows *zk.Ui) i64 {
+    let n: i32 = stk.count(&ui.*.st);
+    let h: i64 = state.mix(17, n as i64);
+    let i: i32 = 0;
+    while (i < n) {
+        h = state.mix(h, rec.kind(&ui.*.rc, i));
+        h = state.mix(h, ui.*.rc.sl[i]);
+        i = i + 1;
+    }
+    h = state.mix(h, (ui.*.w_pt * 10.0) as i64);
+    h = state.mix(h, (ui.*.h_pt * 10.0) as i64);
+    return h;
+}
+
+// Replay cached scrim strengths into the declaration before it is painted.
+fn restore(ui: @borrows_mut *zk.Ui, lv: @borrows *Live, sig: i64, t: f64) void {
+    let n: i32 = stk.count(&ui.*.st);
+    if (n > CAP()) { return; }
+    let v0: i32 = 0;
+    let v1: i32 = 0;
+    if (lv.*.csig[0] == sig) { v0 = 1; }
+    if (lv.*.csig[1] == sig) { v1 = 1; }
+    let i: i32 = 0;
+    while (i < n) {
+        if (rec.kind(&ui.*.rc, i) == rec.K_TEXT() && rec.has(&ui.*.rc, i, rec.F_ON_GLASS())) {
+            let a: f64 = 0.0;
+            if (v0 == 1) { a = a + lv.*.cache[i] * (1.0 - t); }
+            if (v1 == 1) { a = a + lv.*.cache[CAP() + i] * t; }
+            rec.set_lane(&ui.*.rc, i, 1, a);
+        }
+        i = i + 1;
+    }
+}
+
+fn save(ui: @borrows *zk.Ui, lv: @borrows_mut *Live, sig: i64, end: i32) void {
+    let n: i32 = stk.count(&ui.*.st);
+    if (n > CAP()) { return; }
+    let i: i32 = 0;
+    while (i < n) {
+        let a: f64 = 0.0;
+        if (rec.kind(&ui.*.rc, i) == rec.K_TEXT()) { a = rec.lane(&ui.*.rc, i, 1); }
+        lv.*.cache[end * CAP() + i] = a;
+        i = i + 1;
+    }
+    lv.*.csig[end] = sig;
+}
+
+// Any spring slot declared this frame still moving?
+fn moving(ui: @borrows *zk.Ui, lv: @borrows_mut *Live) i32 {
+    let r: i32 = 0;
+    let n: i32 = state.cap();
+    let i: i32 = 0;
+    while (i < n) {
+        let live_slot: i32 = 0;
+        if (ui.*.io.keys[i] != 0 && ui.*.io.seen[i] == ui.*.io.frame) { live_slot = 1; }
+        let k: i32 = 0;
+        while (k < 4) {
+            let o: i32 = i * 4 + k;
+            let v: f64 = ui.*.io.sv[o];
+            if (live_slot == 1) {
+                if (m.abs_d(v - lv.*.svp[o]) > 0.0002 || m.abs_d(ui.*.io.svel[o]) > 0.002) { r = 1; }
+            }
+            lv.*.svp[o] = v;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return r;
+}
+
+// ── one frame: finish the declaration, present it ──────────────────────────
+
+fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
+    // The appearance morph: chase the theme the view just asked for.
+    let was: f64 = lv.*.mo.t;
+    ui.*.theme = morph.step(&lv.*.mo, ui.*.theme, lv.*.dt);
+    let t: f64 = ui.*.theme;
+    let morphing: bool = morph.active(&lv.*.mo);
+    // Scrims: replay the cache, or measure this frame.
+    let sig: i64 = signature(ui);
+    let end: i32 = 0;
+    if (t > 0.5) { end = 1; }
+    let measure: i32 = 1;
+    if (lv.*.exact == 0) {
+        if (morphing) {
+            measure = 0;
+            restore(ui, lv, sig, t);
+        } else if (lv.*.csig[end] == sig) {
+            measure = 0;
+            restore(ui, lv, sig, t);
+        }
+    }
+    ui.*.hs.measure = measure;
+    zk.settle(ui);
+    if (measure == 1) {
+        lv.*.measured = lv.*.measured + 1;
+        if (lv.*.exact == 0 && !morphing) { save(ui, lv, sig, end); }
+    }
+    let mv: i32 = moving(ui, lv);
+    lv.*.hot = mv;
+    if (morphing || was != t) { lv.*.hot = 1; }
+    if (lv.*.pending_up != 0) { lv.*.hot = 1; }
+    if (lv.*.presented < 3) { lv.*.hot = 1; }
+    if (ui.*.hs.on_gpu == 0) {
+        _zag_println("zk live: the frame was not recorded for the GPU");
+        return false;
+    }
+    let rc: i32 = pres.fbg_resolve_present(&ui.*.hs.gpu, &ui.*.hs.fb, &lv.*.pr);
+    if (rc == 0) {
+        _zag_println("zk live: present failed");
+        return false;
+    }
+    if (rc < 0) {
+        // No drawable (hidden or asleep): try this frame again soon.
+        lv.*.hot = 1;
+        host.idle_ms(&lv.*.win, 8);
+        return true;
+    }
+    if (lv.*.dump != 0 && lv.*.presented == 2) { dump(ui); }
+    snapshot(ui, lv);
+    lv.*.presented = lv.*.presented + 1;
+    if (lv.*.limit > 0 && lv.*.presented >= lv.*.limit) { return false; }
+    return true;
+}
+
+fn dump(ui: @borrows *zk.Ui) void {
+    let n: i32 = stk.count(&ui.*.st);
+    let i: i32 = 0;
+    while (i < n) {
+        let f: stk.Frame = stk.frame(&ui.*.st, i);
+        _zag_print("node "); print_i32(i);
+        _zag_print(" kind="); print_i32(rec.kind(&ui.*.rc, i) as i32);
+        _zag_print(" x="); pi(f.x);
+        _zag_print(" y="); pi(f.y);
+        _zag_print(" w="); pi(f.w);
+        _zag_print(" h="); pi(f.h);
+        _zag_println("");
+        i = i + 1;
+    }
+}
+
+// Read the presented drawable back and write DIR/f<N>.png when N was asked for.
+fn snapshot(ui: @borrows *zk.Ui, lv: @borrows_mut *Live) void {
+    if (lv.*.nsnap == 0) { return; }
+    let want: i32 = 0;
+    let q: i32 = 0;
+    while (q < lv.*.nsnap) { if (lv.*.snaps[q] as i32 == lv.*.presented) { want = 1; } q = q + 1; }
+    if (want == 0) { return; }
+    let pw: i32 = ui.*.hs.pw;
+    let ph: i32 = ui.*.hs.ph;
+    let got: i32 = pres.present_snapshot_rgb(&lv.*.pr, lv.*.rgba, lv.*.rgb, pw, ph);
+    let plen: i32 = frame_path(_zag_arg(lv.*.snap_dir), lv.*.presented, lv.*.pathbuf);
+    if (got == 0 && plen > 0) {
+        let wr: i32 = png.write_rgb8(lv.*.pathbuf[0..plen], pw, ph, lv.*.rgb);
+        _zag_print("snap-frame "); print_i32(lv.*.presented); _zag_print(" rc="); print_i32(wr); _zag_println("");
+    } else {
+        _zag_print("snap-frame "); print_i32(lv.*.presented); _zag_print(" FAILED got="); print_i32(got); _zag_println("");
+    }
+}
+
+// ── the loop ───────────────────────────────────────────────────────────────
+
+// Sample the input for the next declaration. Returns true if it differs from
+// what the last declaration saw (a reason to draw).
+fn sample(lv: @borrows_mut *Live) bool {
+    if (lv.*.script == 1) {
+        let f: i32 = lv.*.nf;
+        lv.*.px = script.x_at(f);
+        lv.*.py = script.y_at(f);
+        lv.*.pdown = script.down_at(f);
+        return true;
+    }
+    let changed: bool = false;
+    let x: f64 = 0.0 - 1000.0;
+    let y: f64 = 0.0 - 1000.0;
+    let d: i32 = host.mouse_down(&lv.*.win);
+    if (host.pointer_inside(&lv.*.win) != 0 || d != 0) {
+        x = host.mouse_x(&lv.*.win);
+        y = host.mouse_y(&lv.*.win);
+    }
+    // A press and release inside one pump: down now, up on the next frame.
+    if (lv.*.pending_up != 0) {
+        lv.*.pending_up = 0;
+        d = 0;
+    } else if (host.mouse_press(&lv.*.win) != 0 && host.mouse_release(&lv.*.win) != 0) {
+        d = 1;
+        lv.*.pending_up = 1;
+        changed = true;
+    }
+    if (lv.*.trace > 0) {
+        if (host.mouse_press(&lv.*.win) != 0) { _zag_print("trace press x="); pi(x); _zag_print(" y="); pi(y); _zag_println(""); }
+        if (host.mouse_release(&lv.*.win) != 0) { _zag_print("trace release x="); pi(x); _zag_print(" y="); pi(y); _zag_println(""); }
+    }
+    if (x != lv.*.lpx || y != lv.*.lpy || d != lv.*.ldown) { changed = true; }
+    lv.*.px = x;
+    lv.*.py = y;
+    lv.*.pdown = d;
+    let dx: f64 = host.take_scroll_x(&lv.*.win);
+    let dy: f64 = host.take_scroll_y(&lv.*.win);
+    lv.*.sx = dx;
+    lv.*.sy = dy;
+    if (lv.*.trace > 0 && (dx != 0.0 || dy != 0.0)) { _zag_print("trace scroll dx="); pi(dx); _zag_print(" dy="); pi(dy); _zag_println(""); }
+    if (dx != 0.0 || dy != 0.0) { changed = true; }
+    lv.*.key = 0 - 1;
+    let nk: i32 = host.key_count(&lv.*.win);
+    if (nk > 0) {
+        lv.*.key = host.key_at(&lv.*.win, nk - 1);
+        if (lv.*.trace > 0) { _zag_print("trace key code="); print_i32((lv.*.key & 65535) as i32); _zag_print(" mods="); print_i32(((lv.*.key >> 16) & 15) as i32); _zag_print(" char="); print_i32((lv.*.key >> 20) as i32); _zag_println(""); }
+        host.keys_clear(&lv.*.win);
+        changed = true;
+    }
+    return changed;
+}
+
+// The window changed size: follow it with the GPU frame and the layout.
+fn follow_resize(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) void {
+    let w: i32 = host.width_pt(&lv.*.win);
+    let h: i32 = host.height_pt(&lv.*.win);
+    if (w > lv.*.cap_w) { w = lv.*.cap_w; }
+    if (h > lv.*.cap_h) { h = lv.*.cap_h; }
+    pres.present_idle(&lv.*.pr);
+    if (hst.host_resize(&ui.*.hs, w, h) == 1) {
+        pres.present_resize(&lv.*.pr, &ui.*.hs.gpu);
+        ui.*.w_pt = w as f64;
+        ui.*.h_pt = h as f64;
+        lv.*.resizes = lv.*.resizes + 1;
+    }
+    lv.*.hot = 1;
+}
+
+// Present the declaration the app just made, wait for a reason to draw again,
+// then begin the next declaration. False when the window closed or a limit hit.
+pub fn frame(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
+    if (lv.*.ok == 0 || lv.*.closed != 0) { return false; }
+    if (lv.*.attached == 0) {
+        lv.*.attached = 1;
+        if (host.attach_metal(&lv.*.win, ui.*.hs.gpu.dev.dev) == 0) {
+            lv.*.pr = pres.present_new(&ui.*.hs.gpu, host.metal_layer(&lv.*.win));
+        }
+        if (!pres.present_ok(&lv.*.pr)) {
+            _zag_println("zk live: CAMetalLayer present unavailable");
+            lv.*.ok = 0;
+            return false;
+        }
+        if (lv.*.keep_snap != 0) { pres.present_keep(&lv.*.pr, 1); }
+        _zag_println("zk live: present path CAMetalLayer (GPU direct, vsync paced)");
+    }
+    if (lv.*.started != 0) {
+        if (!finish(ui, lv)) { lv.*.closed = 1; return false; }
+    }
+    let go: i32 = 0;
+    let keep: i32 = 1;
+    while (go == 0 && keep == 1) {
+        // The queue is drained in a script too (the window must stay alive and
+        // visible); its input is ignored there.
+        keep = host.pump(&lv.*.win);
+        let changed: bool = sample(lv);
+        if (host.take_resized(&lv.*.win) != 0 && lv.*.script == 0) { follow_resize(ui, lv); changed = true; }
+        let now: i64 = _zag_clock_monotonic_ms();
+        if (lv.*.run_ms > 0 && now - lv.*.t0 >= lv.*.run_ms) { keep = 0; }
+        if (keep == 1) {
+            if (changed || lv.*.hot != 0 || lv.*.started == 0 || lv.*.always > 0) {
+                go = 1;
+            } else {
+                lv.*.skipped = lv.*.skipped + 1;
+                host.idle_ms(&lv.*.win, 4);
+            }
+        }
+    }
+    if (keep == 0) { lv.*.closed = 1; return false; }
+    // Time for the springs and the morph: fixed in a script, else the measured
+    // frame time (smoothed; the first frame after an idle gap assumes 60 Hz).
+    let now2: i64 = _zag_clock_monotonic_ms();
+    let gap: f64 = ((now2 - lv.*.t_prev) as f64) * 0.001;
+    lv.*.t_prev = now2;
+    if (lv.*.script == 1) {
+        lv.*.dt = script.dt();
+    } else {
+        if (gap > 0.0 && gap < 0.1) { lv.*.dt_ema = lv.*.dt_ema * 0.8 + gap * 0.2; }
+        lv.*.dt = lv.*.dt_ema;
+        if (gap >= 0.1 || lv.*.started == 0) { lv.*.dt = 0.0166667; }
+        lv.*.dt = m.clamp_d(lv.*.dt, 0.004, 0.05);
+    }
+    lv.*.lpx = lv.*.px;
+    lv.*.lpy = lv.*.py;
+    lv.*.ldown = lv.*.pdown;
+    zk.input(ui, lv.*.sx, lv.*.sy, lv.*.key);
+    zk.test_pointer(ui, lv.*.px, lv.*.py, lv.*.pdown != 0);
+    let _more: bool = zk.frame(ui);
+    ui.*.io.dt = lv.*.dt;
+    lv.*.started = 1;
+    lv.*.nf = lv.*.nf + 1;
+    lv.*.hot = 0;
+    return true;
+}
+
+// The last key event the window delivered before this frame (-1 none):
+// code | mods << 16 | codepoint << 20, mods shift 1, control 2, option 4, command 8.
+pub fn last_key(lv: @borrows *Live) i64 { return lv.*.key; }

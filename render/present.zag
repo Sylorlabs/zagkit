@@ -110,6 +110,18 @@ pub fn present_new(g: @borrows *gp.Gpu, layer: i64) Present {
 
 pub fn present_ok(p: @borrows *Present) bool { return p.*.ok != 0; }
 
+// The GPU's frame size changed (`gp.fbg_begin` with a new size): rewrite the
+// kernel's (width, height) so it covers the new drawable. The previous frame
+// must be done first, because the parameter buffer is shared.
+pub fn present_resize(p: @borrows_mut *Present, g: @borrows *gp.Gpu) void {
+    if (p.*.ok == 0) { return; }
+    present_idle(p);
+    let tmp: *u8 = _zag_malloc(16) as *u8;
+    gg.geo_params(tmp, gp.fbg_width(g), gp.fbg_height(g));
+    mtl.buffer_write_bytes(&p.*.par, tmp, 8);
+    _zag_free(tmp as *i8);
+}
+
 // Wait for the frame in flight, if any. Needed before the host rewrites a buffer
 // the GPU reads, and before teardown.
 pub fn present_idle(p: @borrows_mut *Present) void {

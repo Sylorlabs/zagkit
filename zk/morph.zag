@@ -1,0 +1,74 @@
+// zk/morph.zag — the appearance morph: light <-> dark as a ~0.5 s animation.
+//
+// zk.theme(ui, appearance) sets `ui.theme` to 0 (dark) or 1 (light) at once.
+// A host that animates calls `step` between the app's view function and the
+// frame boundary: it chases that target on a critically damped spring and
+// and writes the shown value back into `ui.theme`. Everything themed is a function
+// of that one number — the palettes mix every colour in OKLab (kit.palette_mix_c
+// via zk/theme.zag), the glass parameters lerp, and zk/host.zag re-bakes the
+// wallpaper on the GPU whenever the number moved (one small command list per
+// morph frame, none while it is still). This is the Control Centre's
+// `theme_step` (demo/centre.zag), keyed by nothing but a Morph value.
+//
+//   let mo: morph.Morph = morph.morph_new();
+//   ... s = view(&ui, s);
+//   ui.theme = morph.step(&mo, ui.theme, dt);     // then the frame boundary
+//
+// The spring is remapped through a symmetric S (slope 2.6 at the middle) so the
+// frames where every surface is mid-grey, and no text can contrast with it, are
+// as few as possible (the same reasoning as centre.zag's theme_step).
+
+@import("std:rt")
+@import("../core/math.zag") as m
+@import("../ui/anim.zag") as anim
+
+pub struct Morph {
+    sp: f64,      // the spring's value, 0..1
+    vel: f64,
+    target: f64,
+    t: f64,       // the shown theme, 0 dark .. 1 light
+    init: i32,
+}
+
+pub fn morph_new() Morph {
+    return Morph{ .sp = 0.0, .vel = 0.0, .target = 0.0, .t = 0.0, .init = 0 };
+}
+
+// The S remap and the snap at the ends.
+pub fn shape(sp: f64) f64 {
+    let s: f64 = m.saturate(sp);
+    let pa: f64 = m.pow_d(s, 2.6);
+    let pb: f64 = m.pow_d(1.0 - s, 2.6);
+    let t: f64 = s;
+    if (pa + pb > 0.0) { t = pa / (pa + pb); }
+    if (t < 0.0015) { t = 0.0; }
+    if (t > 0.9985) { t = 1.0; }
+    return t;
+}
+
+// Step toward `target` (0 or 1) by `dt` seconds; returns the shown theme. The
+// first call snaps (a window opens in its theme, it does not animate into it).
+pub fn step(mo: @borrows_mut *Morph, target: f64, dt: f64) f64 {
+    mo.*.target = target;
+    if (mo.*.init == 0) {
+        mo.*.init = 1;
+        mo.*.sp = target;
+        mo.*.vel = 0.0;
+        mo.*.t = shape(target);
+        return mo.*.t;
+    }
+    let nx: anim.Spring = anim.spring_to(anim.Spring{ .v = mo.*.sp, .vel = mo.*.vel }, target, dt, 64.0, 16.0);
+    mo.*.sp = nx.v;
+    mo.*.vel = nx.vel;
+    if (anim.spring_settled(nx, target)) {
+        mo.*.sp = target;
+        mo.*.vel = 0.0;
+    }
+    mo.*.t = shape(mo.*.sp);
+    return mo.*.t;
+}
+
+// True while the shown theme is still on its way (a host must keep drawing).
+pub fn active(mo: @borrows *Morph) bool {
+    return mo.*.init != 0 && (mo.*.sp != mo.*.target || mo.*.vel != 0.0);
+}

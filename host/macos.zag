@@ -51,6 +51,11 @@ extern fn objc_msgSend_f64x4(r: @borrows *u8, s: @borrows *u8,
 extern fn objc_msgSend_f64(r: @borrows *u8, s: @borrows *u8, a: f64) *u8 @cabi;
 extern fn objc_msgSend_f32x3(r: @borrows *u8, s: @borrows *u8,
                              a: f32, b: f32, c: f32) *u8 @cabi;
+// host/trampolines.s: objc_msgSend that also stores d0..d3 at `out` (the float
+// returns of NSPoint / NSSize / NSRect / CGFloat methods); returns x0.
+extern fn zk_msg_ret(r: @borrows *u8, s: @borrows *u8, a2: @borrows *u8,
+                     a3: @borrows *u8, a4: @borrows *u8, a5: @borrows *u8,
+                     a6: @borrows *u8, out: @borrows *u8) *u8 @cabi;
 extern fn CGColorSpaceCreateDeviceRGB() *u8 @cabi;
 extern fn CGBitmapContextCreate(data: *u8, w: i64, h: i64, bpc: i64, bpr: i64,
                                 cs: @borrows *u8, flags: u32) *u8 @cabi;
@@ -127,6 +132,17 @@ pub struct Window {
     press: i32,
     release: i32,
     ok: i32,
+    // The event pump (`pump`): scroll accumulated since `take_scroll`, a ring of
+    // key events (see `key_at`), the run-loop mode string, and flags.
+    evq: @owned(_zag_free) *i64,
+    nkeys: i32,
+    scroll_x: f64,
+    scroll_y: f64,
+    mode: *u8,
+    launched: i32,
+    quit: i32,
+    resized: i32,
+    inside: i32,
 }
 
 fn cstr_into(src: @borrows []u8, dst: @borrows_mut *u8) void {
@@ -346,6 +362,8 @@ pub fn open_scaled(title: @borrows []u8, cw: i32, ch: i32, sx: f64, sy: f64,
         .layer = layer, .mlayer = nil(), .ctx = ctx, .px = px, .w = cw, .h = ch,
         .ox = sx, .oy = sy, .scale = 1, .sc = sc, .pw = pw, .ph = ph, .mx = 0.0, .my = 0.0,
         .down = 0, .prev_down = 0, .press = 0, .release = 0, .ok = okv,
+        .evq = _zag_malloc(32 * 8) as *i64, .nkeys = 0, .scroll_x = 0.0, .scroll_y = 0.0,
+        .mode = nil(), .launched = 0, .quit = 0, .resized = 0, .inside = 0,
     };
 }
 
@@ -359,6 +377,7 @@ pub fn close(w: @consumes *Window) void {
     if (w.*.ctx != nil()) {
         let _r: *u8 = msg0(w.*.ctx, sel_slot(w, 2, "release"));
     }
+    _zag_free(w.*.evq as *i8);
     _zag_free(w.*.names as *i8);
 }
 
@@ -559,3 +578,209 @@ pub fn mouse_y(w: @borrows *Window) f64 { return w.*.my; }
 pub fn mouse_down(w: @borrows *Window) i32 { return w.*.down; }
 pub fn mouse_press(w: @borrows *Window) i32 { return w.*.press; }
 pub fn mouse_release(w: @borrows *Window) i32 { return w.*.release; }
+
+// ── the event pump (live apps with resize, scroll and keyboard) ────────────
+//
+// `poll` above reads the global pointer and is all the fixed-size demo needs.
+// An app that resizes, scrolls and types needs the real event queue:
+// `-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]`, drained
+// without blocking once per frame, every event forwarded to `sendEvent:` so the
+// title bar, the close button and the resize edge keep working (a resize drag
+// runs AppKit's own tracking loop inside that call, so the frame holds still
+// until the mouse is released, and the next `pump` reports the new size).
+// Key events are not forwarded (unhandled, AppKit would beep).
+//
+// Float returns (the event's location, a scroll delta, a view's frame) come
+// back through `zk_msg_ret` (host/trampolines.s). Link trampolines.o as before.
+//
+// Event types used (NSEventType): 1 left down, 2 left up, 5 moved, 6 left
+// dragged, 10 key down, 22 scroll wheel. Modifier bits in key events:
+// shift 1, control 2, option 4, command 8.
+
+fn ret4(r: @borrows *u8, s: @borrows *u8, out: @borrows *u8) *u8 {
+    unsafe {
+        return zk_msg_ret(r, s, nil(), nil(), nil(), nil(), nil(), out);
+    }
+}
+
+fn rd(p: @borrows *u8, i: i32) f64 {
+    let f: *f64 = p as *f64;
+    return f[i];
+}
+
+fn pump_pool(w: @borrows_mut *Window) *u8 {
+    let pc: *u8 = cls("NSAutoreleasePool", w.*.names + 12288);
+    if (pc == nil()) { return nil(); }
+    let p0: *u8 = msg0(pc, sel_slot(w, 60, "alloc"));
+    return msg0(p0, sel_slot(w, 61, "init"));
+}
+
+// Allow the window to be resized between the given content sizes (points), and
+// deliver mouse-moved events to it.
+pub fn set_resizable(w: @borrows_mut *Window, minw: i32, minh: i32, maxw: i32, maxh: i32) void {
+    if (w.*.ok != 0) { return; }
+    // titled | closable | miniaturizable | resizable
+    let _mk: *u8 = send(w.*.win, sel_slot(w, 62, "setStyleMask:"), 15 as *u8, nil(), nil(), nil(), nil(), nil());
+    unsafe {
+        let _mn: *u8 = objc_msgSend_f64x2(w.*.win, sel_slot(w, 63, "setContentMinSize:"), minw as f64, minh as f64);
+        let _mx: *u8 = objc_msgSend_f64x2(w.*.win, sel_slot(w, 64, "setContentMaxSize:"), maxw as f64, maxh as f64);
+    }
+    let _mm: *u8 = send(w.*.win, sel_slot(w, 65, "setAcceptsMouseMovedEvents:"), 1 as *u8, nil(), nil(), nil(), nil(), nil());
+}
+
+// Push one key event: code | mods << 16 | codepoint << 20 (non-repeat only).
+fn key_push(w: @borrows_mut *Window, code: i64, mods: i64, cp: i64) void {
+    if (w.*.nkeys >= 32) { return; }
+    w.*.evq[w.*.nkeys] = code | (mods << 16) | (cp << 20);
+    w.*.nkeys = w.*.nkeys + 1;
+}
+
+// First Unicode scalar of a UTF-8 C string (0 if empty).
+fn first_scalar(s: @borrows *u8) i64 {
+    if (s == nil()) { return 0; }
+    let b0: i64 = s[0] as i64;
+    if (b0 < 128) { return b0; }
+    if (b0 >= 240) { return ((b0 & 7) << 18) | (((s[1] as i64) & 63) << 12) | (((s[2] as i64) & 63) << 6) | ((s[3] as i64) & 63); }
+    if (b0 >= 224) { return ((b0 & 15) << 12) | (((s[1] as i64) & 63) << 6) | ((s[2] as i64) & 63); }
+    return ((b0 & 31) << 6) | ((s[1] as i64) & 63);
+}
+
+fn mods_of(flags: i64) i64 {
+    let r: i64 = 0;
+    if ((flags & 131072) != 0) { r = r | 1; }     // shift 1<<17
+    if ((flags & 262144) != 0) { r = r | 2; }     // control 1<<18
+    if ((flags & 524288) != 0) { r = r | 4; }     // option 1<<19
+    if ((flags & 1048576) != 0) { r = r | 8; }    // command 1<<20
+    return r;
+}
+
+// Drain the event queue once and refresh the input state: pointer (points,
+// top-down, inside the content view), button, scroll, keys, content size.
+// Returns 1 while the window should keep going (0 after close / cmd-W / cmd-Q).
+pub fn pump(w: @borrows_mut *Window) i32 {
+    if (w.*.ok != 0 || w.*.quit != 0) { return 0; }
+    if (w.*.launched == 0) {
+        let _fl: *u8 = msg0(w.*.app, sel_slot(w, 66, "finishLaunching"));
+        let sc: *u8 = cls("NSString", w.*.names + 12288);
+        let nm: []u8 = "kCFRunLoopDefaultMode";
+        cstr_into(nm, w.*.names + 13312);
+        let ms: *u8 = msg1(sc, sel_slot(w, 67, "stringWithUTF8String:"), w.*.names + 13312);
+        w.*.mode = msg0(ms, sel_slot(w, 68, "retain"));
+        w.*.launched = 1;
+    }
+    let pool: *u8 = pump_pool(w);
+    let out: *u8 = _zag_malloc(64) as *u8;
+    let s_next: *u8 = sel_slot(w, 69, "nextEventMatchingMask:untilDate:inMode:dequeue:");
+    let s_type: *u8 = sel_slot(w, 70, "type");
+    let s_send: *u8 = sel_slot(w, 71, "sendEvent:");
+    let s_loc: *u8 = sel_slot(w, 72, "locationInWindow");
+    let s_win: *u8 = sel_slot(w, 73, "window");
+    w.*.press = 0;
+    w.*.release = 0;
+    let n: i32 = 0;
+    let more: i32 = 1;
+    while (more == 1 && n < 256) {
+        let ev: *u8 = send(w.*.app, s_next, (0 - 1) as *u8, nil(), w.*.mode, 1 as *u8, nil(), nil());
+        if (ev == nil()) {
+            more = 0;
+        } else {
+            n = n + 1;
+            let ty: i64 = msg0(ev, s_type) as i64;
+            let mine: i32 = 0;
+            if (msg0(ev, s_win) == w.*.win) { mine = 1; }
+            if (ty == 10 || ty == 11) {
+                if (ty == 10 && mine == 1) {
+                    let fl: i64 = mods_of(msg0(ev, sel_slot(w, 74, "modifierFlags")) as i64);
+                    let rep: i64 = (msg0(ev, sel_slot(w, 75, "isARepeat")) as i64) & 255;
+                    let code: i64 = (msg0(ev, sel_slot(w, 76, "keyCode")) as i64) & 65535;
+                    let chars: *u8 = msg0(ev, sel_slot(w, 77, "characters"));
+                    let cp: i64 = 0;
+                    if (chars != nil()) { cp = first_scalar(msg0(chars, sel_slot(w, 78, "UTF8String"))); }
+                    // cmd-W closes, cmd-Q quits; everything else is the app's.
+                    if ((fl & 8) != 0 && (cp == 119 || cp == 113)) { w.*.quit = 1; }
+                    if (rep == 0) { key_push(w, code, fl, cp); }
+                }
+            } else {
+                let _sd: *u8 = send(w.*.win, s_send, ev, nil(), nil(), nil(), nil(), nil());
+                if (mine == 1 && (ty == 1 || ty == 2 || ty == 5 || ty == 6 || ty == 22)) {
+                    let _lr: *u8 = ret4(ev, s_loc, out);
+                    w.*.mx = rd(out, 0);
+                    w.*.my = (w.*.h as f64) - rd(out, 1);
+                    // A press starts only inside the content: title-bar drags and
+                    // resize-edge drags belong to AppKit (their release is never seen).
+                    if (ty == 1 && w.*.mx >= 0.0 && w.*.my >= 0.0 && w.*.mx < (w.*.w as f64) && w.*.my < (w.*.h as f64)) { w.*.down = 1; w.*.press = 1; }
+                    if (ty == 2) { w.*.down = 0; w.*.release = 1; }
+                    if (ty == 22) {
+                        let _dx: *u8 = ret4(ev, sel_slot(w, 79, "scrollingDeltaX"), out);
+                        let dx: f64 = rd(out, 0);
+                        let _dy: *u8 = ret4(ev, sel_slot(w, 80, "scrollingDeltaY"), out);
+                        let dy: f64 = rd(out, 0);
+                        // Wheels report lines; trackpads report points.
+                        let pre: i64 = (msg0(ev, sel_slot(w, 81, "hasPreciseScrollingDeltas")) as i64) & 255;
+                        if (pre == 0) { dx = dx * 10.0; dy = dy * 10.0; }
+                        w.*.scroll_x = w.*.scroll_x + dx;
+                        w.*.scroll_y = w.*.scroll_y + dy;
+                    }
+                }
+            }
+        }
+    }
+    // Content size (points). A change moves the Metal layer and the pixel size.
+    let cv: *u8 = msg0(w.*.win, sel_slot(w, 82, "contentView"));
+    let _fr: *u8 = ret4(cv, sel_slot(w, 83, "frame"), out);
+    let nw: i32 = (rd(out, 2) + 0.5) as i32;
+    let nh: i32 = (rd(out, 3) + 0.5) as i32;
+    if (nw > 0 && nh > 0 && (nw != w.*.w || nh != w.*.h)) {
+        w.*.w = nw;
+        w.*.h = nh;
+        w.*.pw = ((nw as f64) * w.*.sc + 0.5) as i32;
+        w.*.ph = ((nh as f64) * w.*.sc + 0.5) as i32;
+        w.*.resized = 1;
+        if (w.*.mlayer != nil()) {
+            unsafe {
+                let _s1: *u8 = objc_msgSend_f64x2(w.*.mlayer, sel_slot(w, 48, "setDrawableSize:"),
+                                                  w.*.pw as f64, w.*.ph as f64);
+                let _s2: *u8 = objc_msgSend_f64x4(w.*.mlayer, sel_slot(w, 49, "setFrame:"),
+                                                  0.0, 0.0, nw as f64, nh as f64);
+            }
+        }
+    }
+    // Closed (the red button) or quit; a minimized window is still alive.
+    let vis: i64 = (msg0(w.*.win, sel_slot(w, 5, "isVisible")) as i64) & 255;
+    let mini: i64 = (msg0(w.*.win, sel_slot(w, 84, "isMiniaturized")) as i64) & 255;
+    if (vis == 0 && mini == 0) { w.*.quit = 1; }
+    w.*.inside = 0;
+    if (w.*.mx >= 0.0 && w.*.my >= 0.0 && w.*.mx < (w.*.w as f64) && w.*.my < (w.*.h as f64)) { w.*.inside = 1; }
+    _zag_free(out as *i8);
+    if (pool != nil()) { let _dr: *u8 = msg0(pool, sel_slot(w, 85, "drain")); }
+    if (w.*.quit != 0) { return 0; }
+    return 1;
+}
+
+// Content size in points (the layout size); `take_resized` is 1 once per change.
+pub fn width_pt(w: @borrows *Window) i32 { return w.*.w; }
+pub fn height_pt(w: @borrows *Window) i32 { return w.*.h; }
+pub fn take_resized(w: @borrows_mut *Window) i32 {
+    let r: i32 = w.*.resized;
+    w.*.resized = 0;
+    return r;
+}
+pub fn request_quit(w: @borrows_mut *Window) void { w.*.quit = 1; }
+// Scroll since the last call, in points (positive y = content moves down).
+pub fn take_scroll_x(w: @borrows_mut *Window) f64 {
+    let v: f64 = w.*.scroll_x;
+    w.*.scroll_x = 0.0;
+    return v;
+}
+pub fn take_scroll_y(w: @borrows_mut *Window) f64 {
+    let v: f64 = w.*.scroll_y;
+    w.*.scroll_y = 0.0;
+    return v;
+}
+// Key events queued since the last `keys_clear`: count and the i-th
+// (code | mods << 16 | codepoint << 20; mods shift 1, control 2, option 4,
+// command 8; code is the hardware key code, codepoint the first character).
+pub fn key_count(w: @borrows *Window) i32 { return w.*.nkeys; }
+pub fn key_at(w: @borrows *Window, i: i32) i64 { return w.*.evq[i]; }
+pub fn keys_clear(w: @borrows_mut *Window) void { w.*.nkeys = 0; }
+pub fn pointer_inside(w: @borrows *Window) i32 { return w.*.inside; }

@@ -1,0 +1,24 @@
+// demo/zk_live.zag — the Display panel (demo/zk_display.zag) in a real window.
+//
+// The view function is the one the offline build runs. Only the host lines
+// differ: live.ui_new / live.open / live.frame / live.close instead of
+// zk.ui_new / zk.frame. Build and run: demo/build_zk_live.sh [--run].
+//
+//   zk_live                               # interactive; resize, hover, click
+//   zk_live --frames 600 --run-ms 20000   # bounded
+//   zk_live --script --exact --snap-frames 3,40,70 /tmp/lf   # deterministic
+
+@import("std:rt")
+@import("../zk.zag") as zk
+@import("../zk/live.zag") as live  // lint:allow Z008
+@import("zk_display.zag") as app
+
+fn main() i32 {
+    let ui: zk.Ui = live.ui_new(zk.Device.desktop);
+    let lv: live.Live = live.open(&ui);
+    let s: app.Settings = app.initial();
+    while (live.frame(&ui, &lv)) { s = app.display_panel(&ui, s); }
+    live.close(&lv);
+    zk.ui_free(&ui);
+    return 0;
+}
