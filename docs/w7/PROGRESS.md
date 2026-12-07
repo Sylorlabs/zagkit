@@ -151,3 +151,20 @@ Parity (nothing in the pictures changed):
 Left: GPU resolve is the floor (7 ms at 2x on the Control Centre, 4.7 of it the glass blur and material kernels); a measure frame cannot go under ~8-12 ms without a partial resolve (clip the blur and material dispatches to the dirty bands). Interactive frames CPU 4 ms, GPU 7 ms pipelined: ~140 fps at 2x on the Control Centre, more on the lighter screens.
 
 Gates after this change: run_lint PASS (6 fixtures), run_w2 PASS, run_w4_gpu PASS, run_w3_glass PASS, kit/tests/run.sh PASS.
+
+## speed during motion: the lagged in-frame measure (window host)
+
+Problem: hover, springs and the pointer's specular changed the backdrop hash of nearly every frame, so the live Control Centre tour blocked on an exact measure in 272 of 300 frames (34-35 fps, vs ~90 with no measure).
+
+Change (window host only; the offline host and `--exact` keep the exact multipass):
+- A frame whose input changed, or in which a spring or the morph is moving, is measured in the frame it presents. The text_hist kernel is queued in the SAME command buffer as the resolve and the present (`gp.hist_enqueue`, `pres.fbg_resolve_present_h`): no second record, no resolve, no readback. The previous frame's counts are read after `present_idle` (it already waited there), evaluated, and any run still short is raised one level for the NEXT record (`zk.lag_read`, `leg.lag_apply`): the levels follow the picture by two frames.
+- Only runs whose K1/K2 key changed are measured (the per-run memory is kept). A dirty run is painted at the level it was last painted at (`plv`, keyed by slot+kind), so nothing flickers; during motion levels only rise.
+- Nothing lagged is written to the memory table. After motion one more frame is always drawn (`hot` while `lagpend`); with the input still and no spring moving it takes the exact blocking path, so a still window converges to what the offline host renders. The first 3 frames, a resize, a frame with more than 8 runs that have no level at all (a new screen) or more than 512 flagged runs take the blocking path too.
+- `zk.settle` in a window: `prime(lag)`, record, `classify(keep)`, `contrast_t` mode 3 (boxes plus meta for the later evaluation), `lag_eval`.
+- Live prints `measured=` (blocking measure frames) and `lagged=` (frames with in-frame boxes); `--trace --lag-trace` prints the mode per frame.
+
+Result (Control Centre tour, `--script --scale 2`, no snapshots): presented=300 measured=10 lagged=273 fps=98 (before: measured 272 of 300, 35 fps). All 10 blocking frames are frames 0-2 (first frames) or still frames (198-200 and the tail, 279+), none during motion.
+
+Parity (live `--snap-frames` vs `zk_centre_replay`): f3 f30 f50 f80 f84 f120 f198 f280 f299 max diff 0 (f198, f280, f299 are settled frames; f3-f120 happened to need no level change). Mid-motion frames differ by the lag: f160 (mid-morph: the offline frame already has the row shades, the live one is still raising levels) 1.1 M px max 163; f190 20.6 k px max 72; f236 13.4 k max 46; f250 1.5 k max 27 (hover springs still moving).
+Offline: 42 gallery/examples renders and centre dark/light byte-identical to before this change.
+Gates after this change: run_lint, run_w2, run_w4_gpu, run_w3_glass, kit/tests/run.sh all PASS (lagged measure).

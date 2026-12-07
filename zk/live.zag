@@ -53,6 +53,7 @@
 //   --snap-frames a,b,c DIR   --script, and read the presented drawable back at
 //                       declarations a,b,c into DIR/f<N>.png
 //   --snap FILE.png     on exit, write the last presented frame (interactive checks)
+//   --lag-trace         with --trace: per frame, whether it was in motion, its lagged boxes and the blocking measures so far
 //   --trace             print presses, releases, scroll and keys as they arrive
 //   --exact             re-measure scrims every frame (what the offline host does)
 //   --always            never skip an idle frame (benchmark)
@@ -104,8 +105,12 @@ pub struct Live {
     nf: i32,                // declarations begun
     presented: i32,
     measured: i32,
+    lagged: i32,
+    still: i32,             // the input of this declaration equals the last one's
+    force_exact: i32,       // a structural change: measure this frame with a blocking pass
     skipped: i32,
     resizes: i32,
+    rs_seen: i32,
     hot: i32,               // a spring was moving after the last frame
     measure_now: i32,
     end_now: i32,
@@ -302,7 +307,7 @@ pub fn open(ui: @borrows_mut *zk.Ui) Live {
         .nsnap = nsnap, .snap_dir = sdir, .limit = limit,
         .run_ms = arg_int("--run-ms", 0) as i64,
         .t0 = now, .t_prev = now, .dt = 0.0166667, .dt_ema = 0.0166667,
-        .nf = 0, .presented = 0, .measured = 0, .skipped = 0, .resizes = 0, .hot = 1,
+        .nf = 0, .presented = 0, .measured = 0, .lagged = 0, .still = 0, .force_exact = 1, .skipped = 0, .resizes = 0, .rs_seen = 0, .hot = 1,
         .measure_now = 1, .end_now = 0, .pending_up = 0,
         .lpx = 0.0 - 1000.0, .lpy = 0.0 - 1000.0, .ldown = 0,
         .px = 0.0 - 1000.0, .py = 0.0 - 1000.0, .pdown = 0, .sx = 0.0, .sy = 0.0, .key = 0 - 1,
@@ -333,6 +338,7 @@ pub fn close(lv: @consumes *Live) void {
     let span: i32 = (_zag_clock_monotonic_ms() - lv.*.t0) as i32;
     _zag_print("zk live: presented="); print_i32(lv.*.presented);
     _zag_print(" measured="); print_i32(lv.*.measured);
+    _zag_print(" lagged="); print_i32(lv.*.lagged);
     _zag_print(" idle_polls="); print_i32(lv.*.skipped);
     _zag_print(" resizes="); print_i32(lv.*.resizes);
     _zag_print(" ms="); print_i32(span);
@@ -383,6 +389,14 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     let measure: i32 = 2;
     if (lv.*.exact != 0) { measure = 1; }
     ui.*.hs.measure = measure;
+    // In motion (the pointer or input changed, a spring or the morph is moving)
+    // the frame is measured in the command buffer that presents it and the levels
+    // follow one frame late; at rest, and on the first frames and structural
+    // changes, a blocking exact measure makes it what the offline host renders.
+    let mv: i32 = moving(ui, lv);
+    let motion: bool = mv != 0 || morphing || was != t || lv.*.still == 0;
+    zk.set_lag(ui, motion && measure == 2 && lv.*.presented >= 3 && lv.*.force_exact == 0);
+    lv.*.force_exact = 0;
     // A measuring frame reads the composited frame back through the same GPU
     // buffers the previous present is still reading (and queues behind it):
     // let that frame retire first.
@@ -393,16 +407,28 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
         zk.settle_measure(ui);
     }
     if (measure == 1) { lv.*.measured = lv.*.measured + 1; } else { lv.*.measured = zk.measured_frames(ui); }
-    let mv: i32 = moving(ui, lv);
+    lv.*.lagged = zk.lagged_frames(ui);
+    if (lv.*.trace > 0 && arg_index("--lag-trace") > 0) {
+        _zag_print("lagtrace f="); print_i32(lv.*.presented);
+        _zag_print(" lag="); print_i32(ui.*.lag);
+        _zag_print(" nb="); print_i32(ui.*.lg.nb);
+        _zag_print(" blocked="); print_i32(lv.*.measured);
+        _zag_println("");
+    }
     lv.*.hot = mv;
     if (morphing || was != t) { lv.*.hot = 1; }
     if (lv.*.pending_up != 0) { lv.*.hot = 1; }
     if (lv.*.presented < 3) { lv.*.hot = 1; }
+    if (zk.lag_pending(ui)) { lv.*.hot = 1; }
     if (ui.*.hs.on_gpu == 0) {
         _zag_println("zk live: the frame was not recorded for the GPU");
         return false;
     }
-    let rc: i32 = pres.fbg_resolve_present(&ui.*.hs.gpu, &ui.*.hs.fb, &lv.*.pr);
+    // The previous frame's counts: read once it has retired (it did, or the
+    // blocking measure above waited for it), after this frame was recorded.
+    pres.present_idle(&lv.*.pr);
+    zk.lag_read(ui);
+    let rc: i32 = pres.fbg_resolve_present_h(&ui.*.hs.gpu, &ui.*.hs.fb, &lv.*.pr, ui.*.lg.bx, ui.*.lg.nb);
     if (rc == 0) {
         _zag_println("zk live: present failed");
         return false;
@@ -410,9 +436,11 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     if (rc < 0) {
         // No drawable (hidden or asleep): try this frame again soon.
         lv.*.hot = 1;
+        lv.*.force_exact = 1;
         host.idle_ms(&lv.*.win, 8);
         return true;
     }
+    zk.lag_sent(ui);
     if (lv.*.dump != 0 && lv.*.presented == 2) { dump(ui); }
     snapshot(ui, lv);
     lv.*.presented = lv.*.presented + 1;
@@ -523,6 +551,7 @@ fn follow_resize(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) void {
         lv.*.resizes = lv.*.resizes + 1;
     }
     lv.*.hot = 1;
+    lv.*.force_exact = 1;
 }
 
 // Present the declaration the app just made, wait for a reason to draw again,
@@ -580,6 +609,10 @@ pub fn frame(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
         if (gap >= 0.1 || lv.*.started == 0) { lv.*.dt = 0.0166667; }
         lv.*.dt = m.clamp_d(lv.*.dt, 0.004, 0.05);
     }
+    lv.*.still = 0;
+    if (lv.*.px == lv.*.lpx && lv.*.py == lv.*.lpy && lv.*.pdown == lv.*.ldown && lv.*.sx == 0.0 && lv.*.sy == 0.0
+        && lv.*.key < 0 && lv.*.pending_up == 0 && lv.*.resizes == lv.*.rs_seen) { lv.*.still = 1; }
+    lv.*.rs_seen = lv.*.resizes;
     lv.*.lpx = lv.*.px;
     lv.*.lpy = lv.*.py;
     lv.*.ldown = lv.*.pdown;

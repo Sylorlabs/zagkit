@@ -574,12 +574,33 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                 let by0: i32 = ((base - cap_h) * scale) as i32;
                 let bx1: i32 = ((x + m.min_d(w, f.w)) * scale) as i32;
                 let by1: i32 = ((base - cap_h + cap_h) * scale) as i32;
-                if (mode == 1) {
+                if (mode == 1 || mode == 3) {
                     if (gathered < 512) {
                         boxes[gathered * 4] = bx0 as i64;
                         boxes[gathered * 4 + 1] = by0 as i64;
                         boxes[gathered * 4 + 2] = bx1 as i64;
                         boxes[gathered * 4 + 3] = by1 as i64;
+                        if (mode == 3) {
+                            // What the lagged evaluation needs once the counts are in.
+                            let mo: i32 = 2048 + gathered * 8;
+                            let tot3: i64 = 0;
+                            if (bx1 > bx0 && by1 > by0) { tot3 = ((bx1 - bx0) as i64) * ((by1 - by0) as i64); }
+                            let solid3: i64 = 0;
+                            if (k == rec.K_BUTTON()) {
+                                let bk3: i32 = rec.lane(rc, i, 0) as i32;
+                                if (bk3 == 0 || bk3 == 4) { solid3 = 1; }
+                            }
+                            let top3: i64 = 2;
+                            if (shade) { top3 = 5; }
+                            boxes[mo] = i as i64;
+                            boxes[mo + 1] = rec.slot(rc, i) as i64;
+                            boxes[mo + 2] = k;
+                            boxes[mo + 3] = tot3;
+                            boxes[mo + 4] = pol as i64;
+                            boxes[mo + 5] = (th.needs_contrast(ts) * 10000.0) as i64;
+                            boxes[mo + 6] = (rec.lane(rc, i, 1) * 1000.0 + 0.5) as i64;
+                            boxes[mo + 7] = top3 * 2 + solid3;
+                        }
                     }
                     gathered = gathered + 1;
                 } else {
@@ -591,7 +612,7 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                 }
             }
             let need: f64 = th.needs_contrast(ts);
-            if (!report && mode != 1) {
+            if (!report && mode != 1 && mode != 3) {
                 // Adapt with a small margin above the bar (antialiasing moves
                 // the measurement by ~0.1 between passes): one legibility
                 // level per pass (zk/theme.zag legible_col). Labels on solid
@@ -637,8 +658,27 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
     }
     _zag_free(lut as *i8);
     _zag_free(cache as *i8);
-    if (mode == 1) { return gathered; }
+    if (mode == 1 || mode == 3) { return gathered; }
     return found;
+}
+
+// The lagged measure: the counts of the boxes `contrast_t` mode 3 gathered are in
+// `hh`. For each run, word 6 of its meta becomes the level it now needs (x1000)
+// when it fell short at the level it was painted at, else 0.
+pub fn lag_eval(boxes: @borrows_mut *i64, hh: @borrows *i64, nb: i32) void {
+    let j: i32 = 0;
+    while (j < nb) {
+        let mo: i32 = 2048 + j * 8;
+        let c: f64 = eval_hist(hh, j * 512, boxes[mo + 3], boxes[mo + 4] as i32);
+        let need: f64 = (boxes[mo + 5] as f64) * 0.0001;
+        let a: f64 = (boxes[mo + 6] as f64) * 0.001;
+        let top: f64 = ((boxes[mo + 7] >> 1) as f64);
+        let solid: i64 = boxes[mo + 7] & 1;
+        let nl: i64 = 0;
+        if (solid == 0 && c < need + 0.2 && a < top - 0.01) { nl = boxes[mo + 6] + 1000; }
+        boxes[mo + 6] = nl;
+        j = j + 1;
+    }
 }
 
 pub fn summary(found: i32, on_gpu: i32, cpu_frames: i32, path: @borrows []u8) void {

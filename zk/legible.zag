@@ -37,7 +37,12 @@ pub struct Legible {
     k2: @owned(_zag_free) *i64,
     flag: @owned(_zag_free) *u8,       // per node: 1 = measure this run
     sv: @owned(_zag_free) *f64,        // per node: the levels the last paint used
-    bx: @owned(_zag_free) *i64,        // boxes for the GPU histograms: x0 y0 x1 y1 per run
+    plv: @owned(_zag_free) *f64,       // per node: the level it was last painted at (lagged measure)
+    ppk: @owned(_zag_free) *i64,       // per node: which run that was (slot and kind)
+    pk: @owned(_zag_free) *i64,        // per node, this frame: which run it is (0 = not measured)
+    tl: @owned(_zag_free) *f64,        // per node, this frame: the remembered level (-1 none)
+    bx: @owned(_zag_free) *i64,        // boxes for the GPU histograms: x0 y0 x1 y1 per run, then 8 words of meta each from 2048
+    pbx: @owned(_zag_free) *i64,       // the same, of the frame that is still being measured
     hh: @owned(_zag_free) *i64,        // their histograms: 512 bins per run
     ch: @owned(_zag_free) *i64,        // per command: hash (0 = not part of a backdrop)
     cx0: @owned(_zag_free) *f64,       // per command: bounds (device px)
@@ -49,6 +54,12 @@ pub struct Legible {
     frames: i32,      // frames that had any
     runs: i32,        // runs seen in the last frame
     repaint: i32,     // flagged runs that were painted above level 0 in the first record
+    nb: i32,          // boxes staged for this frame's lagged measure
+    pnb: i32,         // boxes of the previous frame, whose counts are not read yet
+    fix: i32,         // clean runs painted at a lagged level that is not theirs
+    cold: i32,        // runs with neither a remembered level nor a lagged one
+    blk: i32,         // frames that measured with a blocking pass
+    lagf: i32,        // frames that measured in-frame (lagged)
 }
 
 pub fn legible_new(cap: i32) Legible {
@@ -61,7 +72,12 @@ pub fn legible_new(cap: i32) Legible {
     let k2: *i64 = _zag_malloc(c * 8) as *i64;
     let flag: *u8 = _zag_malloc(c + 8) as *u8;
     let sv: *f64 = _zag_malloc(c * 8) as *f64;
-    let bx: *i64 = _zag_malloc(512 * 4 * 8) as *i64;
+    let bx: *i64 = _zag_malloc(512 * 12 * 8) as *i64;
+    let pbx: *i64 = _zag_malloc(512 * 12 * 8) as *i64;
+    let plv: *f64 = _zag_malloc(c * 8) as *f64;
+    let ppk: *i64 = _zag_malloc(c * 8) as *i64;
+    let pk: *i64 = _zag_malloc(c * 8) as *i64;
+    let tl: *f64 = _zag_malloc(c * 8) as *f64;
     let hh: *i64 = _zag_malloc(512 * 512 * 8) as *i64;
     let ch: *i64 = _zag_malloc(nc * 8) as *i64;
     let cx0: *f64 = _zag_malloc(nc * 8) as *f64;
@@ -71,11 +87,11 @@ pub fn legible_new(cap: i32) Legible {
     let i: i32 = 0;
     while (i < TAB()) { tk1[i] = 0; tk2[i] = 0; tlv[i] = 0.0; i = i + 1; }
     i = 0;
-    while (i < c) { k1[i] = 0; k2[i] = 0; flag[i] = 0; sv[i] = 0.0; i = i + 1; }
+    while (i < c) { k1[i] = 0; k2[i] = 0; flag[i] = 0; sv[i] = 0.0; plv[i] = 0.0; ppk[i] = 0; pk[i] = 0; tl[i] = 0.0 - 1.0; i = i + 1; }
     return Legible{
-        .tk1 = tk1, .tk2 = tk2, .tlv = tlv, .k1 = k1, .k2 = k2, .flag = flag, .sv = sv, .bx = bx, .hh = hh,
+        .tk1 = tk1, .tk2 = tk2, .tlv = tlv, .k1 = k1, .k2 = k2, .flag = flag, .sv = sv, .plv = plv, .ppk = ppk, .pk = pk, .tl = tl, .bx = bx, .pbx = pbx, .hh = hh,
         .ch = ch, .cx0 = cx0, .cy0 = cy0, .cx1 = cx1, .cy1 = cy1,
-        .cap = c, .dirty = 0, .frames = 0, .runs = 0, .repaint = 0,
+        .cap = c, .dirty = 0, .frames = 0, .runs = 0, .repaint = 0, .nb = 0, .pnb = 0, .fix = 0, .cold = 0, .blk = 0, .lagf = 0,
     };
 }
 
@@ -88,6 +104,11 @@ pub fn legible_free(g: @consumes *Legible) void {
     _zag_free(g.*.flag as *i8);
     _zag_free(g.*.sv as *i8);
     _zag_free(g.*.bx as *i8);
+    _zag_free(g.*.pbx as *i8);
+    _zag_free(g.*.plv as *i8);
+    _zag_free(g.*.ppk as *i8);
+    _zag_free(g.*.pk as *i8);
+    _zag_free(g.*.tl as *i8);
     _zag_free(g.*.hh as *i8);
     _zag_free(g.*.ch as *i8);
     _zag_free(g.*.cx0 as *i8);
@@ -118,16 +139,19 @@ fn measurable(k: i64) bool { return k == rec.K_TEXT() || k == rec.K_BUTTON(); }
 // Before painting: K1 of every run, and the remembered level of the runs that
 // have one (others start at 0).
 pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs,
-             theme: f64, scale: f64) void {
+             theme: f64, scale: f64, lag: bool) void {
     let n: i32 = stk.count(st);
     let tq: i64 = (theme * 1.0e12) as i64;
     let sq: i64 = (scale * 100.0) as i64;
     let runs: i32 = 0;
+    let cold: i32 = 0;
     let i: i32 = 0;
     while (i < n && i < g.*.cap) {
         let k: i64 = rec.kind(rc, i);
         g.*.flag[i] = 0;
         g.*.k1[i] = 0;
+        g.*.pk[i] = 0;
+        g.*.tl[i] = 0.0 - 1.0;
         if (measurable(k) && !rec.has(rc, i, rec.F_HIDDEN())) {
             let f: stk.Frame = stk.frame(st, i);
             let h: i64 = mx(mx(7, tq), sq);
@@ -155,13 +179,26 @@ pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut
             g.*.k1[i] = h;
             let s: i32 = find(g, h);
             let lv: f64 = 0.0;
-            if (s >= 0) { lv = g.*.tlv[s]; }
+            if (s >= 0) { lv = g.*.tlv[s]; g.*.tl[i] = lv; }
+            let pk: i64 = mx(mx(11, rec.slot(rc, i) as i64), k);
+            if (pk == 0) { pk = 1; }
+            g.*.pk[i] = pk;
+            if (lag) {
+                // A run whose backdrop is moving starts at the level it was last
+                // painted at (the lagged measure only raises it).
+                if (g.*.ppk[i] == pk) {
+                    if (g.*.plv[i] > lv) { lv = g.*.plv[i]; }
+                } else if (s < 0) {
+                    cold = cold + 1;
+                }
+            }
             rec.set_lane(rc, i, 1, lv);
             runs = runs + 1;
         }
         i = i + 1;
     }
     g.*.runs = runs;
+    g.*.cold = cold;
 }
 
 // Bounds (device px) and hash of every command that is part of a backdrop.
@@ -236,13 +273,14 @@ fn abs_d(v: f64) f64 {
 // After the first record: K2 of every shown run, compared with what is
 // remembered. A run that changed gets level 0 and its `flag`; returns how many.
 pub fn classify(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs,
-                fb: @borrows_mut *hdr.Fb, scale: f64) i32 {
+                fb: @borrows_mut *hdr.Fb, scale: f64, keep: bool) i32 {
     index_cmds(g, fb);
     let nc: i32 = cmds.count(fb);
     let reach: f64 = REACH() * scale;
     let n: i32 = stk.count(st);
     let dirty: i32 = 0;
     let rp: i32 = 0;
+    let fix: i32 = 0;
     let i: i32 = 0;
     while (i < n && i < g.*.cap) {
         g.*.flag[i] = 0;
@@ -266,15 +304,22 @@ pub fn classify(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_
             let s: i32 = find(g, h1);
             if (s < 0 || g.*.tk2[s] != h2) {
                 g.*.flag[i] = 1;
-                if (rec.lane(rc, i, 1) > 0.0) { rp = rp + 1; }
-                rec.set_lane(rc, i, 1, 0.0);
+                if (!keep) {
+                    if (rec.lane(rc, i, 1) > 0.0) { rp = rp + 1; }
+                    rec.set_lane(rc, i, 1, 0.0);
+                }
                 dirty = dirty + 1;
+            } else if (keep && rec.lane(rc, i, 1) != g.*.tl[i]) {
+                // Known level, but painted at a lagged one: right next frame.
+                rec.set_lane(rc, i, 1, g.*.tl[i]);
+                fix = fix + 1;
             }
         }
         i = i + 1;
     }
     g.*.dirty = dirty;
-    g.*.repaint = rp;
+    g.*.repaint = rp + fix;
+    g.*.fix = fix;
     if (dirty > 0) { g.*.frames = g.*.frames + 1; }
     return dirty;
 }
@@ -390,4 +435,62 @@ pub fn restore(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_m
 pub fn clear(g: @borrows_mut *Legible) void {
     let i: i32 = 0;
     while (i < TAB()) { g.*.tk1[i] = 0; i = i + 1; }
+}
+
+// Lagged measure: the flagged runs keep the levels they were painted at; if the
+// frame is to be measured with a blocking pass after all, they start at 0.
+pub fn zero_flagged(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs) void {
+    let n: i32 = stk.count(st);
+    let rp: i32 = g.*.fix;
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        if (g.*.flag[i] != 0) {
+            if (rec.lane(rc, i, 1) > 0.0) { rp = rp + 1; }
+            rec.set_lane(rc, i, 1, 0.0);
+        }
+        i = i + 1;
+    }
+    g.*.repaint = rp;
+}
+
+// Remember, for every measured run, the level it was painted at.
+pub fn sync(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs) void {
+    let n: i32 = stk.count(st);
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        if (g.*.pk[i] != 0) {
+            g.*.plv[i] = rec.lane(rc, i, 1);
+            g.*.ppk[i] = g.*.pk[i];
+        }
+        i = i + 1;
+    }
+}
+
+// The previous frame's counts are in (`boxes` holds their meta, the new level
+// each run needs in word 6): raise the level of the runs that still fall short,
+// for the frame about to be painted.
+pub fn lag_apply(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs, nb: i32) void {
+    let n: i32 = stk.count(st);
+    let j: i32 = 0;
+    while (j < nb) {
+        let o: i32 = 2048 + j * 8;
+        let i: i32 = g.*.pbx[o] as i32;
+        if (i >= 0 && i < n && i < g.*.cap) {
+            if (rec.slot(rc, i) as i64 == g.*.pbx[o + 1] && rec.kind(rc, i) == g.*.pbx[o + 2]) {
+                let nl: f64 = (g.*.pbx[o + 6] as f64) * 0.001;
+                if (nl > g.*.plv[i]) { g.*.plv[i] = nl; }
+            }
+        }
+        j = j + 1;
+    }
+}
+
+// This frame's boxes become the ones whose counts the next frame reads.
+pub fn lag_commit(g: @borrows_mut *Legible) void {
+    let nb: i32 = g.*.nb;
+    let k: i32 = 0;
+    while (k < nb * 4) { g.*.pbx[k] = g.*.bx[k]; k = k + 1; }
+    k = 0;
+    while (k < nb * 8) { g.*.pbx[2048 + k] = g.*.bx[2048 + k]; k = k + 1; }
+    g.*.pnb = nb;
 }

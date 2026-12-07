@@ -1731,8 +1731,30 @@ pub fn fbg_hist(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb,
     if (nb <= 0 || nb > hist_boxes_max()) { return 0; }
     if (cmds.count(fb) <= 0) { return 0; }
     if (((hist_off() + nb * 2048) as i64) > (g.*.enc_dst.len as i64)) { return 0; }
-    // The boxes go into the encode buffer's first bytes (little-endian ints),
-    // the counts come back after them.
+    let sess: mtl.Session = mtl.session_begin(g.*.dev.queue);
+    if (!mtl.session_ok(&sess)) { return 0; }
+    if (fbg_record(g, fb, &sess) == 0) {
+        let _e: i32 = mtl.session_end(&sess);
+        return 0;
+    }
+    if (hist_enqueue(g, &sess, boxes, nb) != 0) {
+        let _e2: i32 = mtl.session_end(&sess);
+        return 0;
+    }
+    if (mtl.session_end(&sess) != 0) { return 0; }
+    hist_read(g, nb, out);
+    return 1;
+}
+
+// Stage `nb` boxes (x0 y0 x1 y1, device px, i64 words) and queue the kernel that
+// counts their pixels into 512 luminance bins each, in the session that is
+// resolving the frame. 0 = queued. The counts are read with `hist_read` once the
+// session's command buffer has completed. The boxes go into the encode buffer's
+// first bytes (little-endian ints), the counts come after them.
+pub fn hist_enqueue(g: @borrows_mut *Gpu, sess: @borrows_mut *mtl.Session,
+                    boxes: @borrows *i64, nb: i32) i32 {
+    if (!hist_ready(g) || nb <= 0 || nb > hist_boxes_max()) { return 1; }
+    if (((hist_off() + nb * 2048) as i64) > (g.*.enc_dst.len as i64)) { return 1; }
     let base: *u8 = g.*.enc_dst.data;
     let k: i32 = 0;
     while (k < nb * 4) {
@@ -1744,28 +1766,21 @@ pub fn fbg_hist(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb,
         base[o + 3] = ((v >> 24) & 255) as u8;
         k = k + 1;
     }
-    let sess: mtl.Session = mtl.session_begin(g.*.dev.queue);
-    if (!mtl.session_ok(&sess)) { return 0; }
-    if (fbg_record(g, fb, &sess) == 0) {
-        let _e: i32 = mtl.session_end(&sess);
-        return 0;
-    }
     let gpb: *u8 = g.*.st_par;
     gg.geo_params(gpb, g.*.frame_w, g.*.frame_h);
     let o1: i32 = par_slot(g);
     par_put(g, o1, gpb, 8);
-    let rc: i32 = mtl.session_dispatch_off(&sess, g.*.hist_pipe.obj,
-                                           mtl.buffer_object(&g.*.fbg), 0,
-                                           mtl.buffer_object(&g.*.enc_dst), hist_off(),
-                                           mtl.buffer_object(&g.*.par_arena), o1,
-                                           mtl.buffer_object(&g.*.enc_dst), 0,
-                                           4, nb, 1, 256, 1);
-    if (rc != 0) {
-        let _e2: i32 = mtl.session_end(&sess);
-        return 0;
-    }
-    if (mtl.session_end(&sess) != 0) { return 0; }
-    let hp: *u8 = base + hist_off();
+    return mtl.session_dispatch_off(sess, g.*.hist_pipe.obj,
+                                    mtl.buffer_object(&g.*.fbg), 0,
+                                    mtl.buffer_object(&g.*.enc_dst), hist_off(),
+                                    mtl.buffer_object(&g.*.par_arena), o1,
+                                    mtl.buffer_object(&g.*.enc_dst), 0,
+                                    4, nb, 1, 256, 1);
+}
+
+// The counts of the last `hist_enqueue` (512 i64 per box), once it has completed.
+pub fn hist_read(g: @borrows *Gpu, nb: i32, out: @borrows_mut *i64) void {
+    let hp: *u8 = g.*.enc_dst.data + hist_off();
     let n: i32 = nb * 512;
     let j: i32 = 0;
     while (j < n) {
@@ -1773,7 +1788,6 @@ pub fn fbg_hist(g: @borrows_mut *Gpu, fb: @borrows_mut *hdr.Fb,
         out[j] = ((hp[q] as i64) | ((hp[q + 1] as i64) << 8) | ((hp[q + 2] as i64) << 16) | ((hp[q + 3] as i64) << 24));
         j = j + 1;
     }
-    return 1;
 }
 
 fn hist_off() i32 { return 16384; }

@@ -183,6 +183,13 @@ pub fn present_free(p: @borrows_mut *Present) void {
 // and -1 if no drawable was available this time (nothing was presented).
 pub fn fbg_resolve_present(g: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
                            p: @borrows_mut *Present) i32 {
+    return fbg_resolve_present_h(g, fb, p, null as *i64, 0);
+}
+
+// The same, and in the same command buffer count the luminance of `nb` boxes
+// (render/metal/hist.metal; read them with gp.hist_read after present_idle).
+pub fn fbg_resolve_present_h(g: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
+                             p: @borrows_mut *Present, boxes: @borrows *i64, nb: i32) i32 {
     if (p.*.ok == 0 || p.*.stalled != 0 || !gp.fbg_ready(g)) { return 0; }
     // The previous frame must be done before its shared buffers are rewritten.
     present_idle(p);
@@ -213,6 +220,7 @@ pub fn fbg_resolve_present(g: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
                                       (gp.fbg_width(g) + 7) / 8,
                                       (gp.fbg_height(g) + 7) / 8, 8, 8);
     }
+    if (rc == 0 && nb > 0) { rc = gp.hist_enqueue(g, &sess, boxes, nb); }
     if (rc != 0) {
         mtl.session_abort(&sess);
         return 0;
