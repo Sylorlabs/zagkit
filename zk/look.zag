@@ -74,16 +74,29 @@ pub fn badge(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64,
     text_centred(fb, ty, th.T_LABEL(), x, y, w, h, s, p.white, 1.0);
 }
 
+// The label's box inside a pill (the audit measures it there).
+pub fn PILL_LEAD() f64 { return 10.0 + 6.0 + 6.0; }
+
+// A status pill: a wash of the tone, a dot, the label. `lv` is the label's
+// legibility level (zk/theme.zag legible_col), raised by the contrast audit
+// like any text run. Through the morph the wash becomes a tonal backing and
+// the label is promoted toward full-strength ink (th.chip_q, chip_back,
+// chip_ink); at rest in the dark theme a label short at full ink (levels
+// 3..5) deepens the capsule (th.chip_deep), never a glyph shadow.
 pub fn pill(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal, x: f64, y: f64, w: f64, h: f64,
-            s: @borrows []u8, tone: i64) void {
-    let base: m.V3 = th.tone_base(p, tone);
+            s: @borrows []u8, tone: i64, lv: f64) void {
     let fa: f64 = m.mix_d(0.24, 0.16, p.lt);
     if (tone == th.TONE_NEUTRAL()) { fa = zb.ia(&p, 0.12); }
-    draw.fill_box(fb, x, y, w, h, h * 0.5, base, fa);
-    let ink: m.V3 = th.tone_ink(p, tone);
-    // A 6 pt status dot leads the label.
-    draw.fill_circle(fb, x + 10.0 + 3.0, y + h * 0.5, 3.0, ink, 1.0);
-    th.draw(fb, ty, th.T_LABEL(), x + 10.0 + 6.0 + 6.0, th.baseline(th.T_LABEL(), y, h), s, ink, 1.0);
+    draw.fill_box(fb, x, y, w, h, h * 0.5, th.chip_back(p, tone), th.chip_back_a(p, fa));
+    // Short at full ink (levels 3..5): the capsule itself deepens, a shade that
+    // stays inside the chip (recorded as a scrim, so the window host's
+    // backdrop key ignores it, like a glyph shadow).
+    let dp: f64 = th.chip_deep(lv);
+    if (dp > 0.0) { gp.legible_scrim(fb, x + 2.0, y + 2.0, w - 4.0, h - 4.0, (h - 4.0) * 0.5, 1.0, dp); }
+    let ink: m.V3 = th.legible_col(p, th.chip_ink(p, tone), tone != th.TONE_NEUTRAL(), lv);
+    // A 6 pt status dot leads the label (the tone itself, kept through the morph).
+    draw.fill_circle(fb, x + 10.0 + 3.0, y + h * 0.5, 3.0, th.tone_mark(p, tone), 1.0);
+    th.draw(fb, ty, th.T_LABEL(), x + PILL_LEAD(), th.baseline(th.T_LABEL(), y, h), s, ink, 1.0);
 }
 
 pub fn avatar(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, x: f64, y: f64, w: f64, h: f64,

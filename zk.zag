@@ -390,6 +390,7 @@ pub struct Ui {
     h_pt: f64,
     theme: f64,        // 0 dark .. 1 light
     forced: i32,       // -1 none, else the host's --appearance (0 dark, 1 light)
+    theme_arg: f64,    // -1 none, else the offline host's `theme=0.35` (a debug still of a morph)
     glass_open: i32,
     key: i64,
     keyed: i32,
@@ -485,7 +486,7 @@ fn make(dev: i32, live: i32, w: f64, h: f64, cap_w: f64, cap_h: f64, scale: f64,
         .hs = hst.host_new_cap(w as i32, h as i32, cap_w as i32, cap_h as i32, sc, live),
         .im = img.images_new(),
         .device = dev, .scale = sc, .w_pt = w, .h_pt = h,
-        .theme = theme0(forced), .forced = forced, .glass_open = 0, .key = 0, .keyed = 0, .top_kids = 0,
+        .theme = theme0(forced), .forced = forced, .theme_arg = 0.0 - 1.0, .glass_open = 0, .key = 0, .keyed = 0, .top_kids = 0,
         .started = 0, .settled = 0, .frames_want = 1, .frames_done = 0, .out_arg = out_arg,
         .bench = 0, .bench_dirty = 0, .cpu_hist = 0, .trace_lv = 0, .pending = 0, .mend = 0.0 - 1.0, .lagmorph = 0, .lag = 0, .lagpend = 0, .lg = leg.legible_new(NODE_CAP()), .cres = _zag_malloc(NODE_CAP() * 8) as *f64, .prof = _zag_malloc(PROF_N() * 8) as *i64, .t_decl = 0,
         .extra_close = 0, .unclosed = 0, .anim_ord = 0, .nprinted = 0, .problems = 0,
@@ -562,6 +563,24 @@ fn theme0(forced: i32) f64 {
     return 0.0;
 }
 
+// "0.35" -> 0.35 (digits and one point; clamped to 0..1).
+fn parse_unit(s: @borrows []u8) f64 {
+    let v: f64 = 0.0;
+    let sc: f64 = 1.0;
+    let frac: bool = false;
+    let i: i32 = 0;
+    while (i < s.len) {
+        let c: u8 = s[i];
+        if (c == 46) { frac = true; }
+        else if (c >= 48 && c <= 57) {
+            if (frac) { sc = sc * 0.1; v = v + ((c - 48) as f64) * sc; }
+            else { v = v * 10.0 + ((c - 48) as f64); }
+        }
+        i = i + 1;
+    }
+    return m.saturate(v);
+}
+
 fn arg_is(i: i32, s: @borrows []u8) bool {
     if (_zag_strcmp(_zag_arg(i), s)) { return true; }
     return false;
@@ -576,7 +595,9 @@ fn arg_is(i: i32, s: @borrows []u8) bool {
 // legibility measure (zk/legible.zag) offline, which must give the same PNG;
 // `--bench-dirty` (with --incr) forgets what it remembered every frame;
 // `--cpu-hist` scans a readback instead of counting on the GPU; `--lv-trace`
-// prints each frame's legibility levels.
+// prints each frame's legibility levels; `theme=0.35` renders the theme at
+// that value (0 dark .. 1 light: a still of the morph, for checking legibility
+// mid-way).
 pub fn ui_new(d: Device) Ui {
     let forced: i32 = 0 - 1;
     let out_arg: i32 = 0;
@@ -588,6 +609,7 @@ pub fn ui_new(d: Device) Ui {
     let trace_lv: i32 = 0;
     let cpu_hist: i32 = 0;
     let bench_dirty: i32 = 0;
+    let theme_arg: f64 = 0.0 - 1.0;
     if (_zag_argc() > 1) { out_arg = 1; }
     let a: i32 = 2;
     while (a < _zag_argc()) {
@@ -604,10 +626,12 @@ pub fn ui_new(d: Device) Ui {
         let s: []u8 = _zag_arg(a);
         if (s.len == 1 && s[0] >= 49 && s[0] <= 52) { scale = (s[0] - 48) as f64; }
         if (s.len == 2 && s[0] == 112 && s[1] >= 48 && s[1] <= 57) { page = (s[1] - 48) as i32; }
+        if (s.len > 6 && s[0] == 116 && s[1] == 104 && s[5] == 61) { theme_arg = parse_unit(s[6..s.len]); }
         a = a + 1;
     }
     let u: Ui = make(dev, 1, canvas_w(dev), canvas_h(dev), canvas_w(dev), canvas_h(dev), scale, forced, out_arg);
     u.page = page;
+    if (theme_arg >= 0.0) { u.theme_arg = theme_arg; u.theme = theme_arg; }
     if (incr_mode == 1) { u.hs.measure = 2; }
     u.trace_lv = trace_lv;
     u.cpu_hist = cpu_hist;
@@ -1151,6 +1175,7 @@ pub fn theme(ui: @borrows_mut *Ui, a: Appearance) void {
     let t: f64 = 0.0;
     if (a == Appearance.light) { t = 1.0; }
     if (ui.*.forced >= 0) { t = ui.*.forced as f64; }
+    if (ui.*.theme_arg >= 0.0) { t = ui.*.theme_arg; }
     ui.*.theme = t;
 }
 
@@ -3635,7 +3660,7 @@ fn mark_occluded(ui: @borrows_mut *Ui) void {
             j = stk.subtree_end(&ui.*.st, j) + 1;
             continue;
         }
-        if (k == rec.K_TEXT() || k == rec.K_BUTTON()) {
+        if (k == rec.K_TEXT() || k == rec.K_BUTTON() || k == rec.K_PILL()) {
             let f: stk.Frame = stk.frame(&ui.*.st, j);
             let hit: bool = modal;
             let q: i32 = 0;
@@ -3913,7 +3938,8 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         lk.badge(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, s);
     } else if (k == rec.K_PILL()) {
         let s: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
-        lk.pill(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, s, rec.lane(&ui.*.rc, i, 0) as i64);
+        lk.pill(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, s, rec.lane(&ui.*.rc, i, 0) as i64,
+                rec.lane(&ui.*.rc, i, 1));
     } else if (k == rec.K_AVATAR()) {
         let s: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
         lk.avatar(&ui.*.hs.fb, &ui.*.ty, f.x, f.y, f.w, f.h, s, rec.lane(&ui.*.rc, i, 0) as i64,

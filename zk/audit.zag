@@ -113,7 +113,7 @@ fn child_index(st: @borrows *stk.Stack, id: i32) i64 {
 // sliders, sections), or -1.
 fn label_node(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, id: i32) i32 {
     let k: i64 = rec.kind(rc, id);
-    if (k == rec.K_TEXT() || k == rec.K_BUTTON() || k == rec.K_SEGMENTED() || k == rec.K_ICONBTN()
+    if (k == rec.K_TEXT() || k == rec.K_BUTTON() || k == rec.K_PILL() || k == rec.K_SEGMENTED() || k == rec.K_ICONBTN()
         || k == rec.K_TABBAR() || k == rec.K_NAVBAR() || k == rec.K_PICKER() || k == rec.K_MITEM()) { return id; }
     let n: stk.Node = stk.node_at(st, id);
     if (!stk.is_container(n)) { return 0 - 1; }
@@ -537,7 +537,7 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
         let k: i64 = rec.kind(rc, i);
         let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
         if (masked && only[i] == 0) { shown = false; }
-        if (shown && (k == rec.K_TEXT() || k == rec.K_BUTTON())) {
+        if (shown && (k == rec.K_TEXT() || k == rec.K_BUTTON() || k == rec.K_PILL())) {
             let f: stk.Frame = stk.frame(st, i);
             let ts: i64 = rec.tstyle(rc, i);
             let w: f64 = rec.lane(rc, i, 0);
@@ -548,6 +548,12 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                 ts = th.T_BODY_STRONG();
                 w = rec.lane(rc, i, 3);
                 x = f.x + (f.w - w) * 0.5;
+            } else if (k == rec.K_PILL()) {
+                // The label after the dot (zk/look.zag pill: 22 pt lead, 12 pt tail),
+                // measured over the pill's own wash.
+                ts = th.T_LABEL();
+                x = f.x + 22.0;
+                w = f.w - 22.0 - 12.0;
             } else {
                 // The first line, where it is drawn (aligned within its frame).
                 let lw: f64 = rec.lane(rc, i, 7);

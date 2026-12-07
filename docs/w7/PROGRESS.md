@@ -198,3 +198,36 @@ Parity / results:
 - Live (`--script --scale 2 --snap-frames`) vs replay: f3 f30 f80 f120 f150 f198 f280 f299 max diff 0; mid-motion f158-f162 / f236-f238 differ by 2-37 k px (max 10-66), the lagged levels, both clean. Tour without snapshots: presented=300 measured=12 lagged=273 fps=94.
 
 Gates after this change: run_w2, run_w4_gpu, run_w3_glass, run_lint (6 fixtures), kit/tests/run.sh all PASS.
+
+## status pills legible through the morph (2026-12-07)
+
+Defect: the Control Centre's green chip "Synced 2 min ago" (zk.pill, Tone.success, on the window's glass) went low-contrast mid-morph while the rest of the text had been fixed (83256fb). Root cause, three parts:
+1. `th.tone_ink` keyed the tone's lightness on `p.lt` (the theme), `mix(0.88, 0.42, lt)`, not on the ink polarity `p.tk` (the surface's own text crossing). Mid-morph the label sat at OKLab L ~0.6-0.65, the same mid-grey as the glass under it, with none of the `tb` promotion the text tiers get at the crossing. (Plain/tinted button labels, the selected tab label and the nav back link share `tone_ink`.)
+2. The pill label was not a measured run: `contrast_t` and `leg.measurable` only knew K_TEXT and K_BUTTON, so the audit never saw it (not even in `verbose`) and the legibility levels never adapted it, offline or live. It was already under the bar at rest in the dark theme (4.1:1), as were gallery/examples pills (down to 2.9:1).
+3. A translucent wash cannot help near the crossing: the glass there is mid-grey, where even full black/white text measures 2.4-4.8 in a still at theme 0.35.
+
+Design (kit level; nothing for the app to set):
+- `th.tone_mark(p, tone)`: the tone at the polarity's lightness, `mix(0.88, 0.42, p.tk)` (the status dot). `th.tone_ink` = the mark promoted toward `p.text` by `p.tb`, like every text tier (button labels, tab, back link). At rest tk = lt and tb = 0: unchanged.
+- The chip owns its backdrop, so through the morph it carries its own contrast: `th.chip_q(p) = max(p.tb, 4 lt (1 - lt))` (0 at rest, 1 mid-morph). `chip_back`/`chip_back_a`: the fill goes from the tone wash to a tonal backing on the far side of the ink (OKLab L 0.30 under light ink, 0.94 under dark ink, chroma x0.45, alpha up to 0.86); `chip_ink`: the label goes toward the full-strength primary by q. A first version used `tb` only: offline it passed with level raises, but past the crossing (theme 0.55-0.8 on still mid-grey glass) the label needed a raise, and in a window the lagged raise came two frames late (live f161 3.2:1, f235 3.6:1). With q the chip needs no raise anywhere in the morph. The glass is untouched.
+- The pill label is a measured run (audit `contrast_t`: T_LABEL in the box after the dot, 22 pt lead, 12 pt tail; `leg.measurable`; `mark_partial`; audit paths name it `pill`). Its lane 1 is its legibility level: `legible_col` (tone path) for levels 0..2; levels 3..5 (at rest dark only, `lv_top`) deepen the capsule itself (`th.chip_deep`: a scrim inset 2 pt inside the chip, alpha 0.25 per level, max 0.75) instead of a glyph shadow. The scrim is a shadow command with the scrim flag, so the window host's backdrop key (K2) ignores it, like the glyph shadow (a level-dependent fill would have changed K2 and re-measured every frame).
+- Debug keyword for any zk app on the offline host: `theme=0.35` renders that theme value (a still of the morph).
+
+Chip contrast (the audit's own measure, `zk_centre out.png 2 theme=T verbose`; before measured with the same method on the old render):
+
+| theme | 0 | 0.15 | 0.25 | 0.3 | 0.35 | 0.4 | 0.45 | 0.5 | 0.55 | 0.65 | 0.8 | 1 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| before | 4.1 | 3.3 | 2.6 | 2.4 | 2.1 | 1.9 | 1.6 | 1.4 | 1.2 | 1.3 | 2.3 | 4.9 |
+| after | 4.8 | 7.2 | 10.9 | 15.0 | 13.2 | 14.3 | 15.0 | 15.3 | 15.1 | 14.0 | 9.9 | 4.8 |
+
+Also after: 0.05 4.7, 0.27 8.6, 0.28 (the crossing itself, mid-flip) 4.6, 0.29 12.9, 0.6 14.6, 0.7 12.8, 0.9 6.9, 0.95 5.8. Other runs' audit counts at those stills unchanged (the bare-glass text still falls short mid-morph, as before: a separate limit, see above).
+
+Images: out/review/chip/ (chip_t<T>.png before | after at 2x, chip_all.png stacked; before/ and after/ full frames; rest_*.png before over after for the stills that changed at rest; tour/ replay frames; live/ window frames; live_vs_offline_chip.png offline | live for f158-f163, f235-f240).
+
+Renders that changed (all deliberate: pills that failed and are now measured):
+- centre dark: the chip only (2115 px; 4.1:1 at rest -> level 1, 4.8:1). centre light byte-identical.
+- gallery desktop p0 and p3 dark (the same pill row): Live 4.5 / Beta 3.7 / Late 2.9 / Failed 3.9 / Draft 3.9 -> 5.9 / 4.9 / 5.5 / 4.8 / 5.1 (levels 1..5; Beta/Late/Failed/Draft use the deepened capsule, which leaves a thin rim of the wash).
+- examples p4 dark: "+2" 4.0 -> 5.2 (the other stat pills raised a level); p7 dark: "Rear Admiral" raised one level, 4.9.
+- every other gallery/examples render (all light, the other dark) byte-identical; all audit 0.
+- `--incr` equals the full measure on centre dark, gallery desktop p0 dark, examples p4 dark.
+- Centre tour replay vs the previous tour frames: every difference is inside the chip (x 1039-1327, y 232-279 at 2x); f170-f231 (light) identical; the dark rest frames differ by the chip's level 1.
+- Live (`--script --scale 2 --snap-frames`) vs replay, chip only: settled frames max diff 0; mid-morph f158-f163 / f235-f241 max diff 1-37, chip >= 4.8:1 on every captured frame (offline 4.8-15.2). Tour without snapshots: presented=300 measured=12 lagged=273 fps=93 (was 94).

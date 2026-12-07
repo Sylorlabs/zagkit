@@ -268,11 +268,65 @@ pub fn tone_base(p: zb.Pal, tone: i64) m.V3 {
     return p.ink;
 }
 
-// A tone as text or a glyph on a translucent surface: lightness pinned per
-// theme (light ink on dark glass, deep ink on light) so it keeps 4.5:1.
+// A tone as a mark (a status dot, a glyph) on a translucent surface:
+// lightness pinned by the ink's polarity (light on a dark surface, deep on a
+// light one). The polarity is the surface's own text crossing (`p.tk`), not
+// the theme's half-way point: mid-morph a tone keyed on `p.lt` sat at OKLab L
+// ~0.65, the same mid-grey as the surface under it.
+pub fn tone_mark(p: zb.Pal, tone: i64) m.V3 {
+    if (tone == TONE_NEUTRAL()) { return p.text; }
+    return tone_l(tone_base(p, tone), m.mix_d(0.88, 0.42, p.tk), 1.0);
+}
+
+// A tone as text (pill labels, plain / tinted button labels, a selected tab,
+// a back link): the mark's colour, and around its surface's text crossing
+// promoted toward the full-strength primary (`p.tb`) exactly like the text
+// tiers, because there the surface is mid-grey and only near-white or
+// near-black text keeps 4.5:1. At rest (tb = 0, tk = lt) this is the mark.
 pub fn tone_ink(p: zb.Pal, tone: i64) m.V3 {
     if (tone == TONE_NEUTRAL()) { return p.text; }
-    return tone_l(tone_base(p, tone), m.mix_d(0.88, 0.42, p.lt), 1.0);
+    return anim.mix_oklab(tone_mark(p, tone), p.text, p.tb);
+}
+
+// A tone-washed chip (zk.pill) during the light/dark morph. Its label sits on
+// its own fill, so unlike a bare run it can carry its own contrast: across the
+// whole morph (q, 0 at rest, 1 at mid-morph, never below the text tiers' `tb`)
+// its fill becomes a tonal backing on the far side of the ink (deep under
+// light ink, pale under dark ink) and its label goes toward the full-strength
+// primary. Only `tb` (the crossing) was not enough: past it, on glass that is
+// still mid-grey, the deep tone ink fell under 4.5:1 for most of the morph
+// and only the measured level raises (late by two frames in a window) caught
+// it. This is the chip's own fill, not the glass: glass is never tinted.
+pub fn chip_q(p: zb.Pal) f64 {
+    return m.max_d(p.tb, 4.0 * p.lt * (1.0 - p.lt));
+}
+
+pub fn chip_ink(p: zb.Pal, tone: i64) m.V3 {
+    if (tone == TONE_NEUTRAL()) { return p.text; }
+    let q: f64 = chip_q(p);
+    if (q <= 0.0) { return tone_mark(p, tone); }
+    return anim.mix_oklab(tone_mark(p, tone), p.text, q);
+}
+
+pub fn chip_back(p: zb.Pal, tone: i64) m.V3 {
+    let base: m.V3 = tone_base(p, tone);
+    if (tone == TONE_NEUTRAL()) { base = p.ink; }
+    let q: f64 = chip_q(p);
+    if (q <= 0.0) { return base; }
+    let back: m.V3 = tone_l(base, m.mix_d(0.30, 0.94, p.tk), 0.45);
+    return anim.mix_oklab(base, back, q);
+}
+
+pub fn chip_back_a(p: zb.Pal, a_rest: f64) f64 {
+    return m.mix_d(a_rest, 0.86, chip_q(p));
+}
+
+// Legibility levels 3..5 on a chip (at rest in the dark theme only, lv_top:
+// light ink): how much the chip's capsule deepens under its label, 0..0.75.
+// It replaces the glyph shadow a plain run would get there.
+pub fn chip_deep(lv: f64) f64 {
+    if (lv <= 2.0) { return 0.0; }
+    return m.min_d(0.25 * (lv - 2.0), 0.75);
 }
 
 // A tone as a solid fill under white text (buttons, badges): deep enough for
