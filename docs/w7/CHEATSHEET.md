@@ -465,7 +465,7 @@ AUDIT a11y      ...>icon_button: icon_button with an empty label -> pass a name:
 AUDIT contrast  ...>text "...": 3.9:1 on its backdrop < 4.5:1 even at full ink -> put it on a zk.card / zk.glass surface, or move it off the bright part of the backdrop
 AUDIT measure   ...>text "Body text ...": lines run ~92 characters (> 75) -> keep it in a readable column: add zk.max_w(ui, zk.Dim.readable) on its container (or drop zk.full_width)
 ```
-Legibility needs nothing from you: zk measures every run on the composited frame and, only where the backdrop drops it under its bar, steps that run's ink up (secondary to primary tier, then full strength; links and tones keep their hue). Only if that is still short (dark theme) does it lay a very wide, very low-alpha shade across the whole row, never a halo around the words. Text under a tab bar, a menu or a modal sheet is not audited.
+Legibility needs nothing from you: zk measures every run on the composited frame and, only where the backdrop drops it under its bar, steps that run's ink up (secondary to primary tier, then full strength; links and tones keep their hue). Only if that is still short, at rest in the dark theme, does light ink get a soft shadow the shape of its own glyphs (2 pt, like a web text-shadow); never a scrim, band or box behind the words, and never during the light/dark morph. Text under a tab bar, a menu or a modal sheet is not audited.
 
 ## Compiler gotchas (znc, today)
 1. Struct literals: set every field (`State{ .a = 0, .b = false }`).

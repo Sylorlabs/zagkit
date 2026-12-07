@@ -175,8 +175,8 @@ pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut
     let runs: i32 = 0;
     let cold: i32 = 0;
     let miss: i32 = 0;
-    let top: f64 = 2.0;
-    if (theme < 0.5) { top = 5.0; }
+    let top: f64 = 2.0;   // full-strength ink; at rest dark the glyph shadow (zk/theme.zag lv_top)
+    if (theme <= 0.0) { top = 5.0; }
     let i: i32 = 0;
     while (i < n && i < g.*.cap) {
         let k: i64 = rec.kind(rc, i);
@@ -369,44 +369,6 @@ pub fn commit(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows *r
         }
         i = i + 1;
     }
-}
-
-// Runs shown this frame whose level is past the shade step (2): a row shade
-// darkens the backdrop of its neighbours, so runs near one depend on each
-// other's levels and must be settled together, from level 0, the way the
-// offline host does. Returns how many.
-pub fn shaded(g: @borrows *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs, flagged_only: bool) i32 {
-    let n: i32 = stk.count(st);
-    let c: i32 = 0;
-    let i: i32 = 0;
-    while (i < n && i < g.*.cap) {
-        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
-        if (g.*.k1[i] != 0 && shown && (!flagged_only || g.*.flag[i] != 0) && rec.lane(rc, i, 1) > 2.01) { c = c + 1; }
-        i = i + 1;
-    }
-    return c;
-}
-
-// Measure every shown run again from level 0.
-pub fn mark_all(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs) i32 {
-    let n: i32 = stk.count(st);
-    let c: i32 = 0;
-    let rp: i32 = 0;
-    let i: i32 = 0;
-    while (i < n && i < g.*.cap) {
-        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
-        g.*.flag[i] = 0;
-        if (g.*.k1[i] != 0 && shown) {
-            g.*.flag[i] = 1;
-            if (rec.lane(rc, i, 1) > 0.0) { rp = rp + 1; }
-            rec.set_lane(rc, i, 1, 0.0);
-            c = c + 1;
-        }
-        i = i + 1;
-    }
-    g.*.dirty = c;
-    g.*.repaint = rp;
-    return c;
 }
 
 fn pri(v: i32) void {

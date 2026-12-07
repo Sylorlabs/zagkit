@@ -90,15 +90,6 @@ pub fn popover_surface(gpu: @borrows_mut *gp.Gpu, fb: @borrows_mut *hdr.Fb,
     let _u: i32 = gp.panel_fx(gpu, fb, gl, 0.0, 14.0, 40.0, amb_a, 7.5, amb_a * 0.55);
 }
 
-// The last resort for legibility (zk/theme.zag legible_col): a very wide,
-// very low-alpha shade over a whole row band [x, x + w] x [y, y + h], its
-// 40 pt feather carrying it far past the words, so it reads as the wallpaper
-// being a touch deeper there, never as a shape behind the glyphs.
-pub fn row_shade(fb: @borrows_mut *hdr.Fb, x: f64, y: f64, w: f64, h: f64, a: f64) void {
-    if (a <= 0.0) { return; }
-    gp.legible_scrim(fb, x, y, w, h, h * 0.5, 40.0, a);
-}
-
 // Legibility on clear glass without tinting it: a feathered shade under one
 // run (render/glass.zag legible_scrim), its plateau over the run's middle.
 pub fn scrim(fb: @borrows_mut *hdr.Fb, x: f64, top: f64, w: f64, h: f64, a: f64) void {
@@ -122,6 +113,37 @@ pub fn tight_scrim(fb: @borrows_mut *hdr.Fb, t: i64, x: f64, y: f64, w: f64, h: 
 pub fn text_run(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64,
                 x: f64, y: f64, h: f64, s: @borrows []u8, c: m.V3, a: f64) void {
     th.draw(fb, ty, t, x, th.baseline(t, y, h), s, c, a);
+}
+
+// A text run over its glyph shadow of strength `sh` (zk/theme.zag shade_a; 0 = none).
+pub fn text_run_s(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64,
+                  x: f64, y: f64, h: f64, s: @borrows []u8, c: m.V3, a: f64, sh: f64) void {
+    let base: f64 = th.baseline(t, y, h);
+    ink_shadow(fb, ty, t, x, base, s, sh);
+    th.draw(fb, ty, t, x, base, s, c, a);
+}
+
+// The last legibility step for light ink at rest (levels 3..5): the glyphs
+// themselves, in black, stamped on two rings (1 and 2 pt, eight taps each) under
+// the run. A soft shadow that follows the letterforms, 2 pt at most, the way a
+// web text-shadow does: it deepens the backdrop only between and around the
+// strokes, never as a band or a box. `sh` is shade_a (0.1 .. 0.3).
+pub fn ink_shadow(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64,
+                  x: f64, base: f64, s: @borrows []u8, sh: f64) void {
+    if (sh <= 0.0) { return; }
+    let k: m.V3 = m.v3(0.0, 0.0, 0.0);
+    let ta: f64 = sh * 0.35;
+    let ring: i32 = 1;
+    while (ring <= 2) {
+        let r: f64 = ring as f64;
+        let j: i32 = 0;
+        while (j < 8) {
+            let an: f64 = (j as f64) * 0.7853981633974483 + (ring as f64) * 0.39269908169872414;
+            th.draw(fb, ty, t, x + r * m.cos_d(an), base + r * m.sin_d(an), s, k, ta);
+            j = j + 1;
+        }
+        ring = ring + 1;
+    }
 }
 
 pub fn icon(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, id: i32,
@@ -384,6 +406,7 @@ pub fn button_l(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, p: zb.Pal,
     if (title.len == 0) { return; }
     let t: i64 = th.T_BODY_STRONG();
     let tw: f64 = th.width(ty, t, title);
+    if (kind != 0 && kind != 4 && p.tk < 0.5) { ink_shadow(fb, ty, t, x + (w - tw) * 0.5, th.baseline(t, y, h), title, th.shade_a(lv)); }
     th.draw(fb, ty, t, x + (w - tw) * 0.5, th.baseline(t, y, h), title, ink, 1.0);
 }
 

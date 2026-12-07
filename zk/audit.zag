@@ -503,11 +503,13 @@ fn pct(hist: @borrows *i64, off: i32, bins: i32, total: i64, q: f64) f64 {
 // content-scrim strength it needs (lane 1) for the host to repaint: the scrim
 // appears only where the backdrop under a run demands it, sized to its cap
 // band, and grows on each pass that still fails.
-// `shade` is true in a dark theme (light ink). A light theme
-// never adds a scrim, which darkens and would only lower dark ink's contrast.
+// `theme` is the shown theme: each run is measured in the polarity its ink is
+// painted in (zk/theme.zag ink_light: its surface's own text crossing), and the
+// raise stops at full-strength ink (th.lv_top: at rest in the dark theme a
+// glyph-shaped shadow may follow); no scrim or band is ever laid behind it.
 pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borrows *hst.Host,
                   printed: @borrows_mut *i64, np: @borrows_mut *i32, cap: i32, verbose: bool,
-                  report: bool, shade: bool, cres: @borrows_mut *f64, memo: bool,
+                  report: bool, theme: f64, cres: @borrows_mut *f64, memo: bool,
                   only: @borrows *u8, masked: bool, mode: i32, boxes: @borrows_mut *i64,
                   hh: @borrows *i64) i32 {
     // `mode` 0 scans the readback; 1 gathers each run's box (x0 y0 x1 y1 into
@@ -558,7 +560,7 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
             let cap_h: f64 = th.cap_h(ts);
             // Ink polarity: white on solid buttons; otherwise the theme's.
             let pol: i32 = 0 - 1;
-            if (shade) { pol = 1; }
+            if (th.ink_light(theme, rec.has(rc, i, rec.F_ON_GLASS()))) { pol = 1; }
             if (k == rec.K_BUTTON()) {
                 let bk: i32 = rec.lane(rc, i, 0) as i32;
                 if (bk == 0 || bk == 4) { pol = 1; }
@@ -590,8 +592,7 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                                 let bk3: i32 = rec.lane(rc, i, 0) as i32;
                                 if (bk3 == 0 || bk3 == 4) { solid3 = 1; }
                             }
-                            let top3: i64 = 2;
-                            if (shade) { top3 = 5; }
+                            let top3: i64 = th.lv_top(theme) as i64;
                             boxes[mo] = i as i64;
                             boxes[mo + 1] = rec.slot(rc, i) as i64;
                             boxes[mo + 2] = k;
@@ -617,15 +618,14 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                 // the measurement by ~0.1 between passes): one legibility
                 // level per pass (zk/theme.zag legible_col). Labels on solid
                 // fills (primary, destructive) are white on a fixed fill and
-                // never need it. A light theme stops at full ink (level 2):
-                // its last resort would be a shade, which only darkens.
+                // never need it. Every run stops at full ink (th.lv_top), but at
+                // rest in the dark theme, where a glyph shadow may follow.
                 let solid: bool = false;
                 if (k == rec.K_BUTTON()) {
                     let bk2: i32 = rec.lane(rc, i, 0) as i32;
                     solid = bk2 == 0 || bk2 == 4;
                 }
-                let top: f64 = 2.0;
-                if (shade) { top = 5.0; }
+                let top: f64 = th.lv_top(theme);
                 let a: f64 = rec.lane(rc, i, 1);
                 if (!solid && c < need + 0.2 && a < top - 0.01) {
                     rec.set_lane(rc, i, 1, a + 1.0);
@@ -677,7 +677,7 @@ pub fn lag_eval(boxes: @borrows_mut *i64, hh: @borrows *i64, nb: i32) void {
         let nl: i64 = 0;
         if (solid == 0 && c < need + 0.2 && a < top - 0.01) {
             nl = boxes[mo + 6] + 1000;
-            // Far short: jump a second ink level, never into the row shade (level 2+).
+            // Far short: jump straight to full-strength ink (level 2), never into the glyph shadow.
             if (c < need * 0.7 && a < 1.01) { nl = 2000; }
         }
         boxes[mo + 6] = nl;

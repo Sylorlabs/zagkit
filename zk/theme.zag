@@ -177,30 +177,51 @@ pub fn draw_clipped(fb: @borrows_mut *hdr.Fb, ty: @borrows *tp.Type, t: i64, x: 
 //
 // Where the contrast audit measures a run below its bar on the composited
 // frame, it raises the run's legibility level (rec lane 1) by one per pass,
-// and the repaint answers with ink, not with a shape:
+// and the repaint answers with the ink itself, never with a scrim or a band:
 //   0..1  the run steps up to the primary tier (tones: their lightness pushed
-//         toward the theme's extreme, hue kept);
+//         toward the ink's extreme, hue kept);
 //   1..2  full-strength ink (alpha 1, a further step toward white / near-black);
-//   2..   dark theme only: a very wide, very low-alpha shade over the whole row
-//         (feather 40 pt, never hugging glyphs; see zk/paint.zag row_shade).
+//   2..5  at rest in the dark theme only (lv_top): a soft shadow the shape of
+//         the glyphs themselves, 2 pt at most (zk/paint.zag ink_shadow), like a
+//         web text-shadow. It replaces the old wide row shade (levels 3..5), a
+//         dark band across the whole row that read as a smudge.
 // Fractional levels blend (the live host interpolates cached levels).
+//
+// Which extreme the ink climbs toward is the ink's own polarity, `p.tk` (the
+// palette's text crossing, at its surface's contrast midpoint), never the
+// theme's half-way point: mid-morph the text has already flipped to dark ink
+// on a mid-grey surface, and pushing it toward white would grey it out. A
+// morph never goes past level 2 (theme > 0): its mid-grey moment is answered by
+// the ink alone.
+
+// Is the text ink light (white-ish) at theme `t` on this surface? The same
+// crossing as the palette (zk/base.zag palette_mix_c), so the audit measures
+// the polarity the text is painted in.
+pub fn ink_light(t: f64, on_glass: bool) bool {
+    let k: f64 = m.saturate(t);
+    if (k <= 0.0) { return true; }
+    if (k >= 1.0) { return false; }
+    let c: f64 = C_SCREEN();
+    if (on_glass) { c = C_GLASS(); }
+    return m.smoothstep(c - 0.015, c + 0.015, k) < 0.5;
+}
 
 pub fn legible_col(p: zb.Pal, c: m.V3, tone: bool, lv: f64) m.V3 {
     if (lv <= 0.0) { return c; }
     let s1: f64 = m.saturate(lv);
     let s2: f64 = m.saturate(lv - 1.0);
-    let dark: bool = p.lt < 0.5;
+    let light: bool = p.tk < 0.5;
     let c1: m.V3 = c;
     if (tone) {
         let l1: f64 = 0.36;
         let l2: f64 = 0.27;
-        if (dark) { l1 = 0.93; l2 = 0.98; }
+        if (light) { l1 = 0.93; l2 = 0.98; }
         c1 = anim.mix_oklab(c, tone_l(c, l1, 1.0), s1);
         return anim.mix_oklab(c1, tone_l(c, l2, 0.6), s2);
     }
     c1 = anim.mix_oklab(c, p.text, s1);
     let ext: m.V3 = tone_l(p.text, 0.16, 1.0);
-    if (dark) { ext = p.white; }
+    if (light) { ext = p.white; }
     return anim.mix_oklab(c1, ext, s2 * 0.7);
 }
 
@@ -210,7 +231,15 @@ pub fn legible_a(a: f64, lv: f64) f64 {
     return m.mix_d(a1, 1.0, m.saturate(lv - 1.0));
 }
 
-// The row shade's strength at level `lv` (0 below level 2; dark theme only).
+// The top legibility level at theme `t`: full-strength ink (2); at rest in the
+// dark theme the glyph shadow may add three more (light ink only, and the dark
+// theme at rest has nothing else).
+pub fn lv_top(t: f64) f64 {
+    if (t <= 0.0) { return 5.0; }
+    return 2.0;
+}
+
+// The glyph shadow's strength at level `lv` (0 up to level 2).
 pub fn shade_a(lv: f64) f64 {
     if (lv <= 2.0) { return 0.0; }
     return m.min_d(0.10 * (lv - 2.0), 0.30);

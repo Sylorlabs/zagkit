@@ -181,3 +181,20 @@ The lagged measure left mid-morph text low-contrast (f160: levels climbed one st
 Live tour (`--script --scale 2 --snap-frames`, vs the offline replay), band 0.2..0.8 build: f157 28 (1.7 k px, t=0.03), f159 0, f160 0, f163 7, f166 1, f170-f190 0, f198 0, f236 0, f250 28 (hover springs moving), f280 0, f299 0; f3 f30 f80 f120 0. (Before: f160 163, f163..f190 72.)
 Cost: the exact frames at the crisis take ~100 ms each (up to 12 passes with row shades) and measure_end ~15-20 ms. Tour fps, no snapshots: band 0.2..0.8 (3 exact frames) 76 fps, band 0.35..0.65 (1 exact frame) 86 fps, measured=14 (no band: 92-98, f160 diff 163).
 Gates after the morph change: run_lint, run_w2, run_w4_gpu, run_w3_glass, kit/tests/run.sh all PASS; offline renders (42 + centre dark/light) byte-identical.
+
+## morph legibility by ink polarity; row shades retired (2026-12-07)
+
+Defect: mid-morph (centre tour f160, f237) the offline renderer painted wide dark row shades behind "Display, devices and media", the Now playing block, "Devices", Brightness/Sound, "Applies to 2 displays": smudges. Root cause: two places used `theme < 0.5` as the ink's polarity, but the text flips at its surface's own crossing (glass 0.28, screen 0.365, zk/base.zag palette_mix_c). Between the crossing and 0.5 the text is already dark ink, yet (1) `legible_col` pushed level-2 ink toward WHITE (greying dark text: "Brightness" turned light grey), (2) the audit measured as light ink, and (3) the escalation went on into row shades, which darken, so dark ink only lost contrast and climbed to level 5.
+
+Design:
+- Ink polarity is the palette's own text crossing: `legible_col` uses `p.tk`, the audit measures each run in the polarity it is painted in (`th.ink_light(theme, on_glass)`, the same smoothstep as the palette). At rest tk = lt, so nothing at rest changes. Mid-morph every run now gets full-strength ink of the right polarity; the deficit no longer arises. No palette change was needed.
+- The wide row shade is retired (`paint.row_shade`, `shade_band`, `leg.shaded`/`mark_all`, the coupled settle in `measure_dirty`). Survey at rest (62 renders): the light theme never went past level 2; the centre never past 1. Four dark runs needed more than full ink (chat bubble "Are we still on for Thursday?", the plain buttons "Forgot password?", "Skip", sheet "Cancel": light-blue/white ink on a bright patch of wallpaper; even pure white is under 4.5:1 for "Skip"). For those, levels 3..5 now exist only at rest in the dark theme (`th.lv_top(theme)`: 5 at theme 0, else 2), and they are a glyph-shaped shadow (`paint.ink_shadow`: the run's own glyphs in black on two rings, 1 and 2 pt, 8 taps each, alpha 0.35 x shade_a), i.e. a 2 pt web text-shadow, not a band. A morph never goes past full ink. Runs are independent again (a shadow never reaches a neighbour).
+
+Images (out/review/morph/): before/ and after/ (tour frames 150-176, 226-252 and settled frames; rest/ = centre, gallery, examples), crops/ (1:1 left and right panels, before | after, f156-f164 and f232-f240; live_vs_offline_f160/f162), rest_crops/ (the four example runs that changed at rest, before over after).
+
+Parity / results:
+- Offline at rest: centre dark+light and gallery p0-p4 x desktop/phone x dark/light byte-identical to before, audit 0. Examples: light and 7 of 10 dark screens identical; ex p2/p3/p6/p9 dark change deliberately (band -> glyph shadow), all audit=0; `--incr` equals the full measure on those four.
+- Centre tour offline: only the morph frames f159, f160, f237, f238 change (f160: 1.1 M px, the bands gone, all text dark ink); every other frame of 150-176/226-252 and f3/f80/f198/f280/f299 byte-identical.
+- Live (`--script --scale 2 --snap-frames`) vs replay: f3 f30 f80 f120 f150 f198 f280 f299 max diff 0; mid-motion f158-f162 / f236-f238 differ by 2-37 k px (max 10-66), the lagged levels, both clean. Tour without snapshots: presented=300 measured=12 lagged=273 fps=94.
+
+Gates after this change: run_w2, run_w4_gpu, run_w3_glass, run_lint (6 fixtures), kit/tests/run.sh all PASS.

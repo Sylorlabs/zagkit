@@ -777,10 +777,11 @@ pub fn settle(ui: @borrows_mut *Ui) void {
             prof_add(ui, 3, tp2);
             // Legibility without tint or halos: measure every run on the
             // composited frame; where one falls short, raise its legibility
-            // level (ink first: tier, then full strength; a wide row shade
-            // last, dark only) and repaint (zk/theme.zag legible_col).
+            // level (ink only: tier, full strength, then at rest dark a glyph
+            // shadow; each run in the polarity its ink is painted in) and repaint
+            // (zk/theme.zag legible_col).
             let pass: i32 = 0;
-            let shade: bool = ui.*.theme < 0.5;
+            let shade: f64 = ui.*.theme;
             let tp3: i64 = _zag_clock_monotonic_ms();
             let more: i32 = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade, ui.*.cres, false, null as *u8, false, 0, ui.*.lg.bx, ui.*.lg.hh);
             prof_add(ui, 4, tp3);
@@ -818,7 +819,7 @@ pub fn settle(ui: @borrows_mut *Ui) void {
             if (window) {
                 let lagged: bool = lagmode && ui.*.lg.cold <= 8 && nd <= gp.hist_boxes_max();
                 if (lagged && nd > 0) {
-                    let nb: i32 = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, ui.*.theme < 0.5, ui.*.cres, false, ui.*.lg.flag, true, 3, ui.*.lg.bx, ui.*.lg.hh);
+                    let nb: i32 = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, ui.*.theme, ui.*.cres, false, ui.*.lg.flag, true, 3, ui.*.lg.bx, ui.*.lg.hh);
                     if (nb > gp.hist_boxes_max()) { lagged = false; } else { ui.*.lg.nb = nb; }
                 }
                 if (lagged) {
@@ -848,7 +849,7 @@ pub fn settle(ui: @borrows_mut *Ui) void {
             let verbose: bool = has_arg("verbose");
             let tp7: i64 = _zag_clock_monotonic_ms();
             if (png_now || !incr) {
-                found = found + aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), verbose, true, ui.*.theme < 0.5, ui.*.cres, !incr, null as *u8, false, 0, ui.*.lg.bx, ui.*.lg.hh);
+                found = found + aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), verbose, true, ui.*.theme, ui.*.cres, !incr, null as *u8, false, 0, ui.*.lg.bx, ui.*.lg.hh);
             }
             prof_add(ui, 4, tp7);
             let path: []u8 = "out/zk.png";
@@ -908,7 +909,7 @@ pub fn settle(ui: @borrows_mut *Ui) void {
 // One measuring pass over the flagged runs: paint, then count the pixels of
 // their cap bands (on the GPU when it can, else from a readback) and raise the
 // runs that fall short by a level. Returns how many it raised.
-fn measure_pass(ui: @borrows_mut *Ui, shade: bool, paint: bool) i32 {
+fn measure_pass(ui: @borrows_mut *Ui, shade: f64, paint: bool) i32 {
     let tpa: i64 = _zag_clock_monotonic_ms();
     if (paint) {
         hst.host_begin(&ui.*.hs, ui.*.theme);
@@ -951,38 +952,22 @@ fn measure_pass(ui: @borrows_mut *Ui, shade: bool, paint: bool) i32 {
 // settled levels.
 fn measure_dirty(ui: @borrows_mut *Ui) void {
     ui.*.io.dt = 0.0;   // a repaint must not step the springs again
-    let shade: bool = ui.*.theme < 0.5;
-    // Runs near a row shade depend on each other: if any run shows one, settle
-    // them all together (what the offline host does).
-    let full: bool = false;
-    if (leg.shaded(&ui.*.lg, &ui.*.st, &ui.*.rc, false) > 0) {
-        let _a: i32 = leg.mark_all(&ui.*.lg, &ui.*.st, &ui.*.rc);
-        full = true;
+    let shade: f64 = ui.*.theme;
+    // Runs are independent: a level changes only the run's own ink (and its
+    // glyph shadow, 2 pt at most), never the backdrop of its neighbours.
+    let pass: i32 = 0;
+    let more: i32 = 1;
+    // The first record already shows every run being measured at level 0
+    // unless some had a remembered level: then it must be painted again.
+    let again: bool = ui.*.lg.repaint > 0;
+    while (pass < 6 && more > 0) {
+        more = measure_pass(ui, shade, again || pass > 0);
+        pass = pass + 1;
     }
-    let round: i32 = 0;
-    while (round < 2) {
-        let pass: i32 = 0;
-        let more: i32 = 1;
-        // The first record already shows every run being measured at level 0
-        // unless some had a remembered level: then it must be painted again.
-        let again: bool = round > 0 || ui.*.lg.repaint > 0;
-        while (pass < 6 && more > 0) {
-            more = measure_pass(ui, shade, again || pass > 0);
-            pass = pass + 1;
-        }
-        // Out of passes with runs still short: the offline host's image is the
-        // one painted before the last raise.
-        if (more > 0) { leg.restore(&ui.*.lg, &ui.*.st, &ui.*.rc); }
-        if (ui.*.bench > 0) { ui.*.prof[5] = ui.*.prof[5] + (pass - 1) as i64; }
-        round = round + 1;
-        // A run that ended on a shade: its neighbours were settled without it.
-        if (!full && leg.shaded(&ui.*.lg, &ui.*.st, &ui.*.rc, true) > 0) {
-            let _b: i32 = leg.mark_all(&ui.*.lg, &ui.*.st, &ui.*.rc);
-            full = true;
-        } else {
-            round = 2;
-        }
-    }
+    // Out of passes with runs still short: the offline host's image is the
+    // one painted before the last raise.
+    if (more > 0) { leg.restore(&ui.*.lg, &ui.*.st, &ui.*.rc); }
+    if (ui.*.bench > 0) { ui.*.prof[5] = ui.*.prof[5] + (pass - 1) as i64; }
     leg.commit(&ui.*.lg, &ui.*.st, &ui.*.rc);
     hst.host_begin(&ui.*.hs, ui.*.theme);
     paint_all(ui);
@@ -3706,6 +3691,9 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     let lv: f64 = rec.lane(&ui.*.rc, i, 1);
     let col: m.V3 = th.legible_col(p, th.role_col(p, r), th.is_tone_role(r), lv);
     let al: f64 = th.legible_a(th.role_a(p, r), lv);
+    // Light ink at rest past full strength: its glyph shadow (zk/paint.zag ink_shadow).
+    let sh: f64 = 0.0;
+    if (p.tk < 0.5) { sh = th.shade_a(lv); }
     let mode: f64 = rec.lane(&ui.*.rc, i, 2);
     let ta: f64 = rec.lane(&ui.*.rc, i, 4);
     let nl: i32 = rec.lane(&ui.*.rc, i, 5) as i32;
@@ -3717,7 +3705,7 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
     // The common case: one line that fits.
     if (nl == 1 && full <= lw + 0.01 && !has_newline(s)) {
         let x: f64 = f.x + (f.w - full) * 0.5 * ta;
-        pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x, f.y, lh, s, col, al);
+        pt.text_run_s(&ui.*.hs.fb, &ui.*.ty, t, x, f.y, lh, s, col, al, sh);
         return;
     }
     let ell: f64 = th.width(&ui.*.ty, t, "...");
@@ -3740,11 +3728,11 @@ fn paint_text(ui: @borrows_mut *Ui, i: i32, p: zb.Pal) void {
             while (cut > start && s[cut - 1] == 32) { cut = cut - 1; }
             let cw: f64 = th.width(&ui.*.ty, t, s[start..cut]);
             let x: f64 = f.x + (f.w - cw - ell) * 0.5 * ta;
-            pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x, y, lh, s[start..cut], col, al);
-            pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x + cw, y, lh, "...", col, al);
+            pt.text_run_s(&ui.*.hs.fb, &ui.*.ty, t, x, y, lh, s[start..cut], col, al, sh);
+            pt.text_run_s(&ui.*.hs.fb, &ui.*.ty, t, x + cw, y, lh, "...", col, al, sh);
         } else {
             let x: f64 = f.x + (f.w - lwid) * 0.5 * ta;
-            pt.text_run(&ui.*.hs.fb, &ui.*.ty, t, x, y, lh, s[start..e], col, al);
+            pt.text_run_s(&ui.*.hs.fb, &ui.*.ty, t, x, y, lh, s[start..e], col, al, sh);
         }
         start = next_start(s, e);
         if (start <= 0 && e <= 0) { start = 1; }
@@ -3882,7 +3870,6 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         let title: []u8 = ui.*.rc.arena[rec.sbeg(&ui.*.rc, i)..rec.send(&ui.*.rc, i)];
         let kc: i64 = rec.lane(&ui.*.rc, i, 0) as i64;
         let blv: f64 = rec.lane(&ui.*.rc, i, 1);
-        if (p.lt < 0.5 && kc != 0 && kc != 4) { shade_band(ui, i, f.y, f.h, blv); }
         if (kc == 5) { lk.glass_capsule(&ui.*.hs.gpu, &ui.*.hs.fb, f.x, f.y, f.w, f.h, gp_.lt, hot, prs, mx, my); }
         pt.button_l(&ui.*.hs.fb, &ui.*.ty, p, f.x, f.y, f.w, f.h, title, kc, hot, prs, blv);
     } else if (k == rec.K_ICONBTN() && rec.lane(&ui.*.rc, i, 0) > 5.5) {
@@ -3985,39 +3972,6 @@ fn paint_node(ui: @borrows_mut *Ui, i: i32) void {
         let icol: m.V3 = th.role_col(p, rec.role(&ui.*.rc, i));
         img.paint(&ui.*.hs.fb, &ui.*.im, &ui.*.rc, i, f.x, f.y, f.w, f.h, icol, 1.0, p.ink);
     }
-    // A text child that still falls short at full ink gets its row shade
-    // here, under every sibling (zk/theme.zag shade_a), dark theme only.
-    if (t < 0.5 && k != rec.K_TEXT()) {
-        let nd: stk.Node = stk.node_at(&ui.*.st, i);
-        if (stk.is_container(nd)) {
-            let c: i32 = nd.first as i32;
-            while (c >= 0) {
-                let cn: stk.Node = stk.node_at(&ui.*.st, c);
-                if (rec.kind(&ui.*.rc, c) == rec.K_TEXT()) {
-                    let cf: stk.Frame = stk.frame(&ui.*.st, c);
-                    shade_band(ui, c, cf.y, cf.h, rec.lane(&ui.*.rc, c, 1));
-                }
-                c = cn.next as i32;
-            }
-        }
-    }
-}
-
-// The row shade for node `i` at legibility level `lv`: the band [y, y + h]
-// across its parent (the row or column it sits in), feathered wide.
-fn shade_band(ui: @borrows_mut *Ui, i: i32, y: f64, h: f64, lv: f64) void {
-    let a: f64 = th.shade_a(lv);
-    if (a <= 0.0) { return; }
-    let nd: stk.Node = stk.node_at(&ui.*.st, i);
-    let f: stk.Frame = stk.frame(&ui.*.st, i);
-    let x0: f64 = f.x;
-    let w: f64 = f.w;
-    if (nd.parent >= 0) {
-        let pf: stk.Frame = stk.frame(&ui.*.st, nd.parent as i32);
-        x0 = pf.x;
-        w = pf.w;
-    }
-    pt.row_shade(&ui.*.hs.fb, x0, y, w, h, a);
 }
 
 fn paint_field(ui: @borrows_mut *Ui, i: i32, p: zb.Pal, on_glass: bool) void {
