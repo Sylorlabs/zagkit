@@ -93,3 +93,61 @@ Files: `render/image.zag` (texture, resample, CPU draw, recorder), `render/image
   (3) Light render showed "Dark" selected: `n.appearance = zk.appearance(ui, n.appearance)` applies the theme and returns the selection that agrees with the host (`light`/`dark` override Light/Dark; Auto already follows). Replaces `zk.theme(ui, zk.appearance_at(...))` in zk_centre, zk_display, tests/w7_zk; cheatsheet updated. Audit 0 both themes; lint PASS.
 - 2026-12-06 live host hang fixed (verified): the `--exact` hang was the main thread stuck in `waitUntilCompleted` in the measure readback inside zk.settle (0% CPU after ~frame 48): a measuring frame rewrote shared GPU buffers while the previous present was still in flight. Fix: `present_idle` before any measuring frame; every GPU wait is `mtl.wait_bounded` (2 s poll, then the present is marked stalled and refuses frames); `--run-ms` is checked on the wall clock at the top of `live.frame`. Verified at 2x: `--exact` ran 111 frames with no hang, and `--run-ms` ended it; the default tour presents all 281 frames, 2 measures, 90 fps without snapshots (the bounded poll costs nothing measurable; each `--snap-frames` readback costs ~1 s, so timing runs must not snap). Parity vs zk_centre_replay is unchanged: 10/13 frames are bit-exact, and f158/f234 (mid-morph cached blend, max 11/7) and f280 (hover over a cache measured unhovered, max 27) still differ. Measuring morph frames, or re-measuring after movement, would fix those, but a measure costs ~0.35 s at 2x (up to six full paints, each with a full readback), so it would stall every morph and hover: reverted. NEXT: make measure cheap (read back only the text bands, or compute contrast on the GPU), then measure in motion. Build trap: in zsh an unquoted `$FW` is ONE argument (no word splitting), so the frameworks don't link (`unresolved ... _CGColorSpaceCreateDeviceRGB`); use the build script or `sh`. Build scripts now run one znc at a time at nice 19.
 - 2026-12-06 retired the hand-built stack: deleted demo/centre.zag, demo/app.zag, demo/live.zag, tools/build_host.sh, ui/kit.zag. Moved verbatim into the new zk/base.zag (imported as `zb`): `Pal`, `ta`, `ia`, `palette`, `palette_light`, `palette_mix`, `palette_mix_c`, `soft_shadow` (zk.zag, zk/look.zag, zk/paint.zag, zk/theme.zag use `zb.`). tests/w5_bake.zag now bakes art/wallpaper.zag `field` plus one zk window surface (zk/paint.zag `glass_surface`, traffic lights, a title) on the GPU and on the CPU (the Gpu handle switched to its CPU backend, the path zk takes with no device), with zk/host.zag's staging sizes; same checks (bakes >= 1, commands recorded, worst <= 0.02 against the GPU copy every frame starts from). Comments in art/, zk/, host/, render/metal/compose.metal (shader_src.zag regenerated with tools/embed_shader.py, comment-only diff) now point at the zk equivalents; docs/w6/TONIGHT.md Build is the zk commands. w4/w5/w6 docs keep the old names as history. Control Centre dark and light renders at 2x are byte-identical before and after (out/w8before, out/w8after).
+
+## interactive frame cost: cheap measure, per-run legibility memory (2026-12-06)
+
+Symptom: interactive zk apps felt "slow as hell". Cause, measured with the new `--bench` (every zk app; `tools/zkbench.sh` prints the table for centre, gallery p0-p4, examples p0-p9): the window host measured contrast with a whole-frame readback and a software-pow scan, and keyed its cache on every node's string lane, so any text change (a slider's "62%", typing, a counter) was a ~0.3 s measure frame; mid-morph and hover frames reused stale levels (live differed from offline at f158/f234/f280).
+
+Root causes (Control Centre, 2x, dark; light in brackets; ms per frame, before = HEAD de58f39 with timers only):
+1. `aud.contrast_t`: 126 [121] ms per call (3 calls / frame offline). `box_contrast_p` called `hst.lum_at` per pixel: three software `pow_d` (decode), a software `sqrt_d`, a malloc'd histogram; ~600k pixels.
+2. `hst.host_end` readback: 17.4 [16.3] ms per pass (resolve ~12 + encode kernel + 9.5 MB copy ~8).
+3. GPU resolve 12.0 [11.1] ms: the glass material kernel and the shadow kernel were dispatched as 1x1 threadgroups (one pixel per 32-wide SIMD group: 1/32 occupancy; their per-pixel bounds checks were already there). 8x8 groups: 7.0 ms, identical pixels.
+4. live `signature` (every node's kind + string lane): any text change re-measured the screen (up to 6 paints, each a readback + 126 ms scan).
+5. caches held two theme ends for one signature: morph frames blended them, hover frames used an unhovered measurement.
+
+What changed:
+- `zk/audit.zag`: `dec` as an exact 256-entry table (the same f64 values), the luminance bin read off a 65538-entry table in `Host` (`bint`, filled once; cells that straddle a bin edge fall back to `sqrt_d`, so bins are identical), a per-call colour -> bin memo, no per-pixel call; `eval_hist` split out. The final offline report reads the contrast the last pass measured (`cres`) instead of scanning the same pixels again (offline measure: 3 scans -> 2, then 2 -> 1). `contrast_t` has modes: 0 scan a readback, 1 gather the runs' boxes, 2 evaluate GPU histograms; and a mask (`only`) so a pass can measure just the flagged runs.
+- `render/metal/hist.metal` (own library; embedded in `shader_src.zag`), `gpu.zag` `fbg_hist`, `gpu_glass.zag` `load_hist_shader`: one threadgroup per text box encodes its pixels exactly as the encode kernel does (tone map, sRGB, the same dither), takes the decoded luminance and counts the same 512 bins, in the same command buffer as the resolve: no frame readback, no per-pixel host work. The host evaluates the percentiles. If the kernel is missing (or `--cpu-hist`), the readback scan is the reference and the fallback; the two agree on every run of every frame checked (below). The float luminance can differ from the host's double only for a pixel within ~1e-7 of a bin edge.
+- `render/gpu.zag`: glass material and shadow dispatches 8x8 (`(n + 7) / 8`, 8, 8); `fbg_record_only`, `set_skip` (bench).
+- `zk/legible.zag` (new), `zk.zag` settle: a per-run memory keyed twice. K1 = what the run is (structural slot, kind, rect, text, style, role, lanes, theme, scale), K2 = what is behind it (hash of every recorded command within 64 pt of the run, except glyph runs and content scrims: fills, glass, shadows, images in painter's order, so a hover highlight, a moving pane, a dragged fill, the morph all change K2 of the runs near them and no others). A frame in which no run changed: one record, no readback. Changed runs restart at level 0 and are measured exactly as the offline host does (one level per pass, 6 measurements, the frame is the image painted before a last raise). A shade (level > 2) darkens its neighbours, so when any run shows or ends on one the frame is settled all together from level 0. The first pass reuses the first record when nothing was painted above level 0.
+- `zk/live.zag`: signature / restore / save and the two theme-end caches are gone; `--exact` still measures everything. `zk.measure_pending` / `settle_measure` let the window wait for the previous present (present_idle) only when a frame has runs to measure.
+- Debug/bench keywords on every zk app (offline): `--bench` (41 frames, per-phase table), `--incr` (the window host's incremental measure, offline: must give the same PNG), `--bench-dirty`, `--cpu-hist`, `--lv-trace`. `tools/zkbench.sh` runs them.
+
+Control Centre (2x, ms per frame; the measure column is one pass of the window host's measure):
+
+| | before | after |
+|---|---|---|
+| declare / layout+audit | 0.07 / 0.17 | 0.12 / 0.12 |
+| interactive frame: record (CPU) + encode (CPU) | 3.1 + 0.9 | 3.1 + 0.8 (+0.8 K1/K2 on a live frame) |
+| interactive frame: GPU resolve, waited | 12.0 (light 11.1) | 7.0 (7.2) |
+| one measure pass: contrast scan | 126 (121) | GPU histograms: 0.1 + eval 0.4 |
+| one measure pass: resolve + readback | 17.4 (16.3) | 7.4 (resolve + histograms) |
+| measure frame, dark (2 passes) | ~290 (2 passes of record + readback + scan) | 22 |
+| measure frame, light (1 pass) | ~145 | 11.7 |
+| frame with a changed text, nothing else | measure frame (above) | the runs near it only: 1 pass |
+| frame with nothing changed | 0 | 0 (one record) |
+
+Other screens, dark, 2x (ms per frame; `tools/zkbench.sh` prints the full row). Interactive frame = GPU resolve, waited (CPU record + encode is 0.3-3.2 + 0.1-0.8 on every screen, unchanged). Measure frame = what a changed frame costs when every run must be measured: before the offline measure (record + readback + scans, final report scan included), after the window host's measure with its memory forgotten (first record + classify, repaints, GPU histograms, evaluation):
+
+| screen | interactive GPU before -> after | measure frame before -> after |
+|---|---|---|
+| centre | 12.0 -> 7.2 | 290 -> 22 (dark), 145 -> 12 (light) |
+| gallery p0 | 7.5 -> 6.1 | 143 -> 20 |
+| gallery p1 | 8.0 -> 3.9 | 254 -> 14 |
+| gallery p2 | 6.2 -> 3.7 | 52 -> 6 |
+| gallery p3 | 8.7 -> 6.0 | 141 -> 20 |
+| gallery p4 | 3.1 -> 1.8 | 61 -> 2.4 |
+| examples p0 / p1 / p2 / p3 | 2.0 -> 1.7 / 1.3 -> 1.3 / 3.7 -> 2.4 / 1.5 -> 1.2 | 92 -> 7 / 123 -> 5 / 238 -> 18 / 150 -> 16 |
+| examples p4 / p5 / p6 | 4.6 -> 2.4 / 1.6 -> 1.4 / 1.6 -> 1.4 | 41 -> 3.5 / 70 -> 4.3 / 374 -> 20 |
+| examples p7 / p8 / p9 | 4.3 -> 2.5 / 1.6 -> 1.5 / 4.6 -> 2.4 | 109 -> 7 / 91 -> 5 / 148 -> 31 |
+
+(The slow measure frames are the ones that need 3-6 passes: text that cannot reach its bar until a level-5 row shade; a still frame, or a hover that changes no run, costs none of this.)
+
+Parity (nothing in the pictures changed):
+- offline renders byte-identical before/after, with the same audit output: centre dark+light 2x; gallery p0-p4 x desktop/phone x dark/light; examples p0-p9 phone and p5 desktop x dark/light (42 renders for gallery/examples, all audit=0).
+- the window host's measure, run offline (`--incr`), against the full measure over the whole Control Centre tour: all 281 frames byte-identical, with the CPU scan and with the GPU histograms (the intermediate versions failed at f160/f237: a row shade's neighbours, and an image painted before the last raise; both fixed above).
+- live window (`zk_centre_live --script --scale 2 --snap-frames`) vs `zk_centre_replay`: f3 f30 f48 f80 f120 f152 f158 f170 f190 f228 f234 f250 f280 all max diff 0 (f158/f234 mid-morph and f280 hover were 11/7/27 before). The tour (every frame the pointer moves; the morph) presents 300 frames at 34 fps with 272 measuring frames (before: ~3 fps if it measured, or stale levels).
+
+Left: GPU resolve is the floor (7 ms at 2x on the Control Centre, 4.7 of it the glass blur and material kernels); a measure frame cannot go under ~8-12 ms without a partial resolve (clip the blur and material dispatches to the dirty bands). Interactive frames CPU 4 ms, GPU 7 ms pipelined: ~140 fps at 2x on the Control Centre, more on the lighter screens.
+
+Gates after this change: run_lint PASS (6 fixtures), run_w2 PASS, run_w4_gpu PASS, run_w3_glass PASS, kit/tests/run.sh PASS.

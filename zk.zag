@@ -45,6 +45,7 @@
 @import("ui/icons.zag") as icons
 @import("ui/anim.zag") as anim
 @import("render/hdr.zag") as hdr
+@import("render/gpu.zag") as gp
 @import("zk/state.zag") as state
 @import("zk/rec.zag") as rec
 @import("zk/theme.zag") as th
@@ -53,6 +54,7 @@
 @import("zk/glyph.zag") as gl
 @import("zk/host.zag") as hst
 @import("zk/audit.zag") as aud
+@import("zk/legible.zag") as leg
 @import("zk/image.zag") as img
 
 // ══ tokens ═══════════════════════════════════════════════════════════════
@@ -397,6 +399,15 @@ pub struct Ui {
     frames_want: i32,
     frames_done: i32,
     out_arg: i32,      // argv index of the output path (0 = default)
+    bench: i32,        // --bench: frames to time (0 = off)
+    bench_dirty: i32,  // --bench-dirty: forget the remembered levels every frame
+    cpu_hist: i32,     // --cpu-hist: scan a readback instead of counting on the GPU
+    trace_lv: i32,     // --lv-trace: print the legibility levels each frame
+    pending: i32,      // settle flagged runs to measure (window host: settle_measure)
+    lg: leg.Legible,   // the window host's per-run legibility memory
+    cres: @owned(_zag_free) *f64,   // each run's measured contrast, by node (one settle)
+    prof: @owned(_zag_free) *i64,   // phase accumulators (ms), PROF_N slots
+    t_decl: i64,       // wall clock when the declaration began
     extra_close: i32,
     unclosed: i32,
     anim_ord: i64,
@@ -472,12 +483,74 @@ fn make(dev: i32, live: i32, w: f64, h: f64, cap_w: f64, cap_h: f64, scale: f64,
         .device = dev, .scale = sc, .w_pt = w, .h_pt = h,
         .theme = theme0(forced), .forced = forced, .glass_open = 0, .key = 0, .keyed = 0, .top_kids = 0,
         .started = 0, .settled = 0, .frames_want = 1, .frames_done = 0, .out_arg = out_arg,
+        .bench = 0, .bench_dirty = 0, .cpu_hist = 0, .trace_lv = 0, .pending = 0, .lg = leg.legible_new(NODE_CAP()), .cres = _zag_malloc(NODE_CAP() * 8) as *f64, .prof = _zag_malloc(PROF_N() * 8) as *i64, .t_decl = 0,
         .extra_close = 0, .unclosed = 0, .anim_ord = 0, .nprinted = 0, .problems = 0,
         .ptr_x = 0.0 - 1000.0, .ptr_y = 0.0 - 1000.0, .ptr_down = 0, .page = 0, .focus = 0 - 1,
         .n_in_p = 0, .n_in = 0, .n_key_p = 0, .n_key = 0,
         .wheel_px = 0.0, .wheel_py = 0.0, .wheel_x = 0.0, .wheel_y = 0.0, .time = 0.0,
         .tabbar = 0 - 1, .tab_h = 0.0, .dock = 0 - 1,
     };
+}
+
+fn PROF_N() i32 { return 80; }
+
+fn prof_add(ui: @borrows_mut *Ui, k: i32, t0: i64) void {
+    if (ui.*.bench > 0) { ui.*.prof[k] = ui.*.prof[k] + (_zag_clock_monotonic_ms() - t0); }
+}
+
+fn prof_i(v: i64) void {
+    let t: []u8 = _zag_i64_to_str(v);
+    _zag_print(t);
+    _zag_str_free(t);
+}
+
+fn prof_line(name: @borrows []u8, ms: i64, n: i64) void {
+    let c: i64 = (ms * 100) / n;
+    _zag_print("bench  ");
+    _zag_print(name);
+    _zag_print(" ");
+    prof_i(c / 100);
+    _zag_print(".");
+    if (c - (c / 100) * 100 < 10) { _zag_print("0"); }
+    prof_i(c - (c / 100) * 100);
+    _zag_println(" ms/frame");
+}
+
+fn prof_report(ui: @borrows_mut *Ui) void {
+    let n: i64 = (ui.*.frames_want - 1) as i64;
+    _zag_print("bench frames="); prof_i(n);
+    _zag_print(" nodes="); prof_i(stk.count(&ui.*.st) as i64);
+    _zag_print(" repaint_passes/frame*100="); prof_i((ui.*.prof[5] * 100) / n);
+    _zag_println("");
+    prof_line("declare              ", ui.*.prof[0], n);
+    prof_line("layout+audit         ", ui.*.prof[1], n);
+    prof_line("measure: record      ", ui.*.prof[2], n);
+    prof_line("measure: resolve+rb  ", ui.*.prof[3], n);
+    prof_line("measure: contrast    ", ui.*.prof[4], n);
+    prof_line("incr: record#1+classify", ui.*.prof[19], n);
+    _zag_print("bench  measure passes on GPU histograms: "); prof_i(ui.*.prof[70]); _zag_print(", on readback: "); prof_i(ui.*.prof[71]); _zag_println("");
+    prof_line("interactive: record  ", ui.*.prof[7], n);
+    prof_line("interactive: encode  ", ui.*.prof[9], n);
+    prof_line("interactive: resolve ", ui.*.prof[8], n);
+    prof_line("  encode kernel+copy ", ui.*.prof[15], n);
+    prof_line("  resolve w/o glass  ", ui.*.prof[10], n);
+    prof_line("  resolve w/o shadow ", ui.*.prof[11], n);
+    prof_line("  resolve w/o glyphs ", ui.*.prof[12], n);
+    prof_line("  resolve w/o fills  ", ui.*.prof[13], n);
+    prof_line("  resolve bg copy    ", ui.*.prof[14], n);
+    prof_line("  w/o glass blur     ", ui.*.prof[16], n);
+    prof_line("  w/o glass material ", ui.*.prof[17], n);
+    prof_line("  w/o blur+material  ", ui.*.prof[18], n);
+    _zag_print("bench cmds="); prof_i(hst.cmd_count(&ui.*.hs) as i64); _zag_println("");
+    prof_line("  traverse (paint)   ", ui.*.prof[68], n);
+    prof_line("  mark_occluded      ", ui.*.prof[69], n);
+    let kk: i32 = 0;
+    while (kk < 48) {
+        if (ui.*.prof[20 + kk] > 0) {
+            _zag_print("bench   paint kind "); prof_i(kk as i64); _zag_print(" total ms over frames "); prof_i(ui.*.prof[20 + kk]); _zag_println("");
+        }
+        kk = kk + 1;
+    }
 }
 
 fn theme0(forced: i32) f64 {
@@ -494,17 +567,33 @@ fn arg_is(i: i32, s: @borrows []u8) bool {
 // [phone|tablet|desktop] [p0-p9]` writes one PNG of the first frame (springs
 // settled) and prints the audit. Arguments after the path are keywords, in any
 // order; a device keyword overrides the app's Device (galleries).
+// Debug keywords (any zk app): `--bench` times 40 frames of the first screen by
+// phase (tools/zkbench.sh); `--incr` runs the window host's incremental
+// legibility measure (zk/legible.zag) offline, which must give the same PNG;
+// `--bench-dirty` (with --incr) forgets what it remembered every frame;
+// `--cpu-hist` scans a readback instead of counting on the GPU; `--lv-trace`
+// prints each frame's legibility levels.
 pub fn ui_new(d: Device) Ui {
     let forced: i32 = 0 - 1;
     let out_arg: i32 = 0;
     let scale: f64 = 2.0;
     let dev: i32 = device_code(d);
     let page: i32 = 0;
+    let bench: i32 = 0;
+    let incr_mode: i32 = 0;
+    let trace_lv: i32 = 0;
+    let cpu_hist: i32 = 0;
+    let bench_dirty: i32 = 0;
     if (_zag_argc() > 1) { out_arg = 1; }
     let a: i32 = 2;
     while (a < _zag_argc()) {
         if (arg_is(a, "light")) { forced = 1; }
         if (arg_is(a, "dark")) { forced = 0; }
+        if (arg_is(a, "--bench")) { bench = 41; }
+        if (arg_is(a, "--incr")) { incr_mode = 1; }
+        if (arg_is(a, "--lv-trace")) { trace_lv = 1; }
+        if (arg_is(a, "--cpu-hist")) { cpu_hist = 1; }
+        if (arg_is(a, "--bench-dirty")) { bench_dirty = 1; }
         if (arg_is(a, "phone")) { dev = 2; }
         if (arg_is(a, "tablet")) { dev = 1; }
         if (arg_is(a, "desktop")) { dev = 0; }
@@ -515,6 +604,13 @@ pub fn ui_new(d: Device) Ui {
     }
     let u: Ui = make(dev, 1, canvas_w(dev), canvas_h(dev), canvas_w(dev), canvas_h(dev), scale, forced, out_arg);
     u.page = page;
+    if (incr_mode == 1) { u.hs.measure = 2; }
+    u.trace_lv = trace_lv;
+    u.cpu_hist = cpu_hist;
+    u.bench_dirty = bench_dirty;
+    if (bench > 0) { u.bench = bench; u.frames_want = bench; }
+    let z: i32 = 0;
+    while (z < PROF_N()) { u.prof[z] = 0; z = z + 1; }
     let _ok: i32 = hst.host_upload(&u.hs, &u.ty);
     return u;
 }
@@ -543,6 +639,9 @@ pub fn ui_free(ui: @consumes *Ui) void {
     _zag_free(ui.*.fmeta as *i8);
     _zag_free(ui.*.inb as *i8);
     _zag_free(ui.*.keys as *i8);
+    _zag_free(ui.*.prof as *i8);
+    _zag_free(ui.*.cres as *i8);
+    leg.legible_free(&ui.*.lg);
     stk.stack_free(&ui.*.st);
     rec.recs_free(&ui.*.rc);
     state.state_free(&ui.*.io);
@@ -614,10 +713,18 @@ pub fn frame(ui: @borrows_mut *Ui) bool {
     if (ui.*.started != 0) {
         settle(ui);
         ui.*.frames_done = ui.*.frames_done + 1;
-        if (ui.*.hs.live == 1 && ui.*.frames_done >= ui.*.frames_want) { return false; }
+        if (ui.*.bench > 0 && ui.*.frames_done == 1) {
+            let z: i32 = 0;
+            while (z < PROF_N()) { ui.*.prof[z] = 0; z = z + 1; }
+        }
+        if (ui.*.hs.live == 1 && ui.*.frames_done >= ui.*.frames_want) {
+            if (ui.*.bench > 0) { prof_report(ui); }
+            return false;
+        }
     }
     begin_frame(ui);
     ui.*.started = 1;
+    ui.*.t_decl = _zag_clock_monotonic_ms();
     return true;
 }
 
@@ -629,6 +736,8 @@ pub fn frame(ui: @borrows_mut *Ui) bool {
 pub fn settle(ui: @borrows_mut *Ui) void {
     if (ui.*.settled != 0) { return; }
     ui.*.settled = 1;
+    let tp0: i64 = _zag_clock_monotonic_ms();
+    if (ui.*.bench > 0) { ui.*.prof[0] = ui.*.prof[0] + (tp0 - ui.*.t_decl); }
     let open: i32 = stk.depth(&ui.*.st);
     ui.*.unclosed = open;
     let innermost: i32 = stk.open_id(&ui.*.st);
@@ -647,44 +756,222 @@ pub fn settle(ui: @borrows_mut *Ui) void {
     let found: i32 = aud.structural(&ui.*.st, &ui.*.rc, &ui.*.ty, ui.*.scale, mt,
                                     ui.*.unclosed, innermost, ui.*.extra_close,
                                     ui.*.printed, &ui.*.nprinted, SEEN_CAP());
+    prof_add(ui, 1, tp0);
     if (ui.*.hs.live != 0) {
         let window: bool = ui.*.hs.live == 2;
         let measure: bool = ui.*.hs.measure != 0;
-        if (!window || measure) {
+        // hs.measure 2: measure only the runs whose look or backdrop changed.
+        // (Offline, `--incr` runs the same flow, to test it against the full measure.)
+        let incr: bool = ui.*.hs.measure == 2;
+        if (!incr && (!window || measure)) {
+            let tp1: i64 = _zag_clock_monotonic_ms();
             hst.host_begin(&ui.*.hs, ui.*.theme);
             paint_all(ui);
+            prof_add(ui, 2, tp1);
+            let tp2: i64 = _zag_clock_monotonic_ms();
             let _g: i32 = hst.host_end(&ui.*.hs);
+            prof_add(ui, 3, tp2);
             // Legibility without tint or halos: measure every run on the
             // composited frame; where one falls short, raise its legibility
             // level (ink first: tier, then full strength; a wide row shade
             // last, dark only) and repaint (zk/theme.zag legible_col).
             let pass: i32 = 0;
             let shade: bool = ui.*.theme < 0.5;
-            while (pass < 5 && aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade) > 0) {
+            let tp3: i64 = _zag_clock_monotonic_ms();
+            let more: i32 = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade, ui.*.cres, false, null as *u8, false, 0, ui.*.lg.bx, ui.*.lg.hh);
+            prof_add(ui, 4, tp3);
+            while (pass < 5 && more > 0) {
                 ui.*.io.dt = 0.0;   // a repaint must not step the springs again
+                let tp4: i64 = _zag_clock_monotonic_ms();
                 hst.host_begin(&ui.*.hs, ui.*.theme);
                 paint_all(ui);
+                prof_add(ui, 2, tp4);
+                let tp5: i64 = _zag_clock_monotonic_ms();
                 let _g2: i32 = hst.host_end(&ui.*.hs);
+                prof_add(ui, 3, tp5);
                 pass = pass + 1;
+                let tp6: i64 = _zag_clock_monotonic_ms();
+                more = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade, ui.*.cres, false, null as *u8, false, 0, ui.*.lg.bx, ui.*.lg.hh);
+                prof_add(ui, 4, tp6);
+            }
+            if (ui.*.bench > 0) { ui.*.prof[5] = ui.*.prof[5] + pass as i64; }
+        }
+        if (incr) {
+            let tpi: i64 = _zag_clock_monotonic_ms();
+            if (ui.*.bench_dirty != 0) { leg.clear(&ui.*.lg); }
+            leg.prime(&ui.*.lg, &ui.*.st, &ui.*.rc, ui.*.theme, ui.*.scale);
+            hst.host_begin(&ui.*.hs, ui.*.theme);
+            paint_all(ui);
+            let nd: i32 = leg.classify(&ui.*.lg, &ui.*.st, &ui.*.rc, &ui.*.hs.fb, ui.*.scale);
+            prof_add(ui, 19, tpi);
+            if (nd > 0) {
+                // A window host lets the previous frame retire first
+                // (settle_measure); offline there is none.
+                if (window) { ui.*.pending = 1; } else { measure_dirty(ui); }
             }
         }
         if (window) {
-            // Record the final frame; the window host resolves and presents it.
-            if (measure) { ui.*.io.dt = 0.0; }
-            hst.host_begin(&ui.*.hs, ui.*.theme);
-            paint_all(ui);
+            if (!incr) {
+                // Record the final frame; the window host resolves and presents it.
+                if (measure) { ui.*.io.dt = 0.0; }
+                hst.host_begin(&ui.*.hs, ui.*.theme);
+                paint_all(ui);
+            }
         } else {
+            // (A benchmark of the incremental flow times it without the PNG.)
+            let png_now: bool = ui.*.bench == 0 || ui.*.frames_done + 1 >= ui.*.frames_want;
+            if (incr && png_now) { let _ge: i32 = hst.host_end(&ui.*.hs); }
             let verbose: bool = has_arg("verbose");
-            found = found + aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), verbose, true, ui.*.theme < 0.5);
+            let tp7: i64 = _zag_clock_monotonic_ms();
+            if (png_now || !incr) {
+                found = found + aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), verbose, true, ui.*.theme < 0.5, ui.*.cres, !incr, null as *u8, false, 0, ui.*.lg.bx, ui.*.lg.hh);
+            }
+            prof_add(ui, 4, tp7);
             let path: []u8 = "out/zk.png";
             if (ui.*.out_arg > 0) { path = _zag_arg(ui.*.out_arg); }
-            if (hst.host_write(&ui.*.hs, path) != 0) {
-                _zag_println("zk: PNG write failed (bad path, or no space)");
+            let last: bool = ui.*.bench == 0 || ui.*.frames_done + 1 >= ui.*.frames_want;
+            if (last) {
+                let tp8: i64 = _zag_clock_monotonic_ms();
+                if (hst.host_write(&ui.*.hs, path) != 0) {
+                    _zag_println("zk: PNG write failed (bad path, or no space)");
+                }
+                prof_add(ui, 6, tp8);
+                aud.summary(found, ui.*.hs.on_gpu, ui.*.hs.cpu_frames, path);
             }
-            aud.summary(found, ui.*.hs.on_gpu, ui.*.hs.cpu_frames, path);
+            if (ui.*.bench > 0) {
+                // An interactive frame: record, then resolve (no readback).
+                let tp9: i64 = _zag_clock_monotonic_ms();
+                hst.host_begin(&ui.*.hs, ui.*.theme);
+                paint_all(ui);
+                prof_add(ui, 7, tp9);
+                if (ui.*.hs.on_gpu == 1) {
+                    hdr.fb_set_record(&ui.*.hs.fb, 0);
+                    let tpb: i64 = _zag_clock_monotonic_ms();
+                    let _q: i32 = gp.fbg_record_only(&ui.*.hs.gpu, &ui.*.hs.fb);
+                    prof_add(ui, 9, tpb);
+                    let tpa: i64 = _zag_clock_monotonic_ms();
+                    let _r: i32 = gp.fbg_resolve(&ui.*.hs.gpu, &ui.*.hs.fb);
+                    prof_add(ui, 8, tpa);
+                    let tpe: i64 = _zag_clock_monotonic_ms();
+                    let _en: i32 = gp.fbg_encode(&ui.*.hs.gpu, ui.*.hs.buf);
+                    prof_add(ui, 15, tpe);
+                    let sk: i32 = 1;
+                    while (sk <= 48) {
+                        gp.set_skip(&ui.*.hs.gpu, sk);
+                        let tpk: i64 = _zag_clock_monotonic_ms();
+                        let _rk: i32 = gp.fbg_resolve(&ui.*.hs.gpu, &ui.*.hs.fb);
+                        let slot: i32 = 9;
+                        if (sk == 1) { slot = 10; }
+                        if (sk == 2) { slot = 11; }
+                        if (sk == 4) { slot = 12; }
+                        if (sk == 8) { slot = 13; }
+                        if (sk == 15) { slot = 14; }
+                        if (sk == 16) { slot = 16; }
+                        if (sk == 32) { slot = 17; }
+                        if (sk == 48) { slot = 18; }
+                        if (slot != 9) { prof_add(ui, slot, tpk); }
+                        if (sk < 8) { sk = sk * 2; } else if (sk == 8) { sk = 15; } else if (sk == 15) { sk = 16; } else if (sk == 16) { sk = 32; } else if (sk == 32) { sk = 48; } else { sk = 64; }
+                    }
+                    gp.set_skip(&ui.*.hs.gpu, 0);
+                }
+            }
         }
     }
+    if (ui.*.hs.live == 1 && ui.*.hs.measure != 0 && ui.*.trace_lv != 0) { leg.trace(&ui.*.lg, &ui.*.st, &ui.*.rc, ui.*.frames_done); }
     ui.*.problems = found;
+}
+
+// One measuring pass over the flagged runs: paint, then count the pixels of
+// their cap bands (on the GPU when it can, else from a readback) and raise the
+// runs that fall short by a level. Returns how many it raised.
+fn measure_pass(ui: @borrows_mut *Ui, shade: bool, paint: bool) i32 {
+    let tpa: i64 = _zag_clock_monotonic_ms();
+    if (paint) {
+        hst.host_begin(&ui.*.hs, ui.*.theme);
+        paint_all(ui);
+    }
+    prof_add(ui, 2, tpa);
+    let tpb: i64 = _zag_clock_monotonic_ms();
+    leg.snapshot(&ui.*.lg, &ui.*.st, &ui.*.rc);
+    let more: i32 = 0;
+    let done: bool = false;
+    if (ui.*.hs.on_gpu == 1 && ui.*.cpu_hist == 0 && gp.hist_ready(&ui.*.hs.gpu)) {
+        let nb: i32 = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade, ui.*.cres, false, ui.*.lg.flag, true, 1, ui.*.lg.bx, ui.*.lg.hh);
+        if (nb > 0 && nb <= gp.hist_boxes_max()) {
+            hdr.fb_set_record(&ui.*.hs.fb, 0);
+            if (gp.fbg_hist(&ui.*.hs.gpu, &ui.*.hs.fb, ui.*.lg.bx, nb, ui.*.lg.hh) == 1) {
+                prof_add(ui, 3, tpb);
+                if (ui.*.bench > 0) { ui.*.prof[70] = ui.*.prof[70] + 1; }
+                let tpc: i64 = _zag_clock_monotonic_ms();
+                more = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade, ui.*.cres, false, ui.*.lg.flag, true, 2, ui.*.lg.bx, ui.*.lg.hh);
+                prof_add(ui, 4, tpc);
+                done = true;
+            }
+        } else if (nb == 0) {
+            done = true;
+        }
+    }
+    if (!done) {
+        if (ui.*.bench > 0) { ui.*.prof[71] = ui.*.prof[71] + 1; }
+        let _g: i32 = hst.host_end(&ui.*.hs);
+        prof_add(ui, 3, tpb);
+        let tpd: i64 = _zag_clock_monotonic_ms();
+        more = aud.contrast_t(&ui.*.st, &ui.*.rc, &ui.*.hs, ui.*.printed, &ui.*.nprinted, SEEN_CAP(), false, false, shade, ui.*.cres, false, ui.*.lg.flag, true, 0, ui.*.lg.bx, ui.*.lg.hh);
+        prof_add(ui, 4, tpd);
+    }
+    return more;
+}
+
+// The runs `classify` flagged start again at level 0 and are measured the way
+// the offline host does (one level per pass), then the frame is recorded at the
+// settled levels.
+fn measure_dirty(ui: @borrows_mut *Ui) void {
+    ui.*.io.dt = 0.0;   // a repaint must not step the springs again
+    let shade: bool = ui.*.theme < 0.5;
+    // Runs near a row shade depend on each other: if any run shows one, settle
+    // them all together (what the offline host does).
+    let full: bool = false;
+    if (leg.shaded(&ui.*.lg, &ui.*.st, &ui.*.rc, false) > 0) {
+        let _a: i32 = leg.mark_all(&ui.*.lg, &ui.*.st, &ui.*.rc);
+        full = true;
+    }
+    let round: i32 = 0;
+    while (round < 2) {
+        let pass: i32 = 0;
+        let more: i32 = 1;
+        // The first record already shows every run being measured at level 0
+        // unless some had a remembered level: then it must be painted again.
+        let again: bool = round > 0 || ui.*.lg.repaint > 0;
+        while (pass < 6 && more > 0) {
+            more = measure_pass(ui, shade, again || pass > 0);
+            pass = pass + 1;
+        }
+        // Out of passes with runs still short: the offline host's image is the
+        // one painted before the last raise.
+        if (more > 0) { leg.restore(&ui.*.lg, &ui.*.st, &ui.*.rc); }
+        if (ui.*.bench > 0) { ui.*.prof[5] = ui.*.prof[5] + (pass - 1) as i64; }
+        round = round + 1;
+        // A run that ended on a shade: its neighbours were settled without it.
+        if (!full && leg.shaded(&ui.*.lg, &ui.*.st, &ui.*.rc, true) > 0) {
+            let _b: i32 = leg.mark_all(&ui.*.lg, &ui.*.st, &ui.*.rc);
+            full = true;
+        } else {
+            round = 2;
+        }
+    }
+    leg.commit(&ui.*.lg, &ui.*.st, &ui.*.rc);
+    hst.host_begin(&ui.*.hs, ui.*.theme);
+    paint_all(ui);
+}
+
+// Window host: 1 when settle left runs to measure (call `settle_measure` once
+// the previous frame has retired: it rewrites the GPU buffers it reads).
+pub fn measure_pending(ui: @borrows *Ui) bool { return ui.*.pending != 0; }
+
+pub fn settle_measure(ui: @borrows_mut *Ui) void {
+    if (ui.*.pending == 0) { return; }
+    ui.*.pending = 0;
+    measure_dirty(ui);
 }
 
 fn has_arg(s: @borrows []u8) bool {
@@ -698,6 +985,11 @@ fn has_arg(s: @borrows []u8) bool {
 
 // Problems the audit found in the last settled frame (0 = clean).
 pub fn audit_count(ui: @borrows *Ui) i32 { return ui.*.problems; }
+
+// Window host: frames in which some run was measured, and runs measured in
+// the last frame (zk/legible.zag).
+pub fn measured_frames(ui: @borrows *Ui) i32 { return ui.*.lg.frames; }
+pub fn measured_runs(ui: @borrows *Ui) i32 { return ui.*.lg.dirty; }
 
 // The pointer the next frame sees (tests and hosts).
 pub fn test_pointer(ui: @borrows_mut *Ui, x: f64, y: f64, down: bool) void {
@@ -3160,7 +3452,9 @@ fn walk(ui: @borrows_mut *Ui, lo: i32, hi: i32, skip_overlays: bool, visit: i32)
             rec.clear_flag(&ui.*.rc, i, rec.F_CULLED());
             if (within(cur, f)) { rec.clear_flag(&ui.*.rc, i, rec.F_PARTIAL()); }
             else { rec.add_flag(&ui.*.rc, i, rec.F_PARTIAL()); }
+            let tk0: i64 = _zag_clock_monotonic_ms();
             paint_node(ui, i);
+            if (ui.*.bench > 0 && k >= 0 && k < 48) { ui.*.prof[20 + (k as i32)] = ui.*.prof[20 + (k as i32)] + (_zag_clock_monotonic_ms() - tk0); }
         } else {
             register_node(ui, i, cur);
         }
@@ -3239,10 +3533,14 @@ fn register_node(ui: @borrows_mut *Ui, i: i32, c: Clip) void {
 // ══ drawing ══════════════════════════════════════════════════════════════
 
 fn paint_all(ui: @borrows_mut *Ui) void {
+    let tq0: i64 = _zag_clock_monotonic_ms();
     hdr.fb_unclip(&ui.*.hs.fb);
     traverse(ui, 1);
     hdr.fb_unclip(&ui.*.hs.fb);
+    prof_add(ui, 68, tq0);
+    let tq1: i64 = _zag_clock_monotonic_ms();
     mark_occluded(ui);
+    prof_add(ui, 69, tq1);
 }
 
 // Text under an overlay (a tab bar, a sheet's dimmed content, a menu) is not

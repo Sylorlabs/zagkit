@@ -382,7 +382,8 @@ pub fn structural(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, ty: @borrows 
 // the median of the pixels on the far side of the midpoint between the ink
 // and the opposite extreme, so bold labels (ink over half the box) measure
 // the same as thin ones.
-fn box_contrast_p(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale: f64, pol: i32) f64 {
+fn box_contrast_p(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale: f64, pol: i32,
+                  lut: @borrows *f64, cache: @borrows_mut *i64, bint: @borrows *i64) f64 {
     let x0: i32 = (x * scale) as i32;
     let y0: i32 = (y * scale) as i32;
     let x1: i32 = ((x + w) * scale) as i32;
@@ -392,21 +393,58 @@ fn box_contrast_p(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale:
     let b: i32 = 0;
     while (b < bins) { hist[b] = 0; b = b + 1; }
     let total: i64 = 0;
+    let pw: i32 = hs.*.pw;
+    let ph: i32 = hs.*.ph;
     let py: i32 = y0;
     while (py < y1) {
         let px: i32 = x0;
+        let row: bool = py >= 0 && py < ph;
         while (px < x1) {
-            let l: f64 = hst.lum_at(hs, px, py);
-            let bi: i32 = (m.sqrt_d(m.saturate(l)) * ((bins - 1) as f64) + 0.5) as i32;
+            let bi: i32 = 0;   // outside the frame: luminance 0 (hst.lum_at)
+            if (row && px >= 0 && px < pw) {
+                let o: i32 = (py * pw + px) * 3;
+                let r: i64 = hs.*.buf[o] as i64;
+                let g: i64 = hs.*.buf[o + 1] as i64;
+                let bl: i64 = hs.*.buf[o + 2] as i64;
+                // Neighbouring pixels of a backdrop repeat: memoise the bin
+                // per exact colour (the bin is a pure function of the bytes).
+                let key: i64 = (r << 16) | (g << 8) | bl;
+                let sl: i32 = (((r * 31 + g * 97 + bl * 13) & 4095) as i32) * 2;
+                if (cache[sl] == key) {
+                    bi = cache[sl + 1] as i32;
+                } else {
+                    let l: f64 = 0.2126 * lut[r as i32] + 0.7152 * lut[g as i32] + 0.0722 * lut[bl as i32];
+                    let sl2: f64 = m.saturate(l);
+                    // The bin is floor(sqrt(l) * 511 + 0.5): read it off the
+                    // table (host_new) unless the cell straddles a bin edge.
+                    let ci: i32 = (sl2 * 65536.0) as i32;
+                    bi = bint[ci] as i32;
+                    if (bi != (bint[ci + 1] as i32)) {
+                        bi = (m.sqrt_d(sl2) * ((bins - 1) as f64) + 0.5) as i32;
+                    }
+                    cache[sl] = key;
+                    cache[sl + 1] = bi as i64;
+                }
+            }
             hist[bi] = hist[bi] + 1;
             total = total + 1;
             px = px + 1;
         }
         py = py + 1;
     }
-    let lo: f64 = pct(hist, bins, total, 0.015);
-    let md: f64 = pct(hist, bins, total, 0.50);
-    let hi: f64 = pct(hist, bins, total, 0.985);
+    let c: f64 = eval_hist(hist, 0, total, pol);
+    _zag_free(hist as *i8);
+    return c;
+}
+
+// The contrast of the ink against its backdrop, from the 512-bin luminance
+// histogram at hist[off ..] of `total` pixels (the percentiles; see
+// box_contrast_p).
+fn eval_hist(hist: @borrows *i64, off: i32, total: i64, pol: i32) f64 {
+    let bins: i32 = 512;
+    let lo: f64 = pct(hist, off, bins, total, 0.015);
+    let md: f64 = pct(hist, off, bins, total, 0.50);
+    let hi: f64 = pct(hist, off, bins, total, 0.985);
     let light: bool = hi - md >= md - lo;
     if (pol > 0) { light = true; }
     if (pol < 0) { light = false; }
@@ -414,15 +452,14 @@ fn box_contrast_p(hs: @borrows *hst.Host, x: f64, y: f64, w: f64, h: f64, scale:
     let mid: f64 = (m.sqrt_d(lo) + m.sqrt_d(hi)) * 0.5;
     let mb: i32 = (mid * ((bins - 1) as f64)) as i32;
     let bg: f64 = md;
-    if (pol != 0) { bg = side_median(hist, bins, mb, light); }
-    _zag_free(hist as *i8);
+    if (pol != 0) { bg = side_median(hist, off, bins, mb, light); }
     if (total == 0) { return 21.0; }
     if (light) { return (hi + 0.05) / (bg + 0.05); }
     return (bg + 0.05) / (lo + 0.05);
 }
 
 // The median luminance of the bins below `mb` (`below`) or above it.
-fn side_median(hist: @borrows *i64, bins: i32, mb: i32, below: bool) f64 {
+fn side_median(hist: @borrows *i64, off: i32, bins: i32, mb: i32, below: bool) f64 {
     let a: i32 = 0;
     let e: i32 = mb;
     if (!below) {
@@ -431,12 +468,12 @@ fn side_median(hist: @borrows *i64, bins: i32, mb: i32, below: bool) f64 {
     }
     let n: i64 = 0;
     let i: i32 = a;
-    while (i <= e) { n = n + hist[i]; i = i + 1; }
+    while (i <= e) { n = n + hist[off + i]; i = i + 1; }
     if (n == 0) { return 0.0; }
     let acc: i64 = 0;
     i = a;
     while (i <= e) {
-        acc = acc + hist[i];
+        acc = acc + hist[off + i];
         if (acc * 2 > n) {
             let s: f64 = (i as f64) / ((bins - 1) as f64);
             return s * s;
@@ -446,12 +483,12 @@ fn side_median(hist: @borrows *i64, bins: i32, mb: i32, below: bool) f64 {
     return 0.0;
 }
 
-fn pct(hist: @borrows *i64, bins: i32, total: i64, q: f64) f64 {
+fn pct(hist: @borrows *i64, off: i32, bins: i32, total: i64, q: f64) f64 {
     let want: i64 = ((total as f64) * q) as i64;
     let acc: i64 = 0;
     let i: i32 = 0;
     while (i < bins) {
-        acc = acc + hist[i];
+        acc = acc + hist[off + i];
         if (acc > want) {
             let s: f64 = (i as f64) / ((bins - 1) as f64);
             return s * s;
@@ -466,24 +503,38 @@ fn pct(hist: @borrows *i64, bins: i32, total: i64, q: f64) f64 {
 // content-scrim strength it needs (lane 1) for the host to repaint: the scrim
 // appears only where the backdrop under a run demands it, sized to its cap
 // band, and grows on each pass that still fails.
-pub fn contrast(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borrows *hst.Host,
-                printed: @borrows_mut *i64, np: @borrows_mut *i32, cap: i32, verbose: bool,
-                report: bool) i32 {
-    return contrast_t(st, rc, hs, printed, np, cap, verbose, report, true);
-}
-
-// As contrast; `shade` is true in a dark theme (light ink). A light theme
+// `shade` is true in a dark theme (light ink). A light theme
 // never adds a scrim, which darkens and would only lower dark ink's contrast.
 pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borrows *hst.Host,
                   printed: @borrows_mut *i64, np: @borrows_mut *i32, cap: i32, verbose: bool,
-                  report: bool, shade: bool) i32 {
+                  report: bool, shade: bool, cres: @borrows_mut *f64, memo: bool,
+                  only: @borrows *u8, masked: bool, mode: i32, boxes: @borrows_mut *i64,
+                  hh: @borrows *i64) i32 {
+    // `mode` 0 scans the readback; 1 gathers each run's box (x0 y0 x1 y1 into
+    // `boxes`) and returns how many; 2 takes the histograms the GPU counted for
+    // those boxes (`hh`, 512 per box, same order) instead of scanning.
+    // `cres` holds each run's measured contrast (by node): a pass stores it,
+    // and the final report (`memo`) reads it back instead of scanning the same
+    // pixels again. `masked`: only the nodes `only` flags are measured.
     let found: i32 = 0;
     let scale: f64 = hs.*.scale;
     let n: i32 = stk.count(st);
+    // Scratch for the measurements: sRGB byte -> linear, the colour -> bin
+    // memo (keys start at -1), the histogram.
+    let lut: *f64 = _zag_malloc(256 * 8) as *f64;
+    let cache: *i64 = _zag_malloc(8192 * 8) as *i64;
+    let q: i32 = 0;
+    if (mode == 0) {
+        while (q < 256) { lut[q] = hst.dec((q as f64) / 255.0); q = q + 1; }
+        q = 0;
+        while (q < 8192) { cache[q] = 0 - 1; q = q + 1; }
+    }
+    let gathered: i32 = 0;
     let i: i32 = 0;
     while (i < n) {
         let k: i64 = rec.kind(rc, i);
         let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
+        if (masked && only[i] == 0) { shown = false; }
         if (shown && (k == rec.K_TEXT() || k == rec.K_BUTTON())) {
             let f: stk.Frame = stk.frame(st, i);
             let ts: i64 = rec.tstyle(rc, i);
@@ -512,9 +563,35 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
                 let bk: i32 = rec.lane(rc, i, 0) as i32;
                 if (bk == 0 || bk == 4) { pol = 1; }
             }
-            let c: f64 = box_contrast_p(hs, x, base - cap_h, m.min_d(w, f.w), cap_h, scale, pol);
+            let c: f64 = 0.0;
+            if (memo) {
+                c = cres[i];
+            } else if (mode == 0) {
+                c = box_contrast_p(hs, x, base - cap_h, m.min_d(w, f.w), cap_h, scale, pol, lut, cache, hs.*.bint);
+                cres[i] = c;
+            } else {
+                let bx0: i32 = (x * scale) as i32;
+                let by0: i32 = ((base - cap_h) * scale) as i32;
+                let bx1: i32 = ((x + m.min_d(w, f.w)) * scale) as i32;
+                let by1: i32 = ((base - cap_h + cap_h) * scale) as i32;
+                if (mode == 1) {
+                    if (gathered < 512) {
+                        boxes[gathered * 4] = bx0 as i64;
+                        boxes[gathered * 4 + 1] = by0 as i64;
+                        boxes[gathered * 4 + 2] = bx1 as i64;
+                        boxes[gathered * 4 + 3] = by1 as i64;
+                    }
+                    gathered = gathered + 1;
+                } else {
+                    let tot: i64 = 0;
+                    if (bx1 > bx0 && by1 > by0) { tot = ((bx1 - bx0) as i64) * ((by1 - by0) as i64); }
+                    c = eval_hist(hh, gathered * 512, tot, pol);
+                    cres[i] = c;
+                    gathered = gathered + 1;
+                }
+            }
             let need: f64 = th.needs_contrast(ts);
-            if (!report) {
+            if (!report && mode != 1) {
                 // Adapt with a small margin above the bar (antialiasing moves
                 // the measurement by ~0.1 between passes): one legibility
                 // level per pass (zk/theme.zag legible_col). Labels on solid
@@ -558,6 +635,9 @@ pub fn contrast_t(st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs, hs: @borr
         }
         i = i + 1;
     }
+    _zag_free(lut as *i8);
+    _zag_free(cache as *i8);
+    if (mode == 1) { return gathered; }
     return found;
 }
 

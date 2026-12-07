@@ -1,0 +1,393 @@
+// zk/legible.zag — which text runs the window host has to measure again.
+//
+// A run's legibility level (rec lane 1) is a function of its own look and of
+// what lies behind it. The offline host measures every run on every frame;
+// a window cannot, so it remembers the level each run settled at and measures
+// a run again only when one of two keys changed:
+//
+//   K1  what the run is: its structural id (state slot), kind, rect, text,
+//       style, role, lanes, the theme and the scale (known before painting);
+//   K2  what is behind it: a hash of every recorded command that lands within
+//       REACH points of the run, except glyph runs and content scrims (the
+//       things a level changes). Commands are the fills, glass, shadows and
+//       images in painter's order, so a moving glass pane, a hover highlight,
+//       a dragged slider fill or the appearance morph all change K2 of the
+//       runs near them and of nothing else.
+//
+// A run whose K1 and K2 match a remembered entry takes its level without a
+// measurement; a frame in which no run changed costs one record and no
+// readback. Every other run starts again from level 0, the way the offline
+// host does, so the levels settle where the offline host puts them.
+
+@import("std:rt")
+@import("../ui/stack.zag") as stk
+@import("../render/hdr.zag") as hdr
+@import("../render/cmds.zag") as cmds
+@import("rec.zag") as rec
+
+fn TAB() i32 { return 4096; }          // two-way table; a power of two
+pub fn REACH() f64 { return 64.0; }    // points around a run that can show through its backdrop
+
+@resource
+pub struct Legible {
+    tk1: @owned(_zag_free) *i64,       // table: K1 (0 = empty)
+    tk2: @owned(_zag_free) *i64,       // table: K2
+    tlv: @owned(_zag_free) *f64,       // table: the level
+    k1: @owned(_zag_free) *i64,        // per node
+    k2: @owned(_zag_free) *i64,
+    flag: @owned(_zag_free) *u8,       // per node: 1 = measure this run
+    sv: @owned(_zag_free) *f64,        // per node: the levels the last paint used
+    bx: @owned(_zag_free) *i64,        // boxes for the GPU histograms: x0 y0 x1 y1 per run
+    hh: @owned(_zag_free) *i64,        // their histograms: 512 bins per run
+    ch: @owned(_zag_free) *i64,        // per command: hash (0 = not part of a backdrop)
+    cx0: @owned(_zag_free) *f64,       // per command: bounds (device px)
+    cy0: @owned(_zag_free) *f64,
+    cx1: @owned(_zag_free) *f64,
+    cy1: @owned(_zag_free) *f64,
+    cap: i32,
+    dirty: i32,       // runs to measure in the last frame
+    frames: i32,      // frames that had any
+    runs: i32,        // runs seen in the last frame
+    repaint: i32,     // flagged runs that were painted above level 0 in the first record
+}
+
+pub fn legible_new(cap: i32) Legible {
+    let c: i32 = cap;
+    let nc: i32 = cmds.max_cmds();
+    let tk1: *i64 = _zag_malloc(TAB() * 8) as *i64;
+    let tk2: *i64 = _zag_malloc(TAB() * 8) as *i64;
+    let tlv: *f64 = _zag_malloc(TAB() * 8) as *f64;
+    let k1: *i64 = _zag_malloc(c * 8) as *i64;
+    let k2: *i64 = _zag_malloc(c * 8) as *i64;
+    let flag: *u8 = _zag_malloc(c + 8) as *u8;
+    let sv: *f64 = _zag_malloc(c * 8) as *f64;
+    let bx: *i64 = _zag_malloc(512 * 4 * 8) as *i64;
+    let hh: *i64 = _zag_malloc(512 * 512 * 8) as *i64;
+    let ch: *i64 = _zag_malloc(nc * 8) as *i64;
+    let cx0: *f64 = _zag_malloc(nc * 8) as *f64;
+    let cy0: *f64 = _zag_malloc(nc * 8) as *f64;
+    let cx1: *f64 = _zag_malloc(nc * 8) as *f64;
+    let cy1: *f64 = _zag_malloc(nc * 8) as *f64;
+    let i: i32 = 0;
+    while (i < TAB()) { tk1[i] = 0; tk2[i] = 0; tlv[i] = 0.0; i = i + 1; }
+    i = 0;
+    while (i < c) { k1[i] = 0; k2[i] = 0; flag[i] = 0; sv[i] = 0.0; i = i + 1; }
+    return Legible{
+        .tk1 = tk1, .tk2 = tk2, .tlv = tlv, .k1 = k1, .k2 = k2, .flag = flag, .sv = sv, .bx = bx, .hh = hh,
+        .ch = ch, .cx0 = cx0, .cy0 = cy0, .cx1 = cx1, .cy1 = cy1,
+        .cap = c, .dirty = 0, .frames = 0, .runs = 0, .repaint = 0,
+    };
+}
+
+pub fn legible_free(g: @consumes *Legible) void {
+    _zag_free(g.*.tk1 as *i8);
+    _zag_free(g.*.tk2 as *i8);
+    _zag_free(g.*.tlv as *i8);
+    _zag_free(g.*.k1 as *i8);
+    _zag_free(g.*.k2 as *i8);
+    _zag_free(g.*.flag as *i8);
+    _zag_free(g.*.sv as *i8);
+    _zag_free(g.*.bx as *i8);
+    _zag_free(g.*.hh as *i8);
+    _zag_free(g.*.ch as *i8);
+    _zag_free(g.*.cx0 as *i8);
+    _zag_free(g.*.cy0 as *i8);
+    _zag_free(g.*.cx1 as *i8);
+    _zag_free(g.*.cy1 as *i8);
+}
+
+// A 31-bit hash step (the multiply stays inside an i64).
+fn mx(h: i64, v: i64) i64 {
+    let u: i64 = (v ^ (v >> 31) ^ (v >> 17)) & 2147483647;
+    return (((h ^ u) * 16777619) + 40503) & 2147483647;
+}
+
+fn qz(v: f64) i64 { return (v * 4096.0) as i64; }
+
+// The table slot holding K1 `h`, or -1.
+fn find(g: @borrows *Legible, h: i64) i32 {
+    let s0: i32 = (h & ((TAB() - 1) as i64)) as i32;
+    if (g.*.tk1[s0] == h) { return s0; }
+    let s1: i32 = s0 ^ 1;
+    if (g.*.tk1[s1] == h) { return s1; }
+    return 0 - 1;
+}
+
+fn measurable(k: i64) bool { return k == rec.K_TEXT() || k == rec.K_BUTTON(); }
+
+// Before painting: K1 of every run, and the remembered level of the runs that
+// have one (others start at 0).
+pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs,
+             theme: f64, scale: f64) void {
+    let n: i32 = stk.count(st);
+    let tq: i64 = (theme * 1.0e12) as i64;
+    let sq: i64 = (scale * 100.0) as i64;
+    let runs: i32 = 0;
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        let k: i64 = rec.kind(rc, i);
+        g.*.flag[i] = 0;
+        g.*.k1[i] = 0;
+        if (measurable(k) && !rec.has(rc, i, rec.F_HIDDEN())) {
+            let f: stk.Frame = stk.frame(st, i);
+            let h: i64 = mx(mx(7, tq), sq);
+            h = mx(h, rec.slot(rc, i) as i64);
+            h = mx(h, k);
+            h = mx(h, qz(f.x));
+            h = mx(h, qz(f.y));
+            h = mx(h, qz(f.w));
+            h = mx(h, qz(f.h));
+            h = mx(h, rec.tstyle(rc, i));
+            h = mx(h, rec.role(rc, i));
+            let l: i32 = 0;
+            while (l < rec.lanes()) {
+                if (l != 1) { h = mx(h, qz(rec.lane(rc, i, l))); }
+                l = l + 1;
+            }
+            let b: i32 = rec.sbeg(rc, i);
+            let e: i32 = rec.send(rc, i);
+            h = mx(h, (e - b) as i64);
+            while (b < e) { h = mx(h, rc.*.arena[b] as i64); b = b + 1; }
+            let b2: i32 = rec.sbeg2(rc, i);
+            let e2: i32 = rec.send2(rc, i);
+            while (b2 < e2) { h = mx(h, rc.*.arena[b2] as i64 + 256); b2 = b2 + 1; }
+            if (h == 0) { h = 1; }
+            g.*.k1[i] = h;
+            let s: i32 = find(g, h);
+            let lv: f64 = 0.0;
+            if (s >= 0) { lv = g.*.tlv[s]; }
+            rec.set_lane(rc, i, 1, lv);
+            runs = runs + 1;
+        }
+        i = i + 1;
+    }
+    g.*.runs = runs;
+}
+
+// Bounds (device px) and hash of every command that is part of a backdrop.
+fn index_cmds(g: @borrows_mut *Legible, fb: @borrows_mut *hdr.Fb) void {
+    let nc: i32 = cmds.count(fb);
+    let big: f64 = 1.0e9;
+    let c: i32 = 0;
+    while (c < nc) {
+        let kind: i32 = cmds.kind_at(fb, c);
+        let skip: bool = kind == cmds.k_glyph();
+        if (kind == cmds.k_shadow() && cmds.lane_at(fb, c, 18) > 0.5) { skip = true; }
+        if (skip) {
+            g.*.ch[c] = 0;
+            g.*.cx0[c] = big; g.*.cy0[c] = big; g.*.cx1[c] = 0.0 - big; g.*.cy1[c] = 0.0 - big;
+        } else {
+            let h: i64 = 99;
+            let l: i32 = 0;
+            while (l < cmds.lanes()) {
+                h = mx(h, qz(cmds.lane_at(fb, c, l)));
+                l = l + 1;
+            }
+            if (h == 0) { h = 1; }
+            g.*.ch[c] = h;
+            let a1: f64 = cmds.lane_at(fb, c, 1);
+            let a2: f64 = cmds.lane_at(fb, c, 2);
+            let a3: f64 = cmds.lane_at(fb, c, 3);
+            let a4: f64 = cmds.lane_at(fb, c, 4);
+            let a5: f64 = cmds.lane_at(fb, c, 5);
+            let x0: f64 = a1;
+            let y0: f64 = a2;
+            let x1: f64 = a1 + a3;
+            let y1: f64 = a2 + a4;
+            if (kind == cmds.k_circle() || kind == cmds.k_rings() || kind == cmds.k_glow()) {
+                x0 = a1 - a5; x1 = a1 + a5; y0 = a2 - a5; y1 = a2 + a5;
+            } else if (kind == cmds.k_glow_box()) {
+                let reach: f64 = cmds.lane_at(fb, c, 13);
+                x0 = a1 - reach; x1 = a1 + a3 + reach; y0 = a2 - reach; y1 = a2 + a4 + reach;
+            } else if (kind == cmds.k_capsule()) {
+                x0 = a1; x1 = a3; y0 = a2; y1 = a4;
+                if (x1 < x0) { x0 = a3; x1 = a1; }
+                if (y1 < y0) { y0 = a4; y1 = a2; }
+                x0 = x0 - a5; x1 = x1 + a5; y0 = y0 - a5; y1 = y1 + a5;
+            } else if (kind == cmds.k_bands() || kind == cmds.k_grain() || kind == cmds.k_copy_bg()) {
+                x0 = 0.0 - big; y0 = 0.0 - big; x1 = big; y1 = big;
+            } else if (kind == cmds.k_stroke()) {
+                let hw: f64 = cmds.lane_at(fb, c, 13) * 0.5 + 1.0;
+                x0 = x0 - hw; y0 = y0 - hw; x1 = x1 + hw; y1 = y1 + hw;
+            } else if (kind == cmds.k_glass()) {
+                // The pane and the shadow it casts.
+                let sh: f64 = 0.0;
+                if (cmds.lane_at(fb, c, 33) > 0.5) {
+                    sh = 2.0 * (cmds.lane_at(fb, c, 36) + cmds.lane_at(fb, c, 38))
+                         + abs_d(cmds.lane_at(fb, c, 34)) + abs_d(cmds.lane_at(fb, c, 35));
+                }
+                x0 = a1 - sh; y0 = a2 - sh; x1 = a1 + a3 + sh; y1 = a2 + a4 + sh;
+            } else if (kind == cmds.k_shadow()) {
+                let sh2: f64 = 2.0 * (cmds.lane_at(fb, c, 8) + cmds.lane_at(fb, c, 10))
+                               + abs_d(cmds.lane_at(fb, c, 6)) + abs_d(cmds.lane_at(fb, c, 7));
+                x0 = a1 - sh2; y0 = a2 - sh2; x1 = a1 + a3 + sh2; y1 = a2 + a4 + sh2;
+            }
+            g.*.cx0[c] = x0; g.*.cy0[c] = y0; g.*.cx1[c] = x1; g.*.cy1[c] = y1;
+        }
+        c = c + 1;
+    }
+}
+
+fn abs_d(v: f64) f64 {
+    if (v < 0.0) { return 0.0 - v; }
+    return v;
+}
+
+// After the first record: K2 of every shown run, compared with what is
+// remembered. A run that changed gets level 0 and its `flag`; returns how many.
+pub fn classify(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs,
+                fb: @borrows_mut *hdr.Fb, scale: f64) i32 {
+    index_cmds(g, fb);
+    let nc: i32 = cmds.count(fb);
+    let reach: f64 = REACH() * scale;
+    let n: i32 = stk.count(st);
+    let dirty: i32 = 0;
+    let rp: i32 = 0;
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        g.*.flag[i] = 0;
+        let h1: i64 = g.*.k1[i];
+        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
+        if (h1 != 0 && shown) {
+            let f: stk.Frame = stk.frame(st, i);
+            let bx0: f64 = f.x * scale - reach;
+            let by0: f64 = f.y * scale - reach;
+            let bx1: f64 = (f.x + f.w) * scale + reach;
+            let by1: f64 = (f.y + f.h) * scale + reach;
+            let h2: i64 = 12345;
+            let c: i32 = 0;
+            while (c < nc) {
+                if (g.*.ch[c] != 0 && g.*.cx0[c] < bx1 && g.*.cx1[c] > bx0 && g.*.cy0[c] < by1 && g.*.cy1[c] > by0) {
+                    h2 = mx(h2, g.*.ch[c]);
+                }
+                c = c + 1;
+            }
+            g.*.k2[i] = h2;
+            let s: i32 = find(g, h1);
+            if (s < 0 || g.*.tk2[s] != h2) {
+                g.*.flag[i] = 1;
+                if (rec.lane(rc, i, 1) > 0.0) { rp = rp + 1; }
+                rec.set_lane(rc, i, 1, 0.0);
+                dirty = dirty + 1;
+            }
+        }
+        i = i + 1;
+    }
+    g.*.dirty = dirty;
+    g.*.repaint = rp;
+    if (dirty > 0) { g.*.frames = g.*.frames + 1; }
+    return dirty;
+}
+
+// After the measuring passes: remember every measured run's level.
+pub fn commit(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs) void {
+    let n: i32 = stk.count(st);
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        if (g.*.flag[i] != 0) {
+            let h1: i64 = g.*.k1[i];
+            let s: i32 = find(g, h1);
+            if (s < 0) {
+                let s0: i32 = (h1 & ((TAB() - 1) as i64)) as i32;
+                s = s0;
+                if (g.*.tk1[s0] != 0 && g.*.tk1[s0 ^ 1] == 0) { s = s0 ^ 1; }
+            }
+            g.*.tk1[s] = h1;
+            g.*.tk2[s] = g.*.k2[i];
+            g.*.tlv[s] = rec.lane(rc, i, 1);
+        }
+        i = i + 1;
+    }
+}
+
+// Runs shown this frame whose level is past the shade step (2): a row shade
+// darkens the backdrop of its neighbours, so runs near one depend on each
+// other's levels and must be settled together, from level 0, the way the
+// offline host does. Returns how many.
+pub fn shaded(g: @borrows *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs, flagged_only: bool) i32 {
+    let n: i32 = stk.count(st);
+    let c: i32 = 0;
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
+        if (g.*.k1[i] != 0 && shown && (!flagged_only || g.*.flag[i] != 0) && rec.lane(rc, i, 1) > 2.01) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Measure every shown run again from level 0.
+pub fn mark_all(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs) i32 {
+    let n: i32 = stk.count(st);
+    let c: i32 = 0;
+    let rp: i32 = 0;
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
+        g.*.flag[i] = 0;
+        if (g.*.k1[i] != 0 && shown) {
+            g.*.flag[i] = 1;
+            if (rec.lane(rc, i, 1) > 0.0) { rp = rp + 1; }
+            rec.set_lane(rc, i, 1, 0.0);
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    g.*.dirty = c;
+    g.*.repaint = rp;
+    return c;
+}
+
+fn pri(v: i32) void {
+    let t: []u8 = _zag_i64_to_str(v as i64);
+    _zag_print(t);
+    _zag_str_free(t);
+}
+
+// Debugging: the levels of the shown runs that are above 0, and how many were
+// measured this frame.
+pub fn trace(g: @borrows *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs, frame: i32) void {
+    let n: i32 = stk.count(st);
+    _zag_print("lvtrace f="); pri(frame);
+    _zag_print(" dirty="); pri(g.*.dirty);
+    _zag_print(" runs="); pri(g.*.runs);
+    _zag_print(":");
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        let shown: bool = !rec.has(rc, i, rec.F_HIDDEN() | rec.F_CULLED() | rec.F_PARTIAL());
+        if (rec.kind(rc, i) == rec.K_TEXT() && rec.lane(rc, i, 1) > 0.0) {
+            _zag_print(" "); pri(i); _zag_print("="); pri((rec.lane(rc, i, 1) * 10.0) as i32);
+            if (!shown) { _zag_print("!"); }
+        }
+        i = i + 1;
+    }
+    _zag_println("");
+}
+
+// The levels the runs being measured are painted with right now.
+pub fn snapshot(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows *rec.Recs) void {
+    let n: i32 = stk.count(st);
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        g.*.sv[i] = rec.lane(rc, i, 1);
+        i = i + 1;
+    }
+}
+
+// Put the levels of the runs being measured back to what the last paint used.
+// When the passes run out, the offline host's last image is the one painted
+// before the final raise: the frame (and what is remembered) follows it.
+pub fn restore(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs) void {
+    let n: i32 = stk.count(st);
+    let i: i32 = 0;
+    while (i < n && i < g.*.cap) {
+        if (g.*.flag[i] != 0) { rec.set_lane(rc, i, 1, g.*.sv[i]); }
+        i = i + 1;
+    }
+}
+
+// Forget every remembered level (benchmarks).
+pub fn clear(g: @borrows_mut *Legible) void {
+    let i: i32 = 0;
+    while (i < TAB()) { g.*.tk1[i] = 0; i = i + 1; }
+}

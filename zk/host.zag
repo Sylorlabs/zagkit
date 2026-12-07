@@ -21,6 +21,7 @@
 @resource
 pub struct Host {
     buf: @owned(_zag_free) *u8,     // the encoded RGB8 frame (audit samples it)
+    bint: @owned(_zag_free) *i64,   // the audit's luminance histogram bin at each 1/65536 of l (BINT_N words)
     gpu: gp.Gpu,
     fb: hdr.Fb,
     bg: hdr.Fb,
@@ -71,8 +72,9 @@ pub fn host_new_cap(w_pt: i32, h_pt: i32, cap_w: i32, cap_h: i32, scale: f64, li
     let gf: i32 = 0;
     if (live != 0) { gf = gp.fbg_begin(&g, pw, ph); }
     let pg: gpng.PngGpu = gpng.png_gpu_new(g.dev.dev, g.dev.queue, pw, ph);
-    return Host{
+    let h: Host = Host{
         .buf = _zag_malloc(al.round8(cpw * cph * 3)) as *u8,
+        .bint = _zag_malloc(BINT_N() * 8) as *i64,
         .gpu = g,
         .fb = fb_at(wp, hp, cw, ch, scale),
         .bg = fb_at(wp, hp, cw, ch, scale),
@@ -82,6 +84,21 @@ pub fn host_new_cap(w_pt: i32, h_pt: i32, cap_w: i32, cap_h: i32, scale: f64, li
         .cpu_baked = 0, .cpu_t = 0.0 - 1.0, .on_gpu = 0, .wall = 0,
         .frames = 0, .cpu_frames = 0,
     };
+    if (live != 0) { fill_bint(h.bint); }
+    return h;
+}
+
+pub fn BINT_N() i32 { return 65538; }
+
+// bint[i] = the audit's bin (floor(sqrt(l) * 511 + 0.5)) for l = i / 65536.
+// A pixel whose cell has one bin at both ends is in that bin.
+fn fill_bint(t: @borrows_mut *i64) void {
+    let i: i32 = 0;
+    while (i < 65537) {
+        t[i] = (m.sqrt_d((i as f64) / 65536.0) * 511.0 + 0.5) as i64;
+        i = i + 1;
+    }
+    t[65537] = t[65536];
 }
 
 // A framebuffer allocated for cap_w x cap_h points, shaped to w x h.
@@ -97,6 +114,7 @@ pub fn host_free(h: @consumes *Host) void {
     hdr.fb_free(&h.*.bg);
     gp.close(&h.*.gpu);
     _zag_free(h.*.buf as *i8);
+    _zag_free(h.*.bint as *i8);
 }
 
 
@@ -202,7 +220,10 @@ pub fn lum_at(h: @borrows *Host, px: i32, py: i32) f64 {
 }
 
 // The sRGB transfer function, inverted (WCAG's relative luminance).
-fn dec(c: f64) f64 {
+pub fn dec(c: f64) f64 {
     if (c <= 0.04045) { return c / 12.92; }
     return m.pow_d((c + 0.055) / 1.055, 2.4);
 }
+
+// Commands recorded this frame (benchmarks).
+pub fn cmd_count(h: @borrows_mut *Host) i32 { return cmds.count(&h.*.fb); }

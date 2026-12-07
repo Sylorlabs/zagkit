@@ -30,13 +30,16 @@
 // velocity above 2e-3, so a hover or toggle keeps drawing exactly as long as it
 // moves and an idle window costs ~nothing.
 //
-// SCRIMS. The offline host measures every text run on the composited frame and
-// repaints with a tight scrim where contrast falls short (up to three passes
-// and a readback). A live frame cannot afford that, so the measured scrim
-// strengths are cached per node (one cache per theme end) and replayed while
-// the declaration keeps its structure (node kinds, string lengths, window size);
-// a structural change, or `--exact`, re-measures that frame. During the
-// appearance morph the two caches are blended by the shown theme.
+// LEGIBILITY. The offline host measures every text run on the composited
+// frame and raises the ink of the ones that fall short (zk.settle, up to five
+// repaints). A window cannot afford that on every frame, so zk/legible.zag
+// remembers each run's level under two keys, what the run is and what is
+// behind it, and this host measures only the runs whose key changed: a hover,
+// a drag, typing or the appearance morph measures the runs near the change (or
+// all of them, in a morph) and nothing else; a still frame measures nothing.
+// The runs measured start at level 0 like the offline host's, so the levels
+// agree with it. A measuring frame costs one record plus a resolve and a
+// readback per pass; `--exact` measures every run every frame.
 //
 // INPUT. Pointer, button, scroll and keys come from the real event queue
 // (host/macos.zag `pump`). A click that begins and ends inside one frame is
@@ -72,14 +75,10 @@
 @import("morph.zag") as morph
 @import("script.zag") as script
 
-fn CAP() i32 { return 512; }
-
 @resource
 pub struct Live {
     win: host.Window,
     pr: pres.Present,
-    cache: @owned(_zag_free) *f64,   // scrim strength per node, one cache per theme end
-    csig: @owned(_zag_free) *i64,    // the structure each cache was measured for
     svp: @owned(_zag_free) *f64,     // last frame's spring values
     rgba: @owned(_zag_free) *u8,     // snapshot scratch
     rgb: @owned(_zag_free) *u8,
@@ -282,15 +281,9 @@ pub fn open(ui: @borrows_mut *zk.Ui) Live {
         keep_snap = 1;
     }
     if (script_on == 1 && limit < 1) { limit = 300; }   // (the longest tour)
-    let cache: *f64 = _zag_malloc(2 * CAP() * 8) as *f64;
-    let csig: *i64 = _zag_malloc(2 * 8) as *i64;
-    csig[0] = 0 - 1;
-    csig[1] = 0 - 1;
     let svp: *f64 = _zag_malloc(state.cap() * 4 * 8) as *f64;
     let z: i32 = 0;
     while (z < state.cap() * 4) { svp[z] = 0.0; z = z + 1; }
-    z = 0;
-    while (z < 2 * CAP()) { cache[z] = 0.0; z = z + 1; }
     let pxn: i32 = hdr_px(cw, sc) * hdr_px(ch, sc);
     let now: i64 = _zag_clock_monotonic_ms();
     _zag_print("zk live: ");
@@ -299,7 +292,7 @@ pub fn open(ui: @borrows_mut *zk.Ui) Live {
     _zag_print("x ok="); print_i32(okv);
     _zag_println("");
     return Live{
-        .win = win, .pr = pres.nil_present(), .keep_snap = keep_snap, .attached = 0, .cache = cache, .csig = csig, .svp = svp,
+        .win = win, .pr = pres.nil_present(), .keep_snap = keep_snap, .attached = 0, .svp = svp,
         .rgba = _zag_malloc(al.round8(pxn * 4)) as *u8,
         .rgb = _zag_malloc(al.round8(pxn * 3)) as *u8,
         .pathbuf = _zag_malloc(1024) as *u8,
@@ -346,64 +339,11 @@ pub fn close(lv: @consumes *Live) void {
     if (span > 0) { _zag_print(" fps="); print_i32((lv.*.presented * 1000) / span); }
     _zag_println("");
     host.close(&lv.*.win);
-    _zag_free(lv.*.cache as *i8);
-    _zag_free(lv.*.csig as *i8);
     _zag_free(lv.*.svp as *i8);
     _zag_free(lv.*.rgba as *i8);
     _zag_free(lv.*.rgb as *i8);
     _zag_free(lv.*.pathbuf as *i8);
     _zag_free(lv.*.snaps as *i8);
-}
-
-// ── the declaration's structure, and the scrim cache ───────────────────────
-
-// A hash of what the scrims depend on: node kinds and string lengths (not the
-// strings: a dragged slider's "62%" must not re-measure) and the size.
-fn signature(ui: @borrows *zk.Ui) i64 {
-    let n: i32 = stk.count(&ui.*.st);
-    let h: i64 = state.mix(17, n as i64);
-    let i: i32 = 0;
-    while (i < n) {
-        h = state.mix(h, rec.kind(&ui.*.rc, i));
-        h = state.mix(h, ui.*.rc.sl[i]);
-        i = i + 1;
-    }
-    h = state.mix(h, (ui.*.w_pt * 10.0) as i64);
-    h = state.mix(h, (ui.*.h_pt * 10.0) as i64);
-    return h;
-}
-
-// Replay cached scrim strengths into the declaration before it is painted.
-fn restore(ui: @borrows_mut *zk.Ui, lv: @borrows *Live, sig: i64, t: f64) void {
-    let n: i32 = stk.count(&ui.*.st);
-    if (n > CAP()) { return; }
-    let v0: i32 = 0;
-    let v1: i32 = 0;
-    if (lv.*.csig[0] == sig) { v0 = 1; }
-    if (lv.*.csig[1] == sig) { v1 = 1; }
-    let i: i32 = 0;
-    while (i < n) {
-        if (rec.kind(&ui.*.rc, i) == rec.K_TEXT()) {
-            let a: f64 = 0.0;
-            if (v0 == 1) { a = a + lv.*.cache[i] * (1.0 - t); }
-            if (v1 == 1) { a = a + lv.*.cache[CAP() + i] * t; }
-            rec.set_lane(&ui.*.rc, i, 1, a);
-        }
-        i = i + 1;
-    }
-}
-
-fn save(ui: @borrows *zk.Ui, lv: @borrows_mut *Live, sig: i64, end: i32) void {
-    let n: i32 = stk.count(&ui.*.st);
-    if (n > CAP()) { return; }
-    let i: i32 = 0;
-    while (i < n) {
-        let a: f64 = 0.0;
-        if (rec.kind(&ui.*.rc, i) == rec.K_TEXT()) { a = rec.lane(&ui.*.rc, i, 1); }
-        lv.*.cache[end * CAP() + i] = a;
-        i = i + 1;
-    }
-    lv.*.csig[end] = sig;
 }
 
 // Any spring slot declared this frame still moving?
@@ -437,32 +377,22 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     ui.*.theme = morph.step(&lv.*.mo, ui.*.theme, lv.*.dt);
     let t: f64 = ui.*.theme;
     let morphing: bool = morph.active(&lv.*.mo);
-    // Scrims: replay the cache, or measure this frame.
-    let sig: i64 = signature(ui);
-    let end: i32 = 0;
-    if (t > 0.5) { end = 1; }
-    let measure: i32 = 1;
-    if (lv.*.exact == 0) {
-        // A measure costs ~0.35 s at 2x (up to six paints, each a full readback),
-        // so morph frames blend the two cached ends instead of measuring.
-        if (morphing) {
-            measure = 0;
-            restore(ui, lv, sig, t);
-        } else if (lv.*.csig[end] == sig) {
-            measure = 0;
-            restore(ui, lv, sig, t);
-        }
-    }
+    // Legibility (zk/legible.zag): the host measures the runs whose look or
+    // backdrop changed, and replays the level of every other run. --exact
+    // measures every run on every frame, the way the offline host does.
+    let measure: i32 = 2;
+    if (lv.*.exact != 0) { measure = 1; }
     ui.*.hs.measure = measure;
     // A measuring frame reads the composited frame back through the same GPU
     // buffers the previous present is still reading (and queues behind it):
     // let that frame retire first.
     if (measure == 1) { pres.present_idle(&lv.*.pr); }
     zk.settle(ui);
-    if (measure == 1) {
-        lv.*.measured = lv.*.measured + 1;
-        if (lv.*.exact == 0 && !morphing) { save(ui, lv, sig, end); }
+    if (measure == 2 && zk.measure_pending(ui)) {
+        pres.present_idle(&lv.*.pr);
+        zk.settle_measure(ui);
     }
+    if (measure == 1) { lv.*.measured = lv.*.measured + 1; } else { lv.*.measured = zk.measured_frames(ui); }
     let mv: i32 = moving(ui, lv);
     lv.*.hot = mv;
     if (morphing || was != t) { lv.*.hot = 1; }
