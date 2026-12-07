@@ -106,6 +106,9 @@ pub struct Live {
     presented: i32,
     measured: i32,
     lagged: i32,
+    morph_was: i32,
+    last_lag: i32,
+    m_target: f64,
     still: i32,             // the input of this declaration equals the last one's
     force_exact: i32,       // a structural change: measure this frame with a blocking pass
     skipped: i32,
@@ -307,7 +310,7 @@ pub fn open(ui: @borrows_mut *zk.Ui) Live {
         .nsnap = nsnap, .snap_dir = sdir, .limit = limit,
         .run_ms = arg_int("--run-ms", 0) as i64,
         .t0 = now, .t_prev = now, .dt = 0.0166667, .dt_ema = 0.0166667,
-        .nf = 0, .presented = 0, .measured = 0, .lagged = 0, .still = 0, .force_exact = 1, .skipped = 0, .resizes = 0, .rs_seen = 0, .hot = 1,
+        .nf = 0, .presented = 0, .measured = 0, .lagged = 0, .morph_was = 0, .last_lag = 0, .m_target = 0.0, .still = 0, .force_exact = 1, .skipped = 0, .resizes = 0, .rs_seen = 0, .hot = 1,
         .measure_now = 1, .end_now = 0, .pending_up = 0,
         .lpx = 0.0 - 1000.0, .lpy = 0.0 - 1000.0, .ldown = 0,
         .px = 0.0 - 1000.0, .py = 0.0 - 1000.0, .pdown = 0, .sx = 0.0, .sy = 0.0, .key = 0 - 1,
@@ -395,7 +398,23 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     // changes, a blocking exact measure makes it what the offline host renders.
     let mv: i32 = moving(ui, lv);
     let motion: bool = mv != 0 || morphing || was != t || lv.*.still == 0;
-    zk.set_lag(ui, motion && measure == 2 && lv.*.presented >= 3 && lv.*.force_exact == 0);
+    // A morph is never measured blocking: an exact measure of its mid-grey middle
+    // costs ~100 ms (a visible stutter), while lagging there leaves text a little
+    // short for ~2 frames. Levels are seeded from the two theme ends instead.
+    let can_lag: bool = motion && measure == 2 && lv.*.presented >= 3 && lv.*.force_exact == 0;
+    if ((can_lag && lv.*.last_lag == 0 && morphing) || (lv.*.morph_was == 1 && !morphing)) { zk.lag_reset(ui); }
+    lv.*.last_lag = 0;
+    if (can_lag) { lv.*.last_lag = 1; }
+    zk.set_lag(ui, can_lag, morphing);
+    // A morph begins (or turns around): settle first makes sure the level of every
+    // run at the theme it heads to is remembered (a blocking measure, once).
+    if (morphing && measure == 2 && lv.*.presented >= 3 && (lv.*.morph_was == 0 || lv.*.m_target != lv.*.mo.target)) {
+        pres.present_idle(&lv.*.pr);
+        zk.morph_begins(ui, lv.*.mo.target);
+    }
+    lv.*.morph_was = 0;
+    if (morphing) { lv.*.morph_was = 1; }
+    lv.*.m_target = lv.*.mo.target;
     lv.*.force_exact = 0;
     // A measuring frame reads the composited frame back through the same GPU
     // buffers the previous present is still reading (and queues behind it):
@@ -411,6 +430,7 @@ fn finish(ui: @borrows_mut *zk.Ui, lv: @borrows_mut *Live) bool {
     if (lv.*.trace > 0 && arg_index("--lag-trace") > 0) {
         _zag_print("lagtrace f="); print_i32(lv.*.presented);
         _zag_print(" lag="); print_i32(ui.*.lag);
+        _zag_print(" t="); print_i32((t * 1000.0) as i32);
         _zag_print(" nb="); print_i32(ui.*.lg.nb);
         _zag_print(" blocked="); print_i32(lv.*.measured);
         _zag_println("");

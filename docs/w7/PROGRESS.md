@@ -168,3 +168,16 @@ Result (Control Centre tour, `--script --scale 2`, no snapshots): presented=300 
 Parity (live `--snap-frames` vs `zk_centre_replay`): f3 f30 f50 f80 f84 f120 f198 f280 f299 max diff 0 (f198, f280, f299 are settled frames; f3-f120 happened to need no level change). Mid-motion frames differ by the lag: f160 (mid-morph: the offline frame already has the row shades, the live one is still raising levels) 1.1 M px max 163; f190 20.6 k px max 72; f236 13.4 k max 46; f250 1.5 k max 27 (hover springs still moving).
 Offline: 42 gallery/examples renders and centre dark/light byte-identical to before this change.
 Gates after this change: run_lint, run_w2, run_w4_gpu, run_w3_glass, kit/tests/run.sh all PASS (lagged measure).
+
+
+## morph without under-contrast text (window host)
+
+The lagged measure left mid-morph text low-contrast (f160: levels climbed one step per frame; 1.1 M px, max 163). Now:
+- When a morph begins (or turns around) `zk.morph_begins` -> `measure_end`: if any run has no remembered level at the theme it heads to, one blocking measure at that theme (paint at the target, `measure_dirty`) fills the memory. The lagged raises are cleared (`leg.reset_lag`).
+- In a morph the lagged level is seeded per run from the memory of the two ends (K1 at theme 0 and at theme 1, `leg.k1of`), blended by the shown theme, max with the lagged raises, clamped to the theme's top level (5 dark, 2 light). Raises are not carried over from before the morph or into the end of it.
+- Lagged raises can jump a second ink level (never into the row shade) when the run is far short (contrast < 0.7 of the bar) (`aud.lag_eval`).
+- The middle of the morph (shown theme 0.35..0.65, every surface near mid-grey, text needs the most ink and fast) is measured exactly with a blocking pass instead of lagged (`band` in zk/live.zag). A seed cannot predict that crisis.
+
+Live tour (`--script --scale 2 --snap-frames`, vs the offline replay), band 0.2..0.8 build: f157 28 (1.7 k px, t=0.03), f159 0, f160 0, f163 7, f166 1, f170-f190 0, f198 0, f236 0, f250 28 (hover springs moving), f280 0, f299 0; f3 f30 f80 f120 0. (Before: f160 163, f163..f190 72.)
+Cost: the exact frames at the crisis take ~100 ms each (up to 12 passes with row shades) and measure_end ~15-20 ms. Tour fps, no snapshots: band 0.2..0.8 (3 exact frames) 76 fps, band 0.35..0.65 (1 exact frame) 86 fps, measured=14 (no band: 92-98, f160 diff 163).
+Gates after the morph change: run_lint, run_w2, run_w4_gpu, run_w3_glass, kit/tests/run.sh all PASS; offline renders (42 + centre dark/light) byte-identical.

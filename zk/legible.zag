@@ -58,6 +58,7 @@ pub struct Legible {
     pnb: i32,         // boxes of the previous frame, whose counts are not read yet
     fix: i32,         // clean runs painted at a lagged level that is not theirs
     cold: i32,        // runs with neither a remembered level nor a lagged one
+    miss: i32,        // runs with no remembered level at this theme (last prime)
     blk: i32,         // frames that measured with a blocking pass
     lagf: i32,        // frames that measured in-frame (lagged)
 }
@@ -91,7 +92,7 @@ pub fn legible_new(cap: i32) Legible {
     return Legible{
         .tk1 = tk1, .tk2 = tk2, .tlv = tlv, .k1 = k1, .k2 = k2, .flag = flag, .sv = sv, .plv = plv, .ppk = ppk, .pk = pk, .tl = tl, .bx = bx, .pbx = pbx, .hh = hh,
         .ch = ch, .cx0 = cx0, .cy0 = cy0, .cx1 = cx1, .cy1 = cy1,
-        .cap = c, .dirty = 0, .frames = 0, .runs = 0, .repaint = 0, .nb = 0, .pnb = 0, .fix = 0, .cold = 0, .blk = 0, .lagf = 0,
+        .cap = c, .dirty = 0, .frames = 0, .runs = 0, .repaint = 0, .nb = 0, .pnb = 0, .fix = 0, .cold = 0, .miss = 0, .blk = 0, .lagf = 0,
     };
 }
 
@@ -134,17 +135,48 @@ fn find(g: @borrows *Legible, h: i64) i32 {
     return 0 - 1;
 }
 
+// K1 of run `i` (kind `k`) as it would be at theme key `tq`.
+fn k1of(st: @borrows *stk.Stack, rc: @borrows *rec.Recs, i: i32, k: i64, tq: i64, sq: i64) i64 {
+    let f: stk.Frame = stk.frame(st, i);
+    let h: i64 = mx(mx(7, tq), sq);
+    h = mx(h, rec.slot(rc, i) as i64);
+    h = mx(h, k);
+    h = mx(h, qz(f.x));
+    h = mx(h, qz(f.y));
+    h = mx(h, qz(f.w));
+    h = mx(h, qz(f.h));
+    h = mx(h, rec.tstyle(rc, i));
+    h = mx(h, rec.role(rc, i));
+    let l: i32 = 0;
+    while (l < rec.lanes()) {
+        if (l != 1) { h = mx(h, qz(rec.lane(rc, i, l))); }
+        l = l + 1;
+    }
+    let b: i32 = rec.sbeg(rc, i);
+    let e: i32 = rec.send(rc, i);
+    h = mx(h, (e - b) as i64);
+    while (b < e) { h = mx(h, rc.*.arena[b] as i64); b = b + 1; }
+    let b2: i32 = rec.sbeg2(rc, i);
+    let e2: i32 = rec.send2(rc, i);
+    while (b2 < e2) { h = mx(h, rc.*.arena[b2] as i64 + 256); b2 = b2 + 1; }
+    if (h == 0) { h = 1; }
+    return h;
+}
+
 fn measurable(k: i64) bool { return k == rec.K_TEXT() || k == rec.K_BUTTON(); }
 
 // Before painting: K1 of every run, and the remembered level of the runs that
 // have one (others start at 0).
 pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut *rec.Recs,
-             theme: f64, scale: f64, lag: bool) void {
+             theme: f64, scale: f64, lag: bool, morph: bool) void {
     let n: i32 = stk.count(st);
     let tq: i64 = (theme * 1.0e12) as i64;
     let sq: i64 = (scale * 100.0) as i64;
     let runs: i32 = 0;
     let cold: i32 = 0;
+    let miss: i32 = 0;
+    let top: f64 = 2.0;
+    if (theme < 0.5) { top = 5.0; }
     let i: i32 = 0;
     while (i < n && i < g.*.cap) {
         let k: i64 = rec.kind(rc, i);
@@ -153,44 +185,37 @@ pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut
         g.*.pk[i] = 0;
         g.*.tl[i] = 0.0 - 1.0;
         if (measurable(k) && !rec.has(rc, i, rec.F_HIDDEN())) {
-            let f: stk.Frame = stk.frame(st, i);
-            let h: i64 = mx(mx(7, tq), sq);
-            h = mx(h, rec.slot(rc, i) as i64);
-            h = mx(h, k);
-            h = mx(h, qz(f.x));
-            h = mx(h, qz(f.y));
-            h = mx(h, qz(f.w));
-            h = mx(h, qz(f.h));
-            h = mx(h, rec.tstyle(rc, i));
-            h = mx(h, rec.role(rc, i));
-            let l: i32 = 0;
-            while (l < rec.lanes()) {
-                if (l != 1) { h = mx(h, qz(rec.lane(rc, i, l))); }
-                l = l + 1;
-            }
-            let b: i32 = rec.sbeg(rc, i);
-            let e: i32 = rec.send(rc, i);
-            h = mx(h, (e - b) as i64);
-            while (b < e) { h = mx(h, rc.*.arena[b] as i64); b = b + 1; }
-            let b2: i32 = rec.sbeg2(rc, i);
-            let e2: i32 = rec.send2(rc, i);
-            while (b2 < e2) { h = mx(h, rc.*.arena[b2] as i64 + 256); b2 = b2 + 1; }
-            if (h == 0) { h = 1; }
+            let h: i64 = k1of(st, rc, i, k, tq, sq);
             g.*.k1[i] = h;
             let s: i32 = find(g, h);
             let lv: f64 = 0.0;
-            if (s >= 0) { lv = g.*.tlv[s]; g.*.tl[i] = lv; }
+            if (s >= 0) { lv = g.*.tlv[s]; g.*.tl[i] = lv; } else { miss = miss + 1; }
             let pk: i64 = mx(mx(11, rec.slot(rc, i) as i64), k);
             if (pk == 0) { pk = 1; }
             g.*.pk[i] = pk;
             if (lag) {
                 // A run whose backdrop is moving starts at the level it was last
                 // painted at (the lagged measure only raises it).
+                let sd: f64 = 0.0 - 1.0;
+                if (morph) {
+                    // A theme morph: the level the run has at the two ends, blended
+                    // by the shown theme (the end it is heading to was measured when
+                    // the morph began); the lagged raises (plv) only add to it.
+                    let t0: i64 = k1of(st, rc, i, k, 0, sq);
+                    let t1: i64 = k1of(st, rc, i, k, 1000000000000, sq);
+                    let s0: i32 = find(g, t0);
+                    let s1: i32 = find(g, t1);
+                    if (s0 >= 0 && s1 >= 0) { sd = g.*.tlv[s0] * (1.0 - theme) + g.*.tlv[s1] * theme; }
+                    else if (s0 >= 0) { sd = g.*.tlv[s0]; }
+                    else if (s1 >= 0) { sd = g.*.tlv[s1]; }
+                    if (sd > lv) { lv = sd; }
+                }
                 if (g.*.ppk[i] == pk) {
                     if (g.*.plv[i] > lv) { lv = g.*.plv[i]; }
-                } else if (s < 0) {
+                } else if (s < 0 && sd < 0.0) {
                     cold = cold + 1;
                 }
+                if (lv > top) { lv = top; }
             }
             rec.set_lane(rc, i, 1, lv);
             runs = runs + 1;
@@ -199,6 +224,7 @@ pub fn prime(g: @borrows_mut *Legible, st: @borrows *stk.Stack, rc: @borrows_mut
     }
     g.*.runs = runs;
     g.*.cold = cold;
+    g.*.miss = miss;
 }
 
 // Bounds (device px) and hash of every command that is part of a backdrop.
@@ -493,4 +519,11 @@ pub fn lag_commit(g: @borrows_mut *Legible) void {
     k = 0;
     while (k < nb * 8) { g.*.pbx[2048 + k] = g.*.bx[2048 + k]; k = k + 1; }
     g.*.pnb = nb;
+}
+
+// A morph begins: the levels the runs were last painted at belong to the theme
+// it leaves; only raises found during the morph are kept.
+pub fn reset_lag(g: @borrows_mut *Legible) void {
+    let i: i32 = 0;
+    while (i < g.*.cap) { g.*.plv[i] = 0.0; i = i + 1; }
 }

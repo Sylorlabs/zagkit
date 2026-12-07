@@ -404,6 +404,8 @@ pub struct Ui {
     cpu_hist: i32,     // --cpu-hist: scan a readback instead of counting on the GPU
     trace_lv: i32,     // --lv-trace: print the legibility levels each frame
     pending: i32,      // settle flagged runs to measure (window host: settle_measure)
+    mend: f64,         // window host: a morph began toward this theme (0 / 1); -1 none
+    lagmorph: i32,     // the lagged frame is in a theme morph (seed levels from the two ends)
     lag: i32,          // window host: this frame is in motion, measure it in-frame (lagged)
     lagpend: i32,      // the levels of this frame are lagged guesses: one more frame to settle them
     lg: leg.Legible,   // the window host's per-run legibility memory
@@ -485,7 +487,7 @@ fn make(dev: i32, live: i32, w: f64, h: f64, cap_w: f64, cap_h: f64, scale: f64,
         .device = dev, .scale = sc, .w_pt = w, .h_pt = h,
         .theme = theme0(forced), .forced = forced, .glass_open = 0, .key = 0, .keyed = 0, .top_kids = 0,
         .started = 0, .settled = 0, .frames_want = 1, .frames_done = 0, .out_arg = out_arg,
-        .bench = 0, .bench_dirty = 0, .cpu_hist = 0, .trace_lv = 0, .pending = 0, .lag = 0, .lagpend = 0, .lg = leg.legible_new(NODE_CAP()), .cres = _zag_malloc(NODE_CAP() * 8) as *f64, .prof = _zag_malloc(PROF_N() * 8) as *i64, .t_decl = 0,
+        .bench = 0, .bench_dirty = 0, .cpu_hist = 0, .trace_lv = 0, .pending = 0, .mend = 0.0 - 1.0, .lagmorph = 0, .lag = 0, .lagpend = 0, .lg = leg.legible_new(NODE_CAP()), .cres = _zag_malloc(NODE_CAP() * 8) as *f64, .prof = _zag_malloc(PROF_N() * 8) as *i64, .t_decl = 0,
         .extra_close = 0, .unclosed = 0, .anim_ord = 0, .nprinted = 0, .problems = 0,
         .ptr_x = 0.0 - 1000.0, .ptr_y = 0.0 - 1000.0, .ptr_down = 0, .page = 0, .focus = 0 - 1,
         .n_in_p = 0, .n_in = 0, .n_key_p = 0, .n_key = 0,
@@ -804,10 +806,11 @@ pub fn settle(ui: @borrows_mut *Ui) void {
             // In motion the window host measures in the frame it presents (the
             // histograms of this frame are read after it completes, and raise the
             // levels of the next): no blocking pass, no second record.
+            if (window && ui.*.mend >= 0.0) { measure_end(ui); }
             let lagmode: bool = window && ui.*.lag != 0 && gp.hist_ready(&ui.*.hs.gpu) && ui.*.cpu_hist == 0;
             ui.*.lg.nb = 0;
             ui.*.lagpend = 0;
-            leg.prime(&ui.*.lg, &ui.*.st, &ui.*.rc, ui.*.theme, ui.*.scale, lagmode);
+            leg.prime(&ui.*.lg, &ui.*.st, &ui.*.rc, ui.*.theme, ui.*.scale, lagmode, lagmode && ui.*.lagmorph != 0);
             hst.host_begin(&ui.*.hs, ui.*.theme);
             paint_all(ui);
             let nd: i32 = leg.classify(&ui.*.lg, &ui.*.st, &ui.*.rc, &ui.*.hs.fb, ui.*.scale, lagmode);
@@ -825,7 +828,8 @@ pub fn settle(ui: @borrows_mut *Ui) void {
                     if (lagmode) { leg.zero_flagged(&ui.*.lg, &ui.*.st, &ui.*.rc); }
                     ui.*.pending = 1;
                 }
-                if (ui.*.pending == 0) { leg.sync(&ui.*.lg, &ui.*.st, &ui.*.rc); }
+                // (In a morph the levels kept are the raises only.)
+                if (ui.*.pending == 0 && !(lagged && ui.*.lagmorph != 0)) { leg.sync(&ui.*.lg, &ui.*.st, &ui.*.rc); }
             } else if (nd > 0) {
                 measure_dirty(ui);
             }
@@ -999,9 +1003,43 @@ pub fn settle_measure(ui: @borrows_mut *Ui) void {
 
 // Window host: tell settle whether this frame is in motion (pointer, springs,
 // morph: measure it in the frame it presents) or at rest (exact, blocking).
-pub fn set_lag(ui: @borrows_mut *Ui, on: bool) void {
+pub fn set_lag(ui: @borrows_mut *Ui, on: bool, morph: bool) void {
     ui.*.lag = 0;
+    ui.*.lagmorph = 0;
     if (on) { ui.*.lag = 1; }
+    if (on && morph) { ui.*.lagmorph = 1; }
+}
+
+// Window host: a theme morph toward `target` (0 dark, 1 light) begins with this
+// frame; settle makes sure that end's levels are remembered (one blocking
+// measure at that theme if some run has none). Call after the previous frame
+// retired (it measures).
+pub fn morph_begins(ui: @borrows_mut *Ui, target: f64) void { ui.*.mend = target; }
+
+// Forget the lagged raises (a morph begins, ends or re-enters the lagged path).
+pub fn lag_reset(ui: @borrows_mut *Ui) void { leg.reset_lag(&ui.*.lg); }
+
+// The levels of the end a morph is heading to.
+fn measure_end(ui: @borrows_mut *Ui) void {
+    let te: f64 = ui.*.mend;
+    ui.*.mend = 0.0 - 1.0;
+    let t0: f64 = ui.*.theme;
+    let dt0: f64 = ui.*.io.dt;
+    ui.*.theme = te;
+    leg.prime(&ui.*.lg, &ui.*.st, &ui.*.rc, te, ui.*.scale, false, false);
+    if (ui.*.lg.miss > 0) {
+        ui.*.io.dt = 0.0;
+        hst.host_begin(&ui.*.hs, te);
+        paint_all(ui);
+        let nd: i32 = leg.classify(&ui.*.lg, &ui.*.st, &ui.*.rc, &ui.*.hs.fb, ui.*.scale, false);
+        if (nd > 0) {
+            ui.*.lg.blk = ui.*.lg.blk + 1;
+            measure_dirty(ui);
+        }
+    }
+    ui.*.theme = t0;
+    ui.*.io.dt = dt0;
+    leg.reset_lag(&ui.*.lg);
 }
 
 // Frames settle left a lagged guess in (one more frame will settle them).
